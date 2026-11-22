@@ -249,6 +249,7 @@ func NewModelWithBackend(modelDir string, backend tensor.Backend) (*Model, error
 		return nil, fmt.Errorf("load config: %w", err)
 	}
 
+	cfg.ModelDir = modelDir
 	arch, err := createArchitecture(cfg, backend)
 	if err != nil {
 		return nil, err

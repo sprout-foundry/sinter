@@ -259,6 +259,7 @@ type ModelConfig struct {
 	NormTopkProb          bool     // MoE: normalize top-k probabilities
 	WeightPrefix          string   // safetensors key prefix
 	LayerTypes            []string // optional per-layer type override
+	ModelDir              string   // checkpoint directory, for architectures that read their own config
 
 	// Gemma4 fields
 	GlobalHeadDim           int     // head_dim for full-attention layers (usually 2x)

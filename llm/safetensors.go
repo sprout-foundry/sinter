@@ -254,6 +254,8 @@ func (sf *SafetensorsFile) Get(name string, b tensor.Backend, s tensor.Stream) (
 		dtype = tensor.UInt32
 	case "I32":
 		dtype = tensor.Int32
+	case "U8":
+		dtype = tensor.UInt8
 	default:
 		return nil, fmt.Errorf("safetensors: %q has unsupported dtype %s", name, entry.DType)
 	}
@@ -308,6 +310,8 @@ func (sf *SafetensorsFile) GetReshaped(name string, shape []int, b tensor.Backen
 		dtype = tensor.UInt32
 	case "I32":
 		dtype = tensor.Int32
+	case "U8":
+		dtype = tensor.UInt8
 	default:
 		return nil, fmt.Errorf("safetensors: %q has unsupported dtype %s", name, entry.DType)
 	}

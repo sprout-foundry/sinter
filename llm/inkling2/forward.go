@@ -1,0 +1,421 @@
+//go:build cgo && ((darwin && arm64) || (linux && ggml && (arm64 || amd64)))
+
+package inkling2
+
+import (
+	"fmt"
+
+	"github.com/sprout-foundry/sinter/tensor"
+)
+
+// forward is the whole decoder. startPos is the absolute position of the
+// first token in ids.
+func (m *Model) forward(ids tensor.Array, seqLen, startPos int) ([]float32, error) {
+	cfg := m.cfg
+	o := m.o
+
+	h, err := m.w.embedTokens.Lookup(ids, m.b, m.s)
+	if err != nil {
+		return nil, fmt.Errorf("inkling2: embed: %w", err)
+	}
+	defer h.Free()
+
+	// The gather preserves the id array's rank; flatten to [B, L, hidden].
+	h, err = m.b.Reshape(h, []int{1, seqLen, cfg.HiddenSize}, m.s)
+	if err != nil {
+		return nil, fmt.Errorf("inkling2: embed reshape: %w", err)
+	}
+	defer h.Free()
+
+	h, err = o.rmsNorm(h, m.w.embedNorm, float32(cfg.RMSNormEPS))
+	if err != nil {
+		return nil, fmt.Errorf("inkling2: embed norm: %w", err)
+	}
+	defer h.Free()
+
+	pos, err := m.positions(startPos, seqLen)
+	if err != nil {
+		return nil, err
+	}
+	defer pos.Free()
+
+	// Block snapshots: [B, L, nBlocks, H], starting empty.
+	blocks, err := m.b.Zeros([]int{0, 1, seqLen, cfg.HiddenSize}, tensor.Float32, m.s)
+	if err != nil {
+		return nil, fmt.Errorf("inkling2: block init: %w", err)
+	}
+	defer blocks.Free()
+
+	// Pre-loop layers.
+	for i := 0; i < cfg.CoreStart; i++ {
+		next, nb, lerr := m.runLayer(m.w.layers[i], h, blocks, nil, pos, seqLen, startPos)
+		if lerr != nil {
+			return nil, fmt.Errorf("inkling2: layer %d: %w", i, lerr)
+		}
+		h.Free()
+		h = next
+		if nb != nil {
+			blocks.Free()
+			blocks = nb
+		}
+	}
+
+	// The state every core pass restarts from.
+	preH := m.b.RetainArray(h)
+	preBlocks := m.b.RetainArray(blocks)
+	defer preH.Free()
+	defer preBlocks.Free()
+
+	coreLen := cfg.CoreEnd - cfg.CoreStart
+	preludeBlocks := blocks.Shape()[0]
+	prevH := preH
+	prevBlocks := preBlocks
+
+	for pass := 0; pass < cfg.NumPasses; pass++ {
+		if pass > 0 {
+			// Restart from the pre-loop state; messages come from the
+			// previous pass's output.
+			h.Free()
+			h = m.b.RetainArray(preH)
+			blocks.Free()
+			blocks = m.b.RetainArray(preBlocks)
+		}
+
+		for k := 0; k < coreLen; k++ {
+			layer := cfg.CoreStart + k
+			var messages tensor.Array
+			if pass > 0 {
+				messages, err = m.messageInput(prevBlocks, prevH, k)
+				if err != nil {
+					return nil, fmt.Errorf("inkling2: messages layer %d pass %d: %w", layer, pass, err)
+				}
+			}
+			next, newBlocks, lerr := m.runLayer(m.w.layers[layer], h, blocks, messages, pos, seqLen, startPos)
+			freeArr(messages)
+			if lerr != nil {
+				return nil, fmt.Errorf("inkling2: layer %d pass %d: %w", layer, pass, lerr)
+			}
+			h.Free()
+			h = next
+			if newBlocks != nil {
+				blocks.Free()
+				blocks = newBlocks
+			}
+		}
+
+		// This pass's output becomes the next pass's message source. The
+		// bank drops the prelude blocks and the first block this pass
+		// appended, so only blocks produced after the core's first boundary
+		// are visible.
+		if pass < cfg.NumPasses-1 {
+			prevH = m.b.RetainArray(h)
+			skip := preludeBlocks + 1
+			if skip > blocks.Shape()[0] {
+				skip = blocks.Shape()[0]
+			}
+			sliced, serr := m.b.Slice(blocks,
+				[]int{skip, 0, 0, 0},
+				[]int{blocks.Shape()[0], blocks.Shape()[1], blocks.Shape()[2], blocks.Shape()[3]},
+				[]int{1, 1, 1, 1}, m.s)
+			if serr != nil {
+				return nil, fmt.Errorf("inkling2: message block slice: %w", serr)
+			}
+			prevBlocks = sliced
+		}
+	}
+
+	// Post-loop layers.
+	for i := cfg.CoreEnd; i < cfg.NumHiddenLayers; i++ {
+		next, nb, lerr := m.runLayer(m.w.layers[i], h, blocks, nil, pos, seqLen, startPos)
+		if lerr != nil {
+			return nil, fmt.Errorf("inkling2: layer %d: %w", i, lerr)
+		}
+		h.Free()
+		h = next
+		if nb != nil {
+			blocks.Free()
+			blocks = nb
+		}
+	}
+
+	finalNormed, err := o.unweightedRMSNorm(h, float32(cfg.RMSNormEPS))
+	if err != nil {
+		return nil, fmt.Errorf("inkling2: final_input norm: %w", err)
+	}
+	defer finalNormed.Free()
+
+	h, err = m.blockAttention(m.w.finalInputQuery, blocks, finalNormed)
+	if err != nil {
+		return nil, fmt.Errorf("inkling2: final_input: %w", err)
+	}
+	defer h.Free()
+
+	h, err = o.rmsNorm(h, m.w.finalNorm, float32(cfg.RMSNormEPS))
+	if err != nil {
+		return nil, fmt.Errorf("inkling2: final norm: %w", err)
+	}
+	defer h.Free()
+
+	last, err := m.lastPosition(h, seqLen)
+	if err != nil {
+		return nil, err
+	}
+	defer last.Free()
+
+	logits, err := m.logitsW.Logits(last, m.b, m.s)
+	if err != nil {
+		return nil, fmt.Errorf("inkling2: logits: %w", err)
+	}
+	defer logits.Free()
+
+	capped, err := o.softcap(logits, float32(cfg.FinalLogitSoftcapping))
+	if err != nil {
+		return nil, err
+	}
+	defer capped.Free()
+
+	// The checkpoint pads the vocabulary; the reference truncates the logits
+	// to the unpadded size.
+	out, err := capped.Float32Data()
+	if err != nil {
+		return nil, err
+	}
+	if n := cfg.UnpaddedVocabSize; n > 0 && n < len(out) {
+		out = out[:n]
+	}
+	return out, nil
+}
+
+func (m *Model) positions(startPos, seqLen int) (tensor.Array, error) {
+	vals := make([]float32, seqLen)
+	for i := range vals {
+		vals[i] = float32(startPos + i)
+	}
+	p, err := m.b.NewArrayFromFloat32(vals, []int{1, seqLen})
+	if err != nil {
+		return nil, fmt.Errorf("inkling2: positions: %w", err)
+	}
+	return p, nil
+}
+
+func (m *Model) lastPosition(h tensor.Array, seqLen int) (tensor.Array, error) {
+	shape := h.Shape()
+	start := []int{0, seqLen - 1, 0}
+	stop := []int{shape[0], seqLen, shape[len(shape)-1]}
+	return m.b.Slice(h, start, stop, []int{1, 1, 1}, m.s)
+}
+
+// runLayer executes one physical layer and returns the new hidden state and
+// block snapshots. h is [B, L, H]; blocks is [B, L, nBlocks, H].
+func (m *Model) runLayer(lw *layerWeights, h, blocks, messages, pos tensor.Array, seqLen, startPos int) (tensor.Array, tensor.Array, error) {
+	cfg := m.cfg
+	o := m.o
+
+	blockResidual := h
+
+	// Block snapshots store the normalized residual, and both block-attention
+	// sites read that same normalized state.
+	normedResidual, err := o.unweightedRMSNorm(blockResidual, float32(cfg.RMSNormEPS))
+	if err != nil {
+		return nil, nil, fmt.Errorf("block residual norm: %w", err)
+	}
+	defer normedResidual.Free()
+
+	// Attention input: block-residual attention, or the raw hidden state on
+	// the first block boundary (layer 0), which has no attention_input.
+	//
+	// On full-attention layers the block attention returns three queries
+	// flattened into one [B, L, 3H] tensor: one each for q, k and v.
+	attnIn := h
+	var attnInOwned tensor.Array
+	var qSrc, kSrc, vSrc tensor.Array
+	if lw.attentionInputQuery != nil {
+		var err error
+		attnIn, err = m.blockAttention(lw.attentionInputQuery, blocks, normedResidual)
+		if err != nil {
+			return nil, nil, fmt.Errorf("attention_input: %w", err)
+		}
+		attnInOwned = attnIn
+
+		if lw.isLocal {
+			qSrc, kSrc, vSrc = attnIn, attnIn, attnIn
+		} else {
+			qSrc, kSrc, vSrc, err = m.splitQueries(attnIn, seqLen)
+			if err != nil {
+				freeArr(attnInOwned)
+				return nil, nil, err
+			}
+			defer qSrc.Free()
+			defer kSrc.Free()
+			defer vSrc.Free()
+		}
+	} else {
+		qSrc, kSrc, vSrc = attnIn, attnIn, attnIn
+	}
+	defer freeArr(attnInOwned)
+
+	// Message gating: q, k, v and mlp each read their own message slot.
+	qIn, kIn, vIn := qSrc, kSrc, vSrc
+	var qOwned, kOwned, vOwned tensor.Array
+	if messages != nil {
+		var err error
+		if qIn, err = m.applyMessageGate(lw.qMessageGate, qSrc, messages, 0); err != nil {
+			return nil, nil, fmt.Errorf("q message gate: %w", err)
+		}
+		qOwned = qIn
+		defer freeArr(qOwned)
+		if kIn, err = m.applyMessageGate(lw.kMessageGate, kSrc, messages, 1); err != nil {
+			return nil, nil, fmt.Errorf("k message gate: %w", err)
+		}
+		kOwned = kIn
+		defer freeArr(kOwned)
+		if vIn, err = m.applyMessageGate(lw.vMessageGate, vSrc, messages, 2); err != nil {
+			return nil, nil, fmt.Errorf("v message gate: %w", err)
+		}
+		vOwned = vIn
+		defer freeArr(vOwned)
+	}
+
+	attnOut, err := m.attention(lw, qIn, kIn, vIn, pos, seqLen, startPos)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer attnOut.Free()
+
+	attnOut, err = m.shortConv(attnOut, lw.postAttnConv, seqLen)
+	if err != nil {
+		return nil, nil, fmt.Errorf("post_attention_convolution: %w", err)
+	}
+	convOut := attnOut
+	defer convOut.Free()
+
+	// A block boundary appends its pre-attention state as a snapshot and
+	// leaves the running residual alone; other layers add the attention
+	// output to it.
+	residual := convOut
+	var newBlocks tensor.Array
+	if cfg.isBlockBoundary(lw.index) {
+		newBlocks, err = m.appendBlock(blocks, normedResidual)
+		if err != nil {
+			return nil, nil, err
+		}
+	} else {
+		sum, err := m.b.Add(blockResidual, convOut, m.s)
+		if err != nil {
+			return nil, nil, fmt.Errorf("residual add: %w", err)
+		}
+		residual = sum
+		defer sum.Free()
+	}
+
+	mlpBlocks := blocks
+	if newBlocks != nil {
+		mlpBlocks = newBlocks
+	}
+
+	mlpNorm, err := o.unweightedRMSNorm(residual, float32(cfg.RMSNormEPS))
+	if err != nil {
+		freeArr(newBlocks)
+		return nil, nil, fmt.Errorf("mlp input norm: %w", err)
+	}
+	defer mlpNorm.Free()
+
+	mlpIn, err := m.blockAttention(lw.mlpInputQuery, mlpBlocks, mlpNorm)
+
+	if err != nil {
+		freeArr(newBlocks)
+		return nil, nil, fmt.Errorf("mlp_input: %w", err)
+	}
+	defer mlpIn.Free()
+
+	if messages != nil {
+		gated, err := m.applyMessageGate(lw.mlpMessageGate, mlpIn, messages, 3)
+		if err != nil {
+			freeArr(newBlocks)
+			return nil, nil, fmt.Errorf("mlp message gate: %w", err)
+		}
+		mlpIn.Free()
+		mlpIn = gated
+	}
+
+	normed, err := o.rmsNorm(mlpIn, lw.postAttnNorm, float32(cfg.RMSNormEPS))
+	if err != nil {
+		freeArr(newBlocks)
+		return nil, nil, fmt.Errorf("post_attention_layernorm: %w", err)
+	}
+	defer normed.Free()
+
+	mlpOut, err := m.moe(lw.mlp, normed)
+	if err != nil {
+		freeArr(newBlocks)
+		return nil, nil, err
+	}
+	defer mlpOut.Free()
+
+	mlpOut, err = m.shortConv(mlpOut, lw.postMLPConv, seqLen)
+	if err != nil {
+		freeArr(newBlocks)
+		return nil, nil, fmt.Errorf("post_mlp_convolution: %w", err)
+	}
+	defer mlpOut.Free()
+
+	out, err := m.b.Add(residual, mlpOut, m.s)
+	if err != nil {
+		freeArr(newBlocks)
+		return nil, nil, fmt.Errorf("mlp residual add: %w", err)
+	}
+
+	// The reference returns each layer's state in the model dtype, so the
+	// inter-layer residual stream is bf16, not fp32.
+	if m.dtype != tensor.Float32 && out.Dtype() != m.dtype {
+		cast, cerr := m.b.AsType(out, m.dtype, m.s)
+		out.Free()
+		if cerr != nil {
+			freeArr(newBlocks)
+			return nil, nil, fmt.Errorf("layer dtype cast: %w", cerr)
+		}
+		out = cast
+	}
+	return out, newBlocks, nil
+}
+
+// splitQueries divides a [B, L, 3*H] block-attention output into its three
+// [B, L, H] query streams (q, k, v).
+func (m *Model) splitQueries(x tensor.Array, seqLen int) (tensor.Array, tensor.Array, tensor.Array, error) {
+	shape := x.Shape()
+	hidden := shape[len(shape)-1] / 3
+	if hidden*3 != shape[len(shape)-1] {
+		return nil, nil, nil, fmt.Errorf("splitQueries: last dim %d is not a multiple of 3", shape[len(shape)-1])
+	}
+
+	parts := make([]tensor.Array, 3)
+	for i := 0; i < 3; i++ {
+		start := []int{0, 0, i * hidden}
+		stop := []int{shape[0], seqLen, (i + 1) * hidden}
+		p, err := m.b.Slice(x, start, stop, []int{1, 1, 1}, m.s)
+		if err != nil {
+			for _, q := range parts[:i] {
+				q.Free()
+			}
+			return nil, nil, nil, fmt.Errorf("splitQueries %d: %w", i, err)
+		}
+		parts[i] = p
+	}
+	return parts[0], parts[1], parts[2], nil
+}
+
+// appendBlock pushes the normalized residual onto the block stack. The stack
+// is [N, B, L, H] with the block axis first, matching the reference.
+func (m *Model) appendBlock(blocks, h tensor.Array) (tensor.Array, error) {
+	shape := h.Shape()
+	exp, err := m.b.Reshape(h, []int{1, shape[0], shape[1], shape[len(shape)-1]}, m.s)
+	if err != nil {
+		return nil, fmt.Errorf("block reshape: %w", err)
+	}
+	defer exp.Free()
+	out, err := m.b.ConcatenateAxis([]tensor.Array{blocks, exp}, 0, m.s)
+	if err != nil {
+		return nil, fmt.Errorf("block append: %w", err)
+	}
+	return out, nil
+}

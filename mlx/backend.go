@@ -371,7 +371,7 @@ func (b *MetalBackend) RandomNormalKey(shape []int, seed uint64, s tensor.Stream
 	return RandomNormal(shape, Float32, 0, 1, key, toStream(s))
 }
 
-func (b *MetalBackend) GatherQuantizedMatMul(x, w, scales, biases, lhsIndices, rhsIndices tensor.Array, transpose bool, groupSize, bits int, mode string, sortedIndices bool, s tensor.Stream) (tensor.Array, error) {
+func (b *MetalBackend) GatherQuantizedMatMul(x, w, scales, biases, globalScale, lhsIndices, rhsIndices tensor.Array, transpose bool, groupSize, bits int, mode string, sortedIndices bool, s tensor.Stream) (tensor.Array, error) {
 	var bs *Array
 	if biases != nil {
 		bs = biases.(*Array)
@@ -380,7 +380,11 @@ func (b *MetalBackend) GatherQuantizedMatMul(x, w, scales, biases, lhsIndices, r
 	if lhsIndices != nil {
 		li = lhsIndices.(*Array)
 	}
-	return GatherQuantizedMatMul(x.(*Array), w.(*Array), scales.(*Array), bs, li, rhsIndices.(*Array), transpose, groupSize, bits, mode, sortedIndices, toStream(s))
+	var gs *Array
+	if globalScale != nil {
+		gs = globalScale.(*Array)
+	}
+	return GatherQuantizedMatMul(x.(*Array), w.(*Array), scales.(*Array), bs, gs, li, rhsIndices.(*Array), transpose, groupSize, bits, mode, sortedIndices, toStream(s))
 }
 
 func (b *MetalBackend) Dequantize(w, scales, biases tensor.Array, groupSize, bits int, mode string, s tensor.Stream) (tensor.Array, error) {

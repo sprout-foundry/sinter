@@ -445,7 +445,7 @@ func (m *sparseMoeBlock) forward(x tensor.Array, q *Qwen35) (tensor.Array, error
 	if m.switchInProj != nil {
 		// Merged gate+up: one gather produces both halves of the
 		// intermediate axis, split back out here.
-		both, err := b.GatherQuantizedMatMul(x4d, m.switchInProj.QW(), m.switchInProj.QScales(), m.switchInProj.QBiases(), nil, inds, true, m.switchInProj.QGroupSize(), m.switchInProj.QBits(), m.switchInProj.QMode(), sortedGather, s)
+		both, err := b.GatherQuantizedMatMul(x4d, m.switchInProj.QW(), m.switchInProj.QScales(), m.switchInProj.QBiases(), nil, nil, inds, true, m.switchInProj.QGroupSize(), m.switchInProj.QBits(), m.switchInProj.QMode(), sortedGather, s)
 		if err != nil {
 			return nil, fmt.Errorf("moe gather gate_up: %w", err)
 		}
@@ -468,10 +468,10 @@ func (m *sparseMoeBlock) forward(x tensor.Array, q *Qwen35) (tensor.Array, error
 			return nil, fmt.Errorf("moe split up: %w", err)
 		}
 	} else {
-		if gateOut, err = b.GatherQuantizedMatMul(x4d, m.switchGateProj.QW(), m.switchGateProj.QScales(), m.switchGateProj.QBiases(), nil, inds, true, m.switchGateProj.QGroupSize(), m.switchGateProj.QBits(), m.switchGateProj.QMode(), sortedGather, s); err != nil {
+		if gateOut, err = b.GatherQuantizedMatMul(x4d, m.switchGateProj.QW(), m.switchGateProj.QScales(), m.switchGateProj.QBiases(), nil, nil, inds, true, m.switchGateProj.QGroupSize(), m.switchGateProj.QBits(), m.switchGateProj.QMode(), sortedGather, s); err != nil {
 			return nil, fmt.Errorf("moe gather gate_proj: %w", err)
 		}
-		if upOut, err = b.GatherQuantizedMatMul(x4d, m.switchUpProj.QW(), m.switchUpProj.QScales(), m.switchUpProj.QBiases(), nil, inds, true, m.switchUpProj.QGroupSize(), m.switchUpProj.QBits(), m.switchUpProj.QMode(), sortedGather, s); err != nil {
+		if upOut, err = b.GatherQuantizedMatMul(x4d, m.switchUpProj.QW(), m.switchUpProj.QScales(), m.switchUpProj.QBiases(), nil, nil, inds, true, m.switchUpProj.QGroupSize(), m.switchUpProj.QBits(), m.switchUpProj.QMode(), sortedGather, s); err != nil {
 			gateOut.Free()
 			return nil, fmt.Errorf("moe gather up_proj: %w", err)
 		}
@@ -486,7 +486,7 @@ func (m *sparseMoeBlock) forward(x tensor.Array, q *Qwen35) (tensor.Array, error
 	}
 	defer actOut.Free()
 
-	downOut, err := b.GatherQuantizedMatMul(actOut, m.switchDownProj.QW(), m.switchDownProj.QScales(), m.switchDownProj.QBiases(), nil, inds, true, m.switchDownProj.QGroupSize(), m.switchDownProj.QBits(), m.switchDownProj.QMode(), sortedGather, s)
+	downOut, err := b.GatherQuantizedMatMul(actOut, m.switchDownProj.QW(), m.switchDownProj.QScales(), m.switchDownProj.QBiases(), nil, nil, inds, true, m.switchDownProj.QGroupSize(), m.switchDownProj.QBits(), m.switchDownProj.QMode(), sortedGather, s)
 	if err != nil {
 		return nil, fmt.Errorf("moe gather down_proj: %w", err)
 	}

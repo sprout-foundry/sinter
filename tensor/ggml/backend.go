@@ -3821,7 +3821,7 @@ func (g *GGMLBackend) Dequantize(w, scales, biases tensor.Array, groupSize, bits
 	return w, nil
 }
 
-func (g *GGMLBackend) GatherQuantizedMatMul(x, w, scales, biases, lhsIndices, rhsIndices tensor.Array, transpose bool, groupSize, bits int, mode string, sortedIndices bool, s tensor.Stream) (tensor.Array, error) {
+func (g *GGMLBackend) GatherQuantizedMatMul(x, w, scales, biases, globalScale, lhsIndices, rhsIndices tensor.Array, transpose bool, groupSize, bits int, mode string, sortedIndices bool, s tensor.Stream) (tensor.Array, error) {
 	// Not used by the small-model path; stubbed.
 	return nil, fmt.Errorf("ggml: GatherQuantizedMatMul not implemented")
 }

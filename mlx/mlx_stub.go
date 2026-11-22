@@ -363,7 +363,7 @@ func RandomKey(uint64) (*Array, error) {
 func RandomNormal([]int, Dtype, float32, float32, *Array, *Stream) (*Array, error) {
 	return nil, errUnavailable
 }
-func GatherQuantizedMatMul(*Array, *Array, *Array, *Array, *Array, *Array, bool, int, int, string, bool, *Stream) (*Array, error) {
+func GatherQuantizedMatMul(*Array, *Array, *Array, *Array, *Array, *Array, *Array, bool, int, int, string, bool, *Stream) (*Array, error) {
 	return nil, errUnavailable
 }
 

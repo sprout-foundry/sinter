@@ -1,0 +1,541 @@
+//go:build cgo && ((darwin && arm64) || (linux && ggml && (arm64 || amd64)))
+
+package inkling2
+
+import (
+	"fmt"
+
+	"github.com/sprout-foundry/sinter/llm"
+	"github.com/sprout-foundry/sinter/tensor"
+)
+
+// weights holds every tensor the forward pass reads. Physical layers are
+// stored once; the loop reuses the core layers' weights for each pass.
+type weights struct {
+	embedTokens *llm.Embedding
+	// lmHead is the output projection. The checkpoint never ties it to
+	// embed_tokens.
+	lmHead    *llm.Embedding
+	embedNorm tensor.Array // [hidden]
+	finalNorm tensor.Array // [hidden]
+
+	// Block-residual attention queries. nil means "no block attention" for
+	// that site.
+	finalInputQuery tensor.Array // [hidden]
+
+	// messageInputQuery is [coreLen, 4, hidden]: one learned query per loop
+	// layer per message slot (q, k, v, mlp).
+	messageInputQuery tensor.Array
+
+	layers []*layerWeights
+}
+
+// layerWeights is one physical decoder layer.
+type layerWeights struct {
+	index   int
+	isLocal bool
+	isLoop  bool
+
+	// Block-residual attention. attentionInputQuery is [hidden] on local
+	// layers and [3, hidden] on full layers; nil on layer 0, which is the
+	// first block boundary.
+	attentionInputQuery tensor.Array
+	mlpInputQuery       tensor.Array // [hidden]
+
+	inputNorm    tensor.Array // [hidden]
+	postAttnNorm tensor.Array // [hidden]
+	qInputNorm   tensor.Array // [hidden], full-attention layers only
+	kInputNorm   tensor.Array // [hidden], full-attention layers only
+	vInputNorm   tensor.Array // [hidden], full-attention layers only
+
+	attn *attnWeights
+	mlp  *moeWeights
+
+	// Post-attention and post-MLP depthwise convs, [hidden, kernel, 1].
+	postAttnConv tensor.Array
+	postMLPConv  tensor.Array
+
+	// Message gates, loop layers only. Each is a messageGateWeights set.
+	qMessageGate   *messageGateWeights
+	kMessageGate   *messageGateWeights
+	vMessageGate   *messageGateWeights
+	mlpMessageGate *messageGateWeights
+}
+
+// attnWeights holds one layer's attention projections and per-head state.
+type attnWeights struct {
+	numHeads   int
+	numKVHeads int
+	headDim    int
+
+	qProj *llm.Linear // [hidden, heads*headDim]
+	kProj *llm.Linear // [hidden, kvHeads*headDim]
+	vProj *llm.Linear // [hidden, kvHeads*headDim]
+	oProj *llm.Linear // [heads*headDim, hidden]
+	gate  *llm.Linear // [hidden, heads*headDim], sigmoid gate on the attn output
+	sink  *llm.Linear // [hidden, heads]
+
+	// Per-head learned scale and clip state.
+	qScale    tensor.Array // [heads, headDim]
+	relScale  tensor.Array // [heads, dRel]
+	relProj   tensor.Array // [dRel, relExtent]
+	relLinear *llm.Linear  // [hidden, heads*dRel]
+
+	// Depthwise convs on K and V.
+	kConv *shortConvWeights
+	vConv *shortConvWeights
+}
+
+// shortConvWeights is either a static depthwise conv (local layers) or a
+// dynamic one whose taps are mixed per token (full-attention layers).
+type shortConvWeights struct {
+	static tensor.Array // [kernel, hidden], nil for dynamic convs
+
+	// Dynamic conv: per-token taps derived from the layer input.
+	dynamicProj *llm.Linear // [hidden, kvHeads*kernel]
+}
+
+// moeWeights is one layer's sparse MoE block.
+type moeWeights struct {
+	gate     *llm.Linear  // [hidden, numExperts]
+	gateBias tensor.Array // [numExperts], e_score_correction_bias
+
+	// Expert weights, packed as 3-D tensors [numExperts, out, in].
+	gateUp *expertWeight // [E, 2*inter, hidden]
+	down   *expertWeight // [E, hidden, inter]
+}
+
+// expertWeight is a quantized expert tensor plus its per-expert global scale.
+type expertWeight struct {
+	packed    tensor.Array // U32 / U8 packed
+	scales    tensor.Array
+	globalSc  tensor.Array // [numExperts]
+	groupSize int
+	bits      int
+	mode      string
+}
+
+// messageGateWeights mixes a hidden state with a message from the previous
+// loop pass: (1 - tanh(forget)) * x + tanh(message) * message.
+type messageGateWeights struct {
+	down    *llm.Linear // [2*hidden, rank]
+	forget  *llm.Linear // [rank, hidden]
+	message *llm.Linear // [rank, hidden]
+}
+
+func loadWeights(path string, cfg *Config, b tensor.Backend, s tensor.Stream) (*weights, error) {
+	sf, err := llm.OpenSafetensors(path)
+	if err != nil {
+		return nil, err
+	}
+	defer sf.Release()
+
+	p := cfg.WeightPrefix
+	w := &weights{layers: make([]*layerWeights, cfg.NumHiddenLayers)}
+
+	// A checkpoint that fails partway through leaves the tensors loaded so
+	// far pinned on the GPU, so release them before returning the error.
+	ok := false
+	defer func() {
+		if !ok {
+			w.free()
+		}
+	}()
+
+	w.embedTokens, err = llm.LoadEmbedding(sf, p+"embed_tokens.weight", b, s, quantOf(cfg))
+	if err != nil {
+		return nil, fmt.Errorf("embed_tokens: %w", err)
+	}
+	if w.lmHead, err = llm.LoadEmbedding(sf, "lm_head.weight", b, s, quantOf(cfg)); err != nil {
+		return nil, fmt.Errorf("lm_head: %w", err)
+	}
+	if w.embedNorm, err = sf.Get(p+"embed_norm.weight", b, s); err != nil {
+		return nil, fmt.Errorf("embed_norm: %w", err)
+	}
+	if w.finalNorm, err = sf.Get(p+"norm.weight", b, s); err != nil {
+		return nil, fmt.Errorf("norm: %w", err)
+	}
+	if w.finalInputQuery, err = sf.Get(p+"final_input.query", b, s); err != nil {
+		return nil, fmt.Errorf("final_input.query: %w", err)
+	}
+	if w.messageInputQuery, err = sf.Get(p+"message_input.query", b, s); err != nil {
+		return nil, fmt.Errorf("message_input.query: %w", err)
+	}
+
+	for i := 0; i < cfg.NumHiddenLayers; i++ {
+		lw, err := loadLayer(sf, cfg, i, b, s)
+		if err != nil {
+			w.free()
+			return nil, fmt.Errorf("layer %d: %w", i, err)
+		}
+		w.layers[i] = lw
+	}
+	ok = true
+	return w, nil
+}
+
+func loadLayer(sf *llm.SafetensorsFile, cfg *Config, i int, b tensor.Backend, s tensor.Stream) (*layerWeights, error) {
+	p := fmt.Sprintf("%slayers.%d", cfg.WeightPrefix, i)
+	lw := &layerWeights{
+		index:   i,
+		isLocal: cfg.LocalLayer[i],
+		isLoop:  cfg.isLoopLayer(i),
+	}
+	var err error
+
+	// Local layers normalize once (input_layernorm) and share it across q, k
+	// and v; full-attention layers have a separate norm for each.
+	if lw.isLocal {
+		if lw.inputNorm, err = sf.Get(p+".input_layernorm.weight", b, s); err != nil {
+			return nil, fmt.Errorf("input_layernorm: %w", err)
+		}
+	} else {
+		if lw.qInputNorm, err = sf.Get(p+".q_input_layernorm.weight", b, s); err != nil {
+			return nil, fmt.Errorf("q_input_layernorm: %w", err)
+		}
+		if lw.kInputNorm, err = sf.Get(p+".k_input_layernorm.weight", b, s); err != nil {
+			return nil, fmt.Errorf("k_input_layernorm: %w", err)
+		}
+		if lw.vInputNorm, err = sf.Get(p+".v_input_layernorm.weight", b, s); err != nil {
+			return nil, fmt.Errorf("v_input_layernorm: %w", err)
+		}
+	}
+	lw.postAttnNorm, err = sf.Get(p+".post_attention_layernorm.weight", b, s)
+	if err != nil {
+		return nil, fmt.Errorf("post_attention_layernorm: %w", err)
+	}
+
+	// Layer 0 has no attention_input: it is the first block boundary, so its
+	// attention output starts a new block rather than reading prior ones.
+	if sf.Has(p + ".attention_input.query") {
+		lw.attentionInputQuery, err = sf.Get(p+".attention_input.query", b, s)
+		if err != nil {
+			return nil, fmt.Errorf("attention_input.query: %w", err)
+		}
+	}
+	if lw.mlpInputQuery, err = sf.Get(p+".mlp_input.query", b, s); err != nil {
+		return nil, fmt.Errorf("mlp_input.query: %w", err)
+	}
+
+	if lw.attn, err = loadAttention(sf, cfg, i, p, b, s); err != nil {
+		return nil, err
+	}
+	if lw.mlp, err = loadMoE(sf, cfg, p, b, s); err != nil {
+		return nil, err
+	}
+
+	if lw.postAttnConv, err = sf.Get(p+".post_attention_convolution.conv1d.weight", b, s); err != nil {
+		return nil, fmt.Errorf("post_attention_convolution: %w", err)
+	}
+	if lw.postMLPConv, err = sf.Get(p+".post_mlp_convolution.conv1d.weight", b, s); err != nil {
+		return nil, fmt.Errorf("post_mlp_convolution: %w", err)
+	}
+
+	if lw.isLoop {
+		if lw.qMessageGate, err = loadMessageGate(sf, p+".q_message_gate", b, s); err != nil {
+			return nil, err
+		}
+		if lw.kMessageGate, err = loadMessageGate(sf, p+".k_message_gate", b, s); err != nil {
+			return nil, err
+		}
+		if lw.vMessageGate, err = loadMessageGate(sf, p+".v_message_gate", b, s); err != nil {
+			return nil, err
+		}
+		if lw.mlpMessageGate, err = loadMessageGate(sf, p+".mlp_message_gate", b, s); err != nil {
+			return nil, err
+		}
+	}
+	return lw, nil
+}
+
+func loadAttention(sf *llm.SafetensorsFile, cfg *Config, i int, p string, b tensor.Backend, s tensor.Stream) (*attnWeights, error) {
+	a := &attnWeights{}
+	if cfg.LocalLayer[i] {
+		a.numHeads = cfg.SWANumHeads
+		a.numKVHeads = cfg.SWANumKVHeads
+		a.headDim = cfg.SWAHeadDim
+	} else {
+		a.numHeads = cfg.NumAttentionHeads
+		a.numKVHeads = cfg.NumKVHeads
+		a.headDim = cfg.HeadDim
+	}
+
+	ap := p + ".self_attn"
+	var err error
+	if a.qProj, err = llm.LoadLinear(sf, ap+".q_proj.weight", b, s, quantOf(cfg)); err != nil {
+		return nil, fmt.Errorf("q_proj: %w", err)
+	}
+	if a.kProj, err = llm.LoadLinear(sf, ap+".k_proj.weight", b, s, quantOf(cfg)); err != nil {
+		return nil, fmt.Errorf("k_proj: %w", err)
+	}
+	if a.vProj, err = llm.LoadLinear(sf, ap+".v_proj.weight", b, s, quantOf(cfg)); err != nil {
+		return nil, fmt.Errorf("v_proj: %w", err)
+	}
+	if a.oProj, err = llm.LoadLinear(sf, ap+".o_proj.weight", b, s, quantOf(cfg)); err != nil {
+		return nil, fmt.Errorf("o_proj: %w", err)
+	}
+	if a.gate, err = llm.LoadLinear(sf, ap+".gate_proj.weight", b, s, quantOf(cfg)); err != nil {
+		return nil, fmt.Errorf("gate_proj: %w", err)
+	}
+	if a.sink, err = llm.LoadLinear(sf, ap+".sink_proj.weight", b, s, quantOf(cfg)); err != nil {
+		return nil, fmt.Errorf("sink_proj: %w", err)
+	}
+	if a.relLinear, err = llm.LoadLinear(sf, ap+".r_proj.weight", b, s, quantOf(cfg)); err != nil {
+		return nil, fmt.Errorf("r_proj: %w", err)
+	}
+
+	if a.qScale, err = sf.Get(ap+".q_l2_clip.scale", b, s); err != nil {
+		return nil, fmt.Errorf("q_l2_clip.scale: %w", err)
+	}
+	if a.relScale, err = sf.Get(ap+".rel_l2_clip.scale", b, s); err != nil {
+		return nil, fmt.Errorf("rel_l2_clip.scale: %w", err)
+	}
+	if a.relProj, err = sf.Get(ap+".rel_logits_proj.proj", b, s); err != nil {
+		return nil, fmt.Errorf("rel_logits_proj.proj: %w", err)
+	}
+
+	if a.kConv, err = loadShortConv(sf, cfg, ap+".k_sconv", i, b, s); err != nil {
+		return nil, fmt.Errorf("k_sconv: %w", err)
+	}
+	if a.vConv, err = loadShortConv(sf, cfg, ap+".v_sconv", i, b, s); err != nil {
+		return nil, fmt.Errorf("v_sconv: %w", err)
+	}
+	return a, nil
+}
+
+func loadShortConv(sf *llm.SafetensorsFile, cfg *Config, p string, i int, b tensor.Backend, s tensor.Stream) (*shortConvWeights, error) {
+	c := &shortConvWeights{}
+	var err error
+	if cfg.LocalLayer[i] {
+		// Local layers use a plain depthwise conv.
+		c.static, err = sf.Get(p+".conv1d.weight", b, s)
+		return c, err
+	}
+	// Full-attention layers mix a static tap bank with per-token taps.
+	if c.static, err = sf.Get(p+".static_weight", b, s); err != nil {
+		return nil, fmt.Errorf("static_weight: %w", err)
+	}
+	if c.dynamicProj, err = llm.LoadLinear(sf, p+".weight_proj.weight", b, s, quantOf(cfg)); err != nil {
+		return nil, fmt.Errorf("weight_proj: %w", err)
+	}
+	return c, nil
+}
+
+func loadMoE(sf *llm.SafetensorsFile, cfg *Config, p string, b tensor.Backend, s tensor.Stream) (*moeWeights, error) {
+	m := &moeWeights{}
+	mp := p + ".mlp"
+	var err error
+
+	// The router stays in fp32; the reference's cast_predicate excludes it
+	// from quantization.
+	if m.gate, err = llm.LoadLinear(sf, mp+".gate.weight", b, s, nil); err != nil {
+		return nil, fmt.Errorf("moe gate: %w", err)
+	}
+	if m.gateBias, err = sf.Get(mp+".gate.e_score_correction_bias", b, s); err != nil {
+		return nil, fmt.Errorf("moe gate bias: %w", err)
+	}
+	if m.gateUp, err = loadExpertWeight(sf, mp+".experts.gate_up_proj", b, s); err != nil {
+		return nil, fmt.Errorf("moe gate_up_proj: %w", err)
+	}
+	if m.down, err = loadExpertWeight(sf, mp+".experts.down_proj", b, s); err != nil {
+		return nil, fmt.Errorf("moe down_proj: %w", err)
+	}
+	return m, nil
+}
+
+// expertMode derives the MLX quant mode, bit width and group size for an
+// expert tensor from its packed weight and scale shapes rather than from the
+// config, because the checkpoint mixes quant schemes across layers (NVFP4 on
+// the early experts, MXFP8 on the last four) while config.json carries only
+// the affine scheme used for the dense weights.
+//
+// The logical tensor is [E, out, in]. The packed weight's last axis holds
+// 32-bit words, so bits = words*32/in. The scale grid's last axis holds one
+// scale per group, so groupSize = in/scaleCols.
+func expertMode(packed, scales tensor.Array) (mode string, bits, groupSize int) {
+	ps, ss := packed.Shape(), scales.Shape()
+	if len(ps) < 2 || len(ss) < 2 {
+		return "affine", 4, 64
+	}
+	words := ps[len(ps)-1]
+	scaleCols := ss[len(ss)-1]
+	if scaleCols == 0 || words == 0 {
+		return "affine", 4, 64
+	}
+	// Packed words are 32-bit in this checkpoint; a byte-packed export would
+	// need 8 bits per word instead.
+	wordBits := 32
+	if packed.Dtype() == tensor.UInt8 {
+		wordBits = 8
+	}
+
+	// in = scaleCols * groupSize and in = words*32/bits, so
+	// bits/groupSize = words*32/(scaleCols*in). Solve by trying the block
+	// widths MLX supports.
+	for _, g := range []int{16, 32, 64, 128} {
+		in := scaleCols * g
+		if in == 0 || words*wordBits%in != 0 {
+			continue
+		}
+		b := words * wordBits / in
+		if b != 4 && b != 8 {
+			continue
+		}
+		m := "affine"
+		if scales.Dtype() == tensor.UInt8 {
+			// A byte-wide scale grid with a per-expert global scale is the
+			// narrow-float family, not affine.
+			if b == 4 {
+				m = "nvfp4"
+			} else {
+				m = "mxfp8"
+			}
+		}
+		return m, b, g
+	}
+	return "affine", 4, 64
+}
+
+func loadExpertWeight(sf *llm.SafetensorsFile, base string, b tensor.Backend, s tensor.Stream) (*expertWeight, error) {
+	e := &expertWeight{}
+	var err error
+	if e.packed, err = sf.Get(base+".weight", b, s); err != nil {
+		return nil, fmt.Errorf("weight: %w", err)
+	}
+	if e.scales, err = sf.Get(base+".scales", b, s); err != nil {
+		return nil, fmt.Errorf("scales: %w", err)
+	}
+	if sf.Has(base + ".global_scale") {
+		if e.globalSc, err = sf.Get(base+".global_scale", b, s); err != nil {
+			return nil, fmt.Errorf("global_scale: %w", err)
+		}
+	}
+	e.mode, e.bits, e.groupSize = expertMode(e.packed, e.scales)
+	return e, nil
+}
+
+func loadMessageGate(sf *llm.SafetensorsFile, p string, b tensor.Backend, s tensor.Stream) (*messageGateWeights, error) {
+	g := &messageGateWeights{}
+	var err error
+	// The gate projections are stored in fp32 and are small; load them full
+	// precision regardless of the checkpoint's quantization.
+	if g.down, err = llm.LoadLinear(sf, p+".down_proj.weight", b, s, nil); err != nil {
+		return nil, fmt.Errorf("%s down_proj: %w", p, err)
+	}
+	if g.forget, err = llm.LoadLinear(sf, p+".forget_gate_proj.weight", b, s, nil); err != nil {
+		return nil, fmt.Errorf("%s forget_gate_proj: %w", p, err)
+	}
+	if g.message, err = llm.LoadLinear(sf, p+".message_gate_proj.weight", b, s, nil); err != nil {
+		return nil, fmt.Errorf("%s message_gate_proj: %w", p, err)
+	}
+	return g, nil
+}
+
+func quantOf(cfg *Config) *llm.QuantConfig {
+	if cfg.Quantization == nil {
+		return nil
+	}
+	return &llm.QuantConfig{
+		GroupSize: cfg.Quantization.GroupSize,
+		Bits:      cfg.Quantization.Bits,
+		Mode:      cfg.Quantization.Mode,
+	}
+}
+
+func (w *weights) free() {
+	if w.embedTokens != nil {
+		w.embedTokens.Free()
+	}
+	if w.lmHead != nil {
+		w.lmHead.Free()
+	}
+	freeArr(w.embedNorm)
+	freeArr(w.finalNorm)
+	freeArr(w.finalInputQuery)
+	freeArr(w.messageInputQuery)
+	for _, lw := range w.layers {
+		if lw != nil {
+			lw.free()
+		}
+	}
+}
+
+func (lw *layerWeights) free() {
+	freeArr(lw.attentionInputQuery)
+	freeArr(lw.mlpInputQuery)
+	freeArr(lw.inputNorm)
+	freeArr(lw.postAttnNorm)
+	freeArr(lw.qInputNorm)
+	freeArr(lw.kInputNorm)
+	freeArr(lw.vInputNorm)
+	freeArr(lw.postAttnConv)
+	freeArr(lw.postMLPConv)
+	if lw.attn != nil {
+		lw.attn.free()
+	}
+	if lw.mlp != nil {
+		lw.mlp.free()
+	}
+	for _, g := range []*messageGateWeights{lw.qMessageGate, lw.kMessageGate, lw.vMessageGate, lw.mlpMessageGate} {
+		if g != nil {
+			g.free()
+		}
+	}
+}
+
+func (a *attnWeights) free() {
+	for _, l := range []*llm.Linear{a.qProj, a.kProj, a.vProj, a.oProj, a.gate, a.sink, a.relLinear} {
+		if l != nil {
+			l.Free()
+		}
+	}
+	freeArr(a.qScale)
+	freeArr(a.relScale)
+	freeArr(a.relProj)
+	if a.kConv != nil {
+		a.kConv.free()
+	}
+	if a.vConv != nil {
+		a.vConv.free()
+	}
+}
+
+func (c *shortConvWeights) free() {
+	freeArr(c.static)
+	if c.dynamicProj != nil {
+		c.dynamicProj.Free()
+	}
+}
+
+func (m *moeWeights) free() {
+	if m.gate != nil {
+		m.gate.Free()
+	}
+	freeArr(m.gateBias)
+	if m.gateUp != nil {
+		m.gateUp.free()
+	}
+	if m.down != nil {
+		m.down.free()
+	}
+}
+
+func (e *expertWeight) free() {
+	freeArr(e.packed)
+	freeArr(e.scales)
+	freeArr(e.globalSc)
+}
+
+func (g *messageGateWeights) free() {
+	for _, l := range []*llm.Linear{g.down, g.forget, g.message} {
+		if l != nil {
+			l.Free()
+		}
+	}
+}
+
+func freeArr(a tensor.Array) {
+	if a != nil {
+		a.Free()
+	}
+}

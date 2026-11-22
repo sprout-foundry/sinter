@@ -281,6 +281,12 @@ func LoadConfig(path string) (ModelConfig, error) {
 				}
 			}
 		}
+	case "inkling2_loop", "inkling2_loop_text":
+		// The loop, message and block-residual settings live in text_config
+		// and are read by the architecture itself; only the shared decoder
+		// fields are mapped here.
+		cfg.Arch = "inkling2_loop_text"
+		cfg.WeightPrefix = "model.language_model."
 	case "lfm2":
 		cfg.WeightPrefix = "model."
 		// Liquid's config dialect declares the conv/attention mix via

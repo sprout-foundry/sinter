@@ -204,7 +204,9 @@ type Backend interface {
 	// Quantization
 	Quantize(w Array, groupSize, bits int, mode string, s Stream) ([]Array, error)
 	QuantizedMatMul(x, w, scales Array, biases Array, transpose bool, groupSize, bits int, mode string, s Stream) (Array, error)
-	GatherQuantizedMatMul(x, w, scales, biases, lhsIndices, rhsIndices Array, transpose bool, groupSize, bits int, mode string, sortedIndices bool, s Stream) (Array, error)
+	// globalScale carries the per-expert scale of narrow-float quant modes
+	// (NVFP4, MXFP8); pass nil for affine quantization.
+	GatherQuantizedMatMul(x, w, scales, biases, globalScale, lhsIndices, rhsIndices Array, transpose bool, groupSize, bits int, mode string, sortedIndices bool, s Stream) (Array, error)
 	Dequantize(w, scales, biases Array, groupSize, bits int, mode string, s Stream) (Array, error)
 
 	// RandomNormalKey fills shape with standard-normal samples derived from

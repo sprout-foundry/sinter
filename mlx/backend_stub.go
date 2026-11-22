@@ -189,7 +189,7 @@ func (b *stubBackend) Quantize(tensor.Array, int, int, string, tensor.Stream) ([
 func (b *stubBackend) QuantizedMatMul(tensor.Array, tensor.Array, tensor.Array, tensor.Array, bool, int, int, string, tensor.Stream) (tensor.Array, error) {
 	return nil, errUnavailable
 }
-func (b *stubBackend) GatherQuantizedMatMul(tensor.Array, tensor.Array, tensor.Array, tensor.Array, tensor.Array, tensor.Array, bool, int, int, string, bool, tensor.Stream) (tensor.Array, error) {
+func (b *stubBackend) GatherQuantizedMatMul(tensor.Array, tensor.Array, tensor.Array, tensor.Array, tensor.Array, tensor.Array, tensor.Array, bool, int, int, string, bool, tensor.Stream) (tensor.Array, error) {
 	return nil, errUnavailable
 }
 func (b *stubBackend) Dequantize(tensor.Array, tensor.Array, tensor.Array, int, int, string, tensor.Stream) (tensor.Array, error) {

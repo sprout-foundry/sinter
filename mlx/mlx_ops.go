@@ -157,7 +157,9 @@ func QuantizedMatMul(x, w, scales *Array, biases *Array, transpose bool, groupSi
 // GatherQuantizedMatMul computes x @ dequant(w[indices])^T per-expert.
 // w is [num_experts, out, in_packed], scales/biases are [num_experts, out, in/group].
 // rhs_indices selects which expert each token uses. Used for MoE inference.
-func GatherQuantizedMatMul(x, w, scales, biases *Array, lhsIndices, rhsIndices *Array, transpose bool, groupSize, bits int, mode string, sortedIndices bool, s *Stream) (*Array, error) {
+// globalScale is the per-expert scale of the narrow-float quant modes (NVFP4,
+// MXFP8); nil for affine quantization.
+func GatherQuantizedMatMul(x, w, scales, biases, globalScale *Array, lhsIndices, rhsIndices *Array, transpose bool, groupSize, bits int, mode string, sortedIndices bool, s *Stream) (*Array, error) {
 	out := newOutput()
 	gs := C.mlx_optional_int{value: C.int(groupSize), has_value: true}
 	bs := C.mlx_optional_int{value: C.int(bits), has_value: true}
@@ -171,7 +173,11 @@ func GatherQuantizedMatMul(x, w, scales, biases *Array, lhsIndices, rhsIndices *
 	if lhsIndices != nil {
 		lhsH = lhsIndices.cHandle()
 	}
-	rc := C.mlx_gather_qmm(&out, x.cHandle(), w.cHandle(), scales.cHandle(), biasH, lhsH, rhsIndices.cHandle(), C.bool(transpose), gs, bs, cMode, C.mlx_array{}, C.bool(sortedIndices), s.cHandle())
+	var globalH C.mlx_array
+	if globalScale != nil {
+		globalH = globalScale.cHandle()
+	}
+	rc := C.mlx_gather_qmm(&out, x.cHandle(), w.cHandle(), scales.cHandle(), biasH, lhsH, rhsIndices.cHandle(), C.bool(transpose), gs, bs, cMode, globalH, C.bool(sortedIndices), s.cHandle())
 	return wrapResult(out, rc, "gather_qmm")
 }
 
