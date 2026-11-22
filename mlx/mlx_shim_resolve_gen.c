@@ -134,7 +134,7 @@ int mlx_shim_resolve_dispatch(void* handle, mlx_shim_dispatch_t* d) {
   p = dlsym(handle, "mlx_gather");
   if (!p) return 0; d->mlx_gather = (int (*)(mlx_array* res, const mlx_array a, const mlx_vector_array indices, const int* axes, size_t axes_num, const int* slice_sizes, size_t slice_sizes_num, const mlx_stream s))p;
   p = dlsym(handle, "mlx_gather_qmm");
-  if (!p) return 0; d->mlx_gather_qmm = (int (*)(mlx_array* res, const mlx_array x, const mlx_array w, const mlx_array scales, const mlx_array biases , const mlx_array lhs_indices , const mlx_array rhs_indices , bool transpose, mlx_optional_int group_size, mlx_optional_int bits, const char* mode, bool sorted_indices, const mlx_stream s))p;
+  if (!p) return 0; d->mlx_gather_qmm = (int (*)(mlx_array* res, const mlx_array x, const mlx_array w, const mlx_array scales, const mlx_array biases , const mlx_array lhs_indices , const mlx_array rhs_indices , bool transpose, mlx_optional_int group_size, mlx_optional_int bits, const char* mode, const mlx_array global_scale , bool sorted_indices, const mlx_stream s))p;
   p = dlsym(handle, "mlx_gather_single");
   if (!p) return 0; d->mlx_gather_single = (int (*)(mlx_array* res, const mlx_array a, const mlx_array indices, int axis, const int* slice_sizes, size_t slice_sizes_num, const mlx_stream s))p;
   p = dlsym(handle, "mlx_get_active_memory");

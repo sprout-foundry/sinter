@@ -22,7 +22,7 @@
 // aligned with them — any drift silently corrupts the ABI.
 //
 // No build-time dependency on the MLX C library: the headers are vendored
-// under mlxc_headers/ (mlx-c v0.6.0, MIT) and libmlxc is dlopen'd at runtime
+// under mlxc_headers/ (mlx-c v0.8.0, MIT) and libmlxc is dlopen'd at runtime
 // by mlx_shim.c (see that file for the candidate paths). The package builds
 // and the binary runs without the mlx-c Homebrew formula; Available() is
 // false when the library is absent.

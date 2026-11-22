@@ -171,7 +171,7 @@ func GatherQuantizedMatMul(x, w, scales, biases *Array, lhsIndices, rhsIndices *
 	if lhsIndices != nil {
 		lhsH = lhsIndices.cHandle()
 	}
-	rc := C.mlx_gather_qmm(&out, x.cHandle(), w.cHandle(), scales.cHandle(), biasH, lhsH, rhsIndices.cHandle(), C.bool(transpose), gs, bs, cMode, C.bool(sortedIndices), s.cHandle())
+	rc := C.mlx_gather_qmm(&out, x.cHandle(), w.cHandle(), scales.cHandle(), biasH, lhsH, rhsIndices.cHandle(), C.bool(transpose), gs, bs, cMode, C.mlx_array{}, C.bool(sortedIndices), s.cHandle())
 	return wrapResult(out, rc, "gather_qmm")
 }
 
