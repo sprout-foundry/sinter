@@ -44,7 +44,18 @@ var (
 	closureMu     sync.Mutex
 	closureNextID int
 	closures      = map[int]ClosureFunc{}
+	// lastClosureErr holds the most recent Go-side closure body error, since
+	// the C shim can only report a non-zero return code.
+	lastClosureErr error
 )
+
+// LastClosureError returns the Go error from the most recent failed closure
+// body, or nil.
+func LastClosureError() error {
+	closureMu.Lock()
+	defer closureMu.Unlock()
+	return lastClosureErr
+}
 
 // NewClosure registers fn and creates an MLX closure whose body is the C
 // shim. The payload is a C-malloc'd copy of the registry id (never a Go
@@ -254,6 +265,11 @@ func mlxGoClosureApply(res *C.mlx_vector_array, input C.mlx_vector_array, payloa
 
 	outputs, err := fn(inputs)
 	if err != nil {
+		// MLX only sees the non-zero return, so a body error would otherwise
+		// surface as an opaque generic failure. Keep it for the caller.
+		closureMu.Lock()
+		lastClosureErr = err
+		closureMu.Unlock()
 		return 1
 	}
 	raw := make([]C.mlx_array, len(outputs))
