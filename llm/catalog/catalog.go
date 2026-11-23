@@ -115,6 +115,18 @@ var ModelCatalog = []CatalogModel{
 		MinRAMSuggested: 48 * gb,
 	},
 	{
+		// Inkling 2 Mini (Thinking Machines): a looped MoE decoder with
+		// NVFP4 experts, so it needs the MLX backend. Explicit only — it is
+		// a candidate under evaluation, not a default, and its first token
+		// costs a full 48-visit decode.
+		Name:            "inkling-2-mini",
+		Dir:             "inkling-2-mini-4bit",
+		HFRepo:          "mlx-community/Inkling-2-Mini-4bit",
+		MinRAMSelect:    32 * gb,
+		MinRAMSuggested: math.MaxUint64,
+		ExplicitOnly:    true,
+	},
+	{
 		// Edge0-35B-A3B-preview: the same qwen3_5_moe language model as the
 		// entry above, minus the vision tower and MTP head, with a rank-16
 		// Recover-LoRA shipped alongside the base checkpoint (merged at load

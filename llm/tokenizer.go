@@ -29,6 +29,11 @@ type Tokenizer struct {
 	// miniCPM5Stop marks a MiniCPM5 vocab: Model load adds </s> (id 1) as
 	// an extra stop token — see LoadTokenizer and NewModel.
 	miniCPM5Stop bool
+	// inklingStop marks an Inkling 2 vocab: Model load adds <|end_message|>
+	// as an extra stop token and maps the thinking markers to its
+	// <|content_thinking|>/<|end_message|> pair — see LoadTokenizer and
+	// Model.initThinking.
+	inklingStop bool
 	// specialTokens maps every added token (atomic, not BPE-decomposed) to its
 	// ID. HuggingFace registers all added_tokens as single units regardless of
 	// the Special flag — <think>/</think> are added but not Special, and must
@@ -117,7 +122,7 @@ func LoadTokenizer(path string) (*Tokenizer, error) {
 		switch at.Content {
 		case "<|endoftext|>":
 			tok.bosID = at.ID
-		case "<|im_end|>", "<eos>", "<|end|>":
+		case "<|im_end|>", "<eos>", "<|end|>", "<|content_model_end_sampling|>":
 			tok.eosID = at.ID
 		}
 	}
@@ -145,6 +150,16 @@ func LoadTokenizer(path string) (*Tokenizer, error) {
 	// (observed: "```</s></s>" on greedy runs).
 	if tok.isMiniCPM5() {
 		tok.miniCPM5Stop = true
+	}
+
+	// Inkling 2: the reference template closes every message with
+	// <|end_message|>, and generation stops on <|content_model_end_sampling|>
+	// (config.json eos_token_id). The model also emits <|end_message|> when
+	// it ends a turn, and the template's own history rendering keeps it, so
+	// leaving it out of the stop set would run the turn into the next
+	// <|message_user|> header. Detected from the vocab, not the wrapper.
+	if tok.isInkling() {
+		tok.inklingStop = true
 	}
 
 	// Qwen3.8-style tokenizer detection. Two independent markers, both read
@@ -684,6 +699,10 @@ type hfAddedToken struct {
 // via shouldFilterToken. Models without thinking tokens (plain qwen3) ignore
 // the marker harmlessly.
 func (t *Tokenizer) FormatChat(messages []ChatMessage) string {
+	// Inkling 2 frames messages with its own role/content tokens.
+	if t.isInkling() {
+		return t.formatInklingChat(messages)
+	}
 	// LFM2 uses its own chat format with BOS and <think> markers
 	if _, isLFM2 := t.vocab["<|im_start|>"]; isLFM2 && t.bosID > 0 && t.specialTokens["<|startoftext|>"] > 0 {
 		return t.formatLFM2Chat(messages)
@@ -758,6 +777,9 @@ func (t *Tokenizer) formatMiniCPM5Body(messages []ChatMessage) string {
 // content (system prompt + tool definitions) shared by many otherwise-
 // unrelated conversations — see Model.WarmSystemPrefix.
 func (t *Tokenizer) FormatChatPrefix(messages []ChatMessage) string {
+	if t.isInkling() {
+		return t.formatInklingBody(messages)
+	}
 	if _, isLFM2 := t.vocab["<|im_start|>"]; isLFM2 && t.bosID > 0 && t.specialTokens["<|startoftext|>"] > 0 {
 		return "<|startoftext|>" + t.formatLFM2Body(messages)
 	}
@@ -771,6 +793,54 @@ func (t *Tokenizer) FormatChatPrefix(messages []ChatMessage) string {
 		return t.formatPreserveThinkingBody(messages)
 	}
 	return t.formatQwenBody(messages)
+}
+
+// isInkling reports whether this vocab is Inkling 2's: the message/content
+// framing tokens (<|message_user|>, <|content_text|>, <|end_message|>) that
+// no other family in this package uses.
+func (t *Tokenizer) isInkling() bool {
+	_, hasUser := t.specialTokens["<|message_user|>"]
+	_, hasEnd := t.specialTokens["<|end_message|>"]
+	return hasUser && hasEnd
+}
+
+// formatInklingChat renders Inkling 2's chat format and the generation cue.
+// Each message is <|message_ROLE|><|content_text|>body<|end_message|>. The
+// reference template (chat_template.jinja) prepends a thinking-effort system
+// message before the first non-system turn and closes assistant turns with
+// <|content_model_end_sampling|>; the effort message is omitted here (it is a
+// sampling knob, not conversation state). The cue opens the thinking block,
+// which is the template's default effort (0.9): the model writes its
+// reasoning, then closes it and writes its answer.
+func (t *Tokenizer) formatInklingChat(messages []ChatMessage) string {
+	return t.formatInklingBody(messages) + "<|message_model|><|content_thinking|>"
+}
+
+func (t *Tokenizer) formatInklingBody(messages []ChatMessage) string {
+	var sb strings.Builder
+	for _, msg := range messages {
+		switch msg.Role {
+		case "assistant":
+			sb.WriteString("<|message_model|>")
+		case "system":
+			sb.WriteString("<|message_system|>")
+		case "tool":
+			sb.WriteString("<|message_tool|>")
+		default:
+			sb.WriteString("<|message_user|>")
+		}
+		if msg.ReasoningContent != "" {
+			sb.WriteString("<|content_thinking|>")
+			sb.WriteString(msg.ReasoningContent)
+			sb.WriteString("<|end_message|>")
+		}
+		if msg.Content != "" || msg.ReasoningContent == "" {
+			sb.WriteString("<|content_text|>")
+			sb.WriteString(msg.Content)
+			sb.WriteString("<|end_message|>")
+		}
+	}
+	return sb.String()
 }
 
 func (t *Tokenizer) formatLFM2Chat(messages []ChatMessage) string {

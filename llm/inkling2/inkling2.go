@@ -39,6 +39,15 @@ type Model struct {
 	// dtype is the model's compute dtype; the residual stream is carried in
 	// it between layers.
 	dtype tensor.Dtype
+
+	// distIdx/distMask cache the single-query relative-bias distance table,
+	// which depends only on the key offset and context length.
+	distIdx  []int32
+	distMask []float32
+
+	// cd is the compiled decode closure, live only for the duration of a
+	// generation. Nil outside compiled decode.
+	cd *compiledDecode
 }
 
 // New builds the architecture from the engine's model config. Inkling's

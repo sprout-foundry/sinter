@@ -5,6 +5,7 @@ package inkling2
 import (
 	"context"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/sprout-foundry/sinter/llm"
@@ -35,4 +36,22 @@ func TestEngineGenerate(t *testing.T) {
 		t.Fatal("no tokens generated")
 	}
 	t.Logf("generated %d tokens: %v", len(tokens), tokens)
+
+	// The chat path must stop on the checkpoint's own terminators rather
+	// than running into the next role header.
+	prompt := m.FormatChatForModel([]llm.ChatMessage{{Role: "user", Content: "What is the capital of France?"}})
+	var chat []int
+	cfg = llm.GenerateConfig{MaxTokens: 120, Temperature: 0, ThinkingTokens: true}
+	if err := m.Generate(context.Background(), prompt, cfg, func(id int) { chat = append(chat, id) }); err != nil {
+		t.Fatalf("Generate chat: %v", err)
+	}
+	t.Logf("chat text: %q", m.Tokenizer().Decode(chat))
+	for _, id := range chat {
+		if id == 200006 || id == 200010 {
+			t.Fatalf("terminator %d surfaced in the output", id)
+		}
+	}
+	if strings.Contains(m.Tokenizer().Decode(chat), "<|message_") {
+		t.Errorf("chat output ran past the turn terminator: %q", m.Tokenizer().Decode(chat))
+	}
 }

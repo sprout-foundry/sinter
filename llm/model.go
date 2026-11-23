@@ -274,6 +274,11 @@ func NewModelWithBackend(modelDir string, backend tensor.Backend) (*Model, error
 	if tok.miniCPM5Stop {
 		cfg.StopTokenIDs = append(cfg.StopTokenIDs, 1)
 	}
+	// Inkling 2 closes a turn with <|end_message|>; generation must stop
+	// there or it runs on into the next role header.
+	if tok.inklingStop {
+		cfg.StopTokenIDs = append(cfg.StopTokenIDs, tok.IDOf("<|end_message|>"))
+	}
 	log.Printf("llm: resolved EOSTokenID=%d (tokenizer EOSID=%d, config.json eos_token_id raw pre-fallback logged above if mismatched)", cfg.EOSTokenID, tok.EOSID())
 
 	// Weights are loaded using the default stream; actual inference creates
@@ -343,6 +348,11 @@ func NewModelFromFiles(modelPath, configPath, tokenizerPath string) (*Model, err
 	if tok.miniCPM5Stop {
 		cfg.StopTokenIDs = append(cfg.StopTokenIDs, 1)
 	}
+	// Inkling 2 closes a turn with <|end_message|>; generation must stop
+	// there or it runs on into the next role header.
+	if tok.inklingStop {
+		cfg.StopTokenIDs = append(cfg.StopTokenIDs, tok.IDOf("<|end_message|>"))
+	}
 
 	// Pin to this OS thread for the whole load; see NewModel for why.
 	runtime.LockOSThread()
@@ -382,6 +392,12 @@ func (m *Model) initThinking() {
 	}
 	m.thinkID = m.tokenizer.IDOf("<think>")
 	m.endThinkID = m.tokenizer.IDOf("</think>")
+	// Inkling 2 frames reasoning as <|content_thinking|>...<|end_message|>
+	// instead of think...end_think, so the same filter needs those IDs.
+	if m.tokenizer.inklingStop {
+		m.thinkID = m.tokenizer.IDOf("<|content_thinking|>")
+		m.endThinkID = m.tokenizer.IDOf("<|end_message|>")
+	}
 	m.inThinkBlock = false
 	m.multimodalIDs = m.tokenizer.multimodalTokenIDs()
 }

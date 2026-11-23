@@ -65,6 +65,8 @@ func (m *Model) attention(lw *layerWeights, qIn, kIn, vIn, pos tensor.Array, seq
 	if err != nil {
 		return nil, nil, fmt.Errorf("v_proj: %w", err)
 	}
+	defer q.Free()
+	defer k.Free()
 	defer v.Free()
 
 	// Q: per-head learned scale, L2 clip, and log scaling on full layers.
@@ -153,11 +155,53 @@ func (m *Model) attention(lw *layerWeights, qIn, kIn, vIn, pos tensor.Array, seq
 		}
 	}
 
+	// Local layers see only the trailing window of history. The cache keeps
+	// every key (later full-attention layers and the next turn's prefix
+	// still need them), so the window is applied here: drop the keys no
+	// query can reach, then band-mask the remainder. Without this a local
+	// layer attends arbitrarily far back, outside the window it was trained
+	// on, and a cached decode drifts from a full prefill once the prompt
+	// passes the window.
+	//
+	// Without a cache the keys are only this call's tokens, which start at
+	// startPos; with one they are the whole history from position 0.
+	kvStart := 0
+	if cache == nil {
+		kvStart = startPos
+	}
+	if lw.isLocal && cfg.SlidingWindow > 0 {
+		kvLen := kAttn.Shape()[2]
+		// The bias bank is also bounded by rel_extent, so keys older than
+		// that contribute nothing anyway; this just stops the softmax from
+		// paying for them.
+		window := cfg.SlidingWindow
+		if cfg.RelExtent > 0 && cfg.RelExtent < window {
+			window = cfg.RelExtent
+		}
+		// Query i may see keys from startPos+i-window+1 onward, so the
+		// block's first query decides the cut. The band mask below drops
+		// the rest, which keeps a delta prefill consistent with a full one.
+		lo := startPos - window + 1 - kvStart
+		if lo > kvLen {
+			lo = kvLen
+		}
+		if lo > 0 {
+			sl, serr := m.sliceKV(kAttn, vAttn, lo)
+			if serr != nil {
+				return nil, nil, fmt.Errorf("window slice: %w", serr)
+			}
+			defer sl.k.Free()
+			defer sl.v.Free()
+			kAttn, vAttn = sl.k, sl.v
+			kvStart += lo
+		}
+	}
+
 	// Learned relative-position bias, [B, heads, L, L].
 	// Take the key length from the arrays actually being attended over, so
-	// a sliding-window cache that returns a shorter window still lines up.
+	// a sliding-window slice that returns a shorter window still lines up.
 	kvLen := kAttn.Shape()[2]
-	bias, err := m.relativeBias(a, lw, qNormed, pos, seqLen, kvLen, startPos)
+	bias, err := m.relativeBias(a, lw, qNormed, pos, seqLen, kvLen, startPos, kvStart)
 	if err != nil {
 		return nil, nil, fmt.Errorf("relative bias: %w", err)
 	}
@@ -175,12 +219,11 @@ func (m *Model) attention(lw *layerWeights, qIn, kIn, vIn, pos tensor.Array, seq
 	}
 	defer sinks.Free()
 
-	ctx, err := m.attend(q, kAttn, vAttn, bias, sinks, lw.isLocal, seqLen, kvLen)
+	ctx, err := m.attend(q, kAttn, vAttn, bias, sinks, lw.isLocal, seqLen, kvLen, kvStart, startPos)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer ctx.Free()
-
 	// [B, heads, L, headDim] -> [B, L, heads*headDim].
 	merged, err := m.b.TransposeAxes(ctx, []int{0, 2, 1, 3}, m.s)
 	if err != nil {
@@ -447,7 +490,7 @@ func (m *Model) causalWindows(x, state tensor.Array, kernel, seqLen, numHeads, h
 }
 
 // relativeBias computes the learned bias-vs-distance term, [B, heads, L, L].
-func (m *Model) relativeBias(a *attnWeights, lw *layerWeights, x, pos tensor.Array, seqLen, kvLen, startPos int) (tensor.Array, error) {
+func (m *Model) relativeBias(a *attnWeights, lw *layerWeights, x, pos tensor.Array, seqLen, kvLen, startPos, kvStart int) (tensor.Array, error) {
 	cfg := m.cfg
 	o := m.o
 
@@ -500,29 +543,40 @@ func (m *Model) relativeBias(a *attnWeights, lw *layerWeights, x, pos tensor.Arr
 
 	// Gather by distance: each query row picks the column for its distance
 	// to each key, zero outside [0, extent).
-	return m.gatherByDistance(logits, seqLen, kvLen, startPos)
+	return m.gatherByDistance(logits, seqLen, kvLen, startPos, kvStart)
 }
 
 // gatherByDistance turns [B, heads, L, extent] bias banks into
 // [B, heads, qLen, kvLen] by selecting the column matching each distance.
-func (m *Model) gatherByDistance(bank tensor.Array, seqLen, kvLen, startPos int) (tensor.Array, error) {
+func (m *Model) gatherByDistance(bank tensor.Array, seqLen, kvLen, startPos, kvStart int) (tensor.Array, error) {
 	extent := bank.Shape()[3]
 
-	// Query i sits at absolute position startPos+i. With a cache the key
-	// block starts earlier, at startPos-(kvLen-seqLen), so the distance to
-	// key j is i-j+offset. Outside [0, extent) the bias is zero.
-	offset := kvLen - seqLen
-	idx := make([]int32, seqLen*kvLen)
-	mask := make([]float32, seqLen*kvLen)
-	for i := 0; i < seqLen; i++ {
-		for j := 0; j < kvLen; j++ {
-			d := i - j + offset
-			if d < 0 || d >= extent {
-				idx[i*kvLen+j] = 0
-				mask[i*kvLen+j] = 0
-			} else {
-				idx[i*kvLen+j] = int32(d)
-				mask[i*kvLen+j] = 1
+	// Query i sits at absolute position startPos+i and key j at kvStart+j,
+	// so the distance is startPos+i-kvStart-j. Outside [0, extent) the bias
+	// is zero.
+	//
+	// At decode the query is a single position, so every row of the index
+	// table is the same distance run. Building it on the CPU per layer per
+	// token is measurable overhead, so the run is cached and only the
+	// leading kvLen entries are used.
+	offset := startPos - kvStart
+	var idx []int32
+	var mask []float32
+	if seqLen == 1 {
+		idx, mask = m.decodeDistance(offset, extent, kvLen)
+	} else {
+		idx = make([]int32, seqLen*kvLen)
+		mask = make([]float32, seqLen*kvLen)
+		for i := 0; i < seqLen; i++ {
+			for j := 0; j < kvLen; j++ {
+				d := i - j + offset
+				if d < 0 || d >= extent {
+					idx[i*kvLen+j] = 0
+					mask[i*kvLen+j] = 0
+				} else {
+					idx[i*kvLen+j] = int32(d)
+					mask[i*kvLen+j] = 1
+				}
 			}
 		}
 	}
@@ -559,18 +613,38 @@ func (m *Model) gatherByDistance(bank tensor.Array, seqLen, kvLen, startPos int)
 	return out, nil
 }
 
-// attend computes attention over the cached keys and values. seqLen is the
-// number of query positions; kvLen is the number of key positions, which is
-// larger than seqLen once a decode step attends to a cached prefix.
-func (m *Model) attend(q, k, v, bias, sinks tensor.Array, isLocal bool, seqLen, kvLen int) (tensor.Array, error) {
+// attend runs attention over the cached keys and values. seqLen is the
+// number of query positions and kvLen the number of keys; kvStart is the
+// absolute position of the first key (0 unless a window was applied) and
+// startPos that of the first query. bias is additive and, for a single query,
+// is the whole mask.
+//
+// The attention sink is one extra logit per query per head. It runs as an
+// extra score column: append it to the scores, softmax, drop the column.
+func (m *Model) attend(q, k, v, bias, sinks tensor.Array, isLocal bool, seqLen, kvLen, kvStart, startPos int) (tensor.Array, error) {
 	headDim := q.Shape()[3]
 	scale := float32(1.0 / math.Sqrt(float64(headDim)))
 
-	// Expand KV heads to match query heads: [B, kvHeads, L, D] -> [B, heads, L, D].
+	mask := bias
+	if seqLen > 1 {
+		band, err := m.causalMask(seqLen, kvLen, startPos, kvStart, localWindow(isLocal, m.cfg))
+		if err != nil {
+			return nil, err
+		}
+		defer band.Free()
+		combined, err := m.b.Add(bias, band, m.s)
+		if err != nil {
+			return nil, fmt.Errorf("attention mask: %w", err)
+		}
+		defer combined.Free()
+		mask = combined
+	}
+
+	// The sink column needs the full score matrix, so the KV heads are
+	// expanded rather than left to a GQA kernel.
 	kvHeads := k.Shape()[1]
-	qHeads := q.Shape()[1]
-	if kvHeads != qHeads {
-		rep := qHeads / kvHeads
+	if kvHeads != q.Shape()[1] {
+		rep := q.Shape()[1] / kvHeads
 		var err error
 		k, err = m.repeatKV(k, rep, kvLen, headDim)
 		if err != nil {
@@ -584,7 +658,6 @@ func (m *Model) attend(q, k, v, bias, sinks tensor.Array, isLocal bool, seqLen, 
 		defer v.Free()
 	}
 
-	// scores = q @ k^T * scale, [B, heads, L, L].
 	kT, err := m.b.TransposeAxes(k, []int{0, 1, 3, 2}, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("k transpose: %w", err)
@@ -603,30 +676,12 @@ func (m *Model) attend(q, k, v, bias, sinks tensor.Array, isLocal bool, seqLen, 
 	}
 	defer scores.Free()
 
-	// Add the relative bias.
-	scores, err = m.b.Add(scores, bias, m.s)
+	scores, err = m.b.Add(scores, mask, m.s)
 	if err != nil {
-		return nil, fmt.Errorf("scores bias: %w", err)
+		return nil, fmt.Errorf("scores mask: %w", err)
 	}
 	defer scores.Free()
 
-	// Causal mask, 0 on and below the diagonal. With a cache the query block
-	// sits at the end of the key axis, so the diagonal is offset right by
-	// kvLen-seqLen. A single query attending to a full prefix needs no mask.
-	if seqLen > 1 {
-		mask, err := m.causalMask(seqLen, kvLen)
-		if err != nil {
-			return nil, err
-		}
-		defer mask.Free()
-		scores, err = m.b.Add(scores, mask, m.s)
-		if err != nil {
-			return nil, fmt.Errorf("scores mask: %w", err)
-		}
-		defer scores.Free()
-	}
-
-	// Append the sink as one extra logit column, [B, heads, L, 1].
 	withSink, err := m.b.ConcatenateAxis([]tensor.Array{scores, sinks}, -1, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("sink concat: %w", err)
@@ -639,7 +694,6 @@ func (m *Model) attend(q, k, v, bias, sinks tensor.Array, isLocal bool, seqLen, 
 	}
 	defer probs.Free()
 
-	// Drop the sink column.
 	pshape := probs.Shape()
 	probs, err = m.b.Slice(probs, []int{0, 0, 0, 0},
 		[]int{pshape[0], pshape[1], pshape[2], kvLen}, []int{1, 1, 1, 1}, m.s)
@@ -653,6 +707,40 @@ func (m *Model) attend(q, k, v, bias, sinks tensor.Array, isLocal bool, seqLen, 
 		return nil, fmt.Errorf("context matmul: %w", err)
 	}
 	return ctx, nil
+}
+
+// localWindow returns the sliding window for a local layer, or 0 when the
+// layer sees the whole prefix.
+func localWindow(isLocal bool, cfg *Config) int {
+	if !isLocal {
+		return 0
+	}
+	w := cfg.SlidingWindow
+	if cfg.RelExtent > 0 && cfg.RelExtent < w {
+		w = cfg.RelExtent
+	}
+	return w
+}
+
+// kvView is a [B, heads, L, D] K/V pair sliced from lo onward along L.
+type kvView struct{ k, v tensor.Array }
+
+// sliceKV returns K/V views starting at position lo along the key axis.
+func (m *Model) sliceKV(k, v tensor.Array, lo int) (kvView, error) {
+	ks := k.Shape()
+	start := []int{0, 0, lo, 0}
+	stop := []int{ks[0], ks[1], ks[2], ks[3]}
+	strides := []int{1, 1, 1, 1}
+	kk, err := m.b.Slice(k, start, stop, strides, m.s)
+	if err != nil {
+		return kvView{}, fmt.Errorf("slice k: %w", err)
+	}
+	vv, err := m.b.Slice(v, start, stop, strides, m.s)
+	if err != nil {
+		kk.Free()
+		return kvView{}, fmt.Errorf("slice v: %w", err)
+	}
+	return kvView{k: kk, v: vv}, nil
 }
 
 // repeatKV expands grouped KV heads to query-head count.
@@ -673,14 +761,18 @@ func (m *Model) repeatKV(x tensor.Array, rep, kvLen, headDim int) (tensor.Array,
 }
 
 // causalMask builds an additive [1,1,qLen,kvLen] mask that is 0 on and below
-// the diagonal and -inf above it. The query block is right-aligned against the
-// keys, so query i may attend to keys 0..kvLen-qLen+i.
-func (m *Model) causalMask(qLen, kvLen int) (tensor.Array, error) {
+// the diagonal and -inf above it. Query i sits at absolute position
+// startPos+i and key j at kvStart+j, so query i may attend to keys up to its
+// own position. On a local layer the window additionally cuts off keys before
+// startPos+i-window+1.
+func (m *Model) causalMask(qLen, kvLen, startPos, kvStart, window int) (tensor.Array, error) {
 	offset := kvLen - qLen
 	vals := make([]float32, qLen*kvLen)
 	for i := 0; i < qLen; i++ {
 		for j := 0; j < kvLen; j++ {
-			if j > i+offset {
+			tooNew := j > i+offset
+			tooOld := window > 0 && kvStart+j < startPos+i-window+1
+			if tooNew || tooOld {
 				vals[i*kvLen+j] = -1e9
 			}
 		}
@@ -718,4 +810,28 @@ func (m *Model) reshapeSinks(s tensor.Array, heads, seqLen int) (tensor.Array, e
 		return nil, fmt.Errorf("sink reshape: %w", err)
 	}
 	return out, nil
+}
+
+// decodeDistance returns the distance index and in-range mask for a single
+// query at key offset `offset`. The row is offset, offset-1, ... across the
+// keys, so it is identical for every layer and token at the same context
+// length; the result is cached and grown on demand.
+func (m *Model) decodeDistance(offset, extent, kvLen int) ([]int32, []float32) {
+	if cap(m.distIdx) < kvLen {
+		m.distIdx = make([]int32, kvLen)
+		m.distMask = make([]float32, kvLen)
+	}
+	idx := m.distIdx[:kvLen]
+	mask := m.distMask[:kvLen]
+	for j := 0; j < kvLen; j++ {
+		d := offset - j
+		if d < 0 || d >= extent {
+			idx[j] = 0
+			mask[j] = 0
+		} else {
+			idx[j] = int32(d)
+			mask[j] = 1
+		}
+	}
+	return idx, mask
 }

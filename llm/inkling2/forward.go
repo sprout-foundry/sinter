@@ -13,7 +13,6 @@ import (
 // first token in ids.
 func (m *Model) forward(ids tensor.Array, seqLen, startPos int, cache *llm.KVCache) ([]float32, error) {
 	cfg := m.cfg
-	o := m.o
 
 	h, err := m.w.embedTokens.Lookup(ids, m.b, m.s)
 	if err != nil {
@@ -28,7 +27,7 @@ func (m *Model) forward(ids tensor.Array, seqLen, startPos int, cache *llm.KVCac
 	}
 	defer h.Free()
 
-	h, err = o.rmsNorm(h, m.w.embedNorm, float32(cfg.RMSNormEPS))
+	h, err = m.o.rmsNorm(h, m.w.embedNorm, float32(cfg.RMSNormEPS))
 	if err != nil {
 		return nil, fmt.Errorf("inkling2: embed norm: %w", err)
 	}
@@ -40,18 +39,65 @@ func (m *Model) forward(ids tensor.Array, seqLen, startPos int, cache *llm.KVCac
 	}
 	defer pos.Free()
 
-	// Block snapshots: [B, L, nBlocks, H], starting empty.
 	blocks, err := m.b.Zeros([]int{0, 1, seqLen, cfg.HiddenSize}, tensor.Float32, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("inkling2: block init: %w", err)
 	}
 	defer blocks.Free()
 
+	h, blocks, err = m.runDecoder(h, blocks, pos, seqLen, startPos, cache)
+	if err != nil {
+		return nil, err
+	}
+	defer h.Free()
+
+	logits, err := m.logitsFromHidden(h, blocks, seqLen)
+	if err != nil {
+		return nil, err
+	}
+	defer logits.Free()
+
+	capped, err := m.o.softcap(logits, float32(cfg.FinalLogitSoftcapping))
+	if err != nil {
+		return nil, err
+	}
+	defer capped.Free()
+
+	// The checkpoint pads the vocabulary; the reference truncates the logits
+	// to the unpadded size.
+	out, err := capped.Float32Data()
+	if err != nil {
+		return nil, err
+	}
+	if n := cfg.UnpaddedVocabSize; n > 0 && n < len(out) {
+		out = out[:n]
+	}
+
+	// The cache queued this pass's K/V and conv-state updates instead of
+	// dispatching them one by one; send them now. Without this they stay
+	// lazy and their graphs accumulate across decode steps.
+	if cache != nil {
+		if err := cache.FlushPending(); err != nil {
+			return nil, fmt.Errorf("inkling2: flush kv cache: %w", err)
+		}
+	}
+	return out, nil
+}
+
+// runDecoder runs the pre-loop layers, the looped core and the post-loop
+// layers, returning the final hidden state and the block-snapshot stack the
+// final block attention reads. h is [1, L, H]; blocks is [N, 1, L, H]. The
+// caller owns both results.
+func (m *Model) runDecoder(h, blocks, pos tensor.Array, seqLen, startPos int, cache *llm.KVCache) (tensor.Array, tensor.Array, error) {
+	cfg := m.cfg
+
+	var err error
+
 	// Pre-loop layers.
 	for i := 0; i < cfg.CoreStart; i++ {
 		next, nb, lerr := m.runLayer(m.w.layers[i], h, blocks, nil, pos, seqLen, startPos, cache, i)
 		if lerr != nil {
-			return nil, fmt.Errorf("inkling2: layer %d: %w", i, lerr)
+			return nil, nil, fmt.Errorf("inkling2: layer %d: %w", i, lerr)
 		}
 		h.Free()
 		h = next
@@ -88,14 +134,14 @@ func (m *Model) forward(ids tensor.Array, seqLen, startPos int, cache *llm.KVCac
 			if pass > 0 {
 				messages, err = m.messageInput(prevBlocks, prevH, k)
 				if err != nil {
-					return nil, fmt.Errorf("inkling2: messages layer %d pass %d: %w", layer, pass, err)
+					return nil, nil, fmt.Errorf("inkling2: messages layer %d pass %d: %w", layer, pass, err)
 				}
 			}
 			slot := cfg.CoreStart + pass*coreLen + k
 			next, newBlocks, lerr := m.runLayer(m.w.layers[layer], h, blocks, messages, pos, seqLen, startPos, cache, slot)
 			freeArr(messages)
 			if lerr != nil {
-				return nil, fmt.Errorf("inkling2: layer %d pass %d: %w", layer, pass, lerr)
+				return nil, nil, fmt.Errorf("inkling2: layer %d pass %d: %w", layer, pass, lerr)
 			}
 			h.Free()
 			h = next
@@ -120,7 +166,7 @@ func (m *Model) forward(ids tensor.Array, seqLen, startPos int, cache *llm.KVCac
 				[]int{blocks.Shape()[0], blocks.Shape()[1], blocks.Shape()[2], blocks.Shape()[3]},
 				[]int{1, 1, 1, 1}, m.s)
 			if serr != nil {
-				return nil, fmt.Errorf("inkling2: message block slice: %w", serr)
+				return nil, nil, fmt.Errorf("inkling2: message block slice: %w", serr)
 			}
 			prevBlocks = sliced
 		}
@@ -132,7 +178,7 @@ func (m *Model) forward(ids tensor.Array, seqLen, startPos int, cache *llm.KVCac
 		slot := postBase + i - cfg.CoreEnd
 		next, nb, lerr := m.runLayer(m.w.layers[i], h, blocks, nil, pos, seqLen, startPos, cache, slot)
 		if lerr != nil {
-			return nil, fmt.Errorf("inkling2: layer %d: %w", i, lerr)
+			return nil, nil, fmt.Errorf("inkling2: layer %d: %w", i, lerr)
 		}
 		h.Free()
 		h = next
@@ -141,6 +187,16 @@ func (m *Model) forward(ids tensor.Array, seqLen, startPos int, cache *llm.KVCac
 			blocks = nb
 		}
 	}
+
+	return h, blocks, nil
+}
+
+// logitsFromHidden applies the final block attention, the final norm and the
+// vocabulary head to the decoder's last hidden state, returning [1, 1, vocab]
+// logits before softcapping.
+func (m *Model) logitsFromHidden(h, blocks tensor.Array, seqLen int) (tensor.Array, error) {
+	cfg := m.cfg
+	o := m.o
 
 	finalNormed, err := o.unweightedRMSNorm(h, float32(cfg.RMSNormEPS))
 	if err != nil {
@@ -170,33 +226,7 @@ func (m *Model) forward(ids tensor.Array, seqLen, startPos int, cache *llm.KVCac
 	if err != nil {
 		return nil, fmt.Errorf("inkling2: logits: %w", err)
 	}
-	defer logits.Free()
-
-	capped, err := o.softcap(logits, float32(cfg.FinalLogitSoftcapping))
-	if err != nil {
-		return nil, err
-	}
-	defer capped.Free()
-
-	// The checkpoint pads the vocabulary; the reference truncates the logits
-	// to the unpadded size.
-	out, err := capped.Float32Data()
-	if err != nil {
-		return nil, err
-	}
-	if n := cfg.UnpaddedVocabSize; n > 0 && n < len(out) {
-		out = out[:n]
-	}
-
-	// The cache queued this pass's K/V and conv-state updates instead of
-	// dispatching them one by one; send them now. Without this they stay
-	// lazy and their graphs accumulate across decode steps.
-	if cache != nil {
-		if err := cache.FlushPending(); err != nil {
-			return nil, fmt.Errorf("inkling2: flush kv cache: %w", err)
-		}
-	}
-	return out, nil
+	return logits, nil
 }
 
 func (m *Model) positions(startPos, seqLen int) (tensor.Array, error) {
