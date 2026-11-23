@@ -11,65 +11,104 @@ import (
 
 // shortConv applies a layer's post-attention or post-MLP depthwise conv and
 // adds the residual, scaled by 1/sqrt(kernel+1).
-func (m *Model) shortConv(x, weight tensor.Array, seqLen int) (tensor.Array, error) {
-	out, err := m.causalConv1D(x, weight, seqLen)
+//
+// state is the previous call's trailing input rows ([B, kernel-1, C]) and is
+// nil on the first call. The returned array is the new state, owned by the
+// caller.
+func (m *Model) shortConv(x, weight, state tensor.Array, seqLen int) (tensor.Array, tensor.Array, error) {
+	out, next, err := m.causalConv1D(x, weight, state, seqLen)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer out.Free()
 
 	residual, err := m.b.Add(out, x, m.s)
 	if err != nil {
-		return nil, fmt.Errorf("conv residual: %w", err)
+		next.Free()
+		return nil, nil, fmt.Errorf("conv residual: %w", err)
 	}
 	defer residual.Free()
 
 	kernel := weight.Shape()[1]
 	scaled, err := m.b.Divide(residual, m.o.scalar(float32(math.Sqrt(float64(kernel+1)))), m.s)
 	if err != nil {
-		return nil, fmt.Errorf("conv scale: %w", err)
+		next.Free()
+		return nil, nil, fmt.Errorf("conv scale: %w", err)
 	}
-	return scaled, nil
+	return scaled, next, nil
 }
 
-// causalConv1D runs a depthwise causal conv. x is [B, L, C], weight is
-// [C, kernel, 1]. The input is left-padded by kernel-1 so each output
-// position sees only itself and earlier tokens.
-func (m *Model) causalConv1D(x, weight tensor.Array, seqLen int) (tensor.Array, error) {
+// causalConv1D runs a depthwise conv over x with the kernel-1 rows before x
+// prepended, then truncates to the input length. It returns the conv output
+// and the trailing input rows that the next call needs as its prefix.
+//
+// Passing the previous call's trailing rows rather than zeros is what makes
+// single-token decode match a full prefill: the conv sees the same window of
+// inputs either way.
+func (m *Model) causalConv1D(x, weight, state tensor.Array, seqLen int) (tensor.Array, tensor.Array, error) {
 	shape := x.Shape()
 	channels := shape[len(shape)-1]
 	kernel := weight.Shape()[1]
+	keep := kernel - 1
 
-	zeros, err := m.b.Zeros([]int{shape[0], kernel - 1, channels}, tensor.Float32, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("conv pad zeros: %w", err)
+	var prefix tensor.Array
+	if state != nil {
+		prefix = m.b.RetainArray(state)
+	} else {
+		zeros, err := m.b.Zeros([]int{shape[0], keep, channels}, tensor.Float32, m.s)
+		if err != nil {
+			return nil, nil, fmt.Errorf("conv pad zeros: %w", err)
+		}
+		prefix = zeros
 	}
-	defer zeros.Free()
+	defer prefix.Free()
 
-	padded, err := m.b.ConcatenateAxis([]tensor.Array{zeros, x}, 1, m.s)
+	padded, err := m.b.ConcatenateAxis([]tensor.Array{prefix, x}, 1, m.s)
 	if err != nil {
-		return nil, fmt.Errorf("conv pad: %w", err)
+		return nil, nil, fmt.Errorf("conv pad: %w", err)
 	}
 	defer padded.Free()
 
 	// Depthwise: groups=channels, weight [C, kernel, 1], no extra padding.
 	out, err := m.b.Conv1D(padded, weight, 1, 0, 1, channels, m.s)
 	if err != nil {
-		return nil, fmt.Errorf("conv1d: %w", err)
+		return nil, nil, fmt.Errorf("conv1d: %w", err)
 	}
 	defer out.Free()
 
 	oshape := out.Shape()
+	var trimmed tensor.Array
 	if oshape[1] == seqLen {
-		return m.b.RetainArray(out), nil
+		trimmed = m.b.RetainArray(out)
+	} else {
+		start := make([]int, len(oshape))
+		start[1] = oshape[1] - seqLen
+		stop := append([]int{}, oshape...)
+		strides := make([]int, len(oshape))
+		for i := range strides {
+			strides[i] = 1
+		}
+		trimmed, err = m.b.Slice(out, start, stop, strides, m.s)
+		if err != nil {
+			return nil, nil, fmt.Errorf("conv trim: %w", err)
+		}
 	}
-	// Keep the last seqLen positions.
-	start := make([]int, len(oshape))
-	start[1] = oshape[1] - seqLen
-	stop := append([]int{}, oshape...)
-	strides := make([]int, len(oshape))
-	for i := range strides {
-		strides[i] = 1
+	defer trimmed.Free()
+
+	// The next call needs the last `keep` rows of this call's input, which
+	// are the tail of the padded buffer.
+	nextState, err := m.b.Slice(padded,
+		[]int{0, padded.Shape()[1] - keep, 0},
+		[]int{shape[0], padded.Shape()[1], channels},
+		[]int{1, 1, 1}, m.s)
+	if err != nil {
+		return nil, nil, fmt.Errorf("conv state: %w", err)
 	}
-	return m.b.Slice(out, start, stop, strides, m.s)
+
+	res, err := m.b.Reshape(trimmed, []int{shape[0], seqLen, channels}, m.s)
+	if err != nil {
+		nextState.Free()
+		return nil, nil, err
+	}
+	return res, nextState, nil
 }

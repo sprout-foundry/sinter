@@ -418,7 +418,7 @@ func (m *Model) warmupAndPreCache() {
 		if m.cfg.BOSTokenID > 0 {
 			dummyTokens = append([]int{m.cfg.BOSTokenID}, dummyTokens...)
 		}
-		warmupCache := NewKVCache(m.cfg.NumLayers, s, m.backend)
+		warmupCache := NewKVCache(m.cacheSlots(), s, m.backend)
 		if _, err := m.arch.ForwardPrefill(m.makeIDsArray(dummyTokens), len(dummyTokens), warmupCache); err != nil {
 			log.Printf("llm: warmup prefill failed: %v", err)
 			warmupCache.Free()
@@ -678,7 +678,7 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 	m.arch.SetStream(s)
 
 	// KV cache: prefill stores K/V, decode appends via per-token concat.
-	cache := NewKVCache(m.cfg.NumLayers, s, m.backend)
+	cache := NewKVCache(m.cacheSlots(), s, m.backend)
 	defer cache.Free()
 
 	// Prefix caching: if this prompt shares a prefix with a retained slot,
@@ -1565,7 +1565,7 @@ func (m *Model) WarmSystemPrefix(prompt string) error {
 		// without the store.
 		if m.prefixStore != nil {
 			if entry, path, ok := m.prefixStore.Find(tokenIDs, ""); ok && len(entry.tokens) == len(tokenIDs) {
-				if restored, loadErr := m.prefixStore.Load(path, m.cfg.NumLayers, s, m.backend); loadErr == nil {
+				if restored, loadErr := m.prefixStore.Load(path, m.cacheSlots(), s, m.backend); loadErr == nil {
 					newIdx := m.storePrefixSlot(-1, entry.tokens, entry.imageKey, entry.posDelta, restored)
 					m.prefixSlots[newIdx].protected = true
 					m.spillIdleSlots(newIdx)
@@ -1574,7 +1574,7 @@ func (m *Model) WarmSystemPrefix(prompt string) error {
 			}
 		}
 
-		cache := NewKVCache(m.cfg.NumLayers, s, m.backend)
+		cache := NewKVCache(m.cacheSlots(), s, m.backend)
 		defer cache.Free()
 
 		if _, err := m.arch.ForwardPrefill(m.makeIDsArray(tokenIDs), len(tokenIDs), cache); err != nil {
@@ -1608,6 +1608,16 @@ func (m *Model) DecodeToken(id int) string {
 
 // Config returns the model's configuration.
 func (m *Model) Config() ModelConfig { return m.cfg }
+
+// cacheSlots is the number of KV-cache slots the architecture needs. Looped
+// decoders run some layers more than once per token and keep state per visit,
+// so they report more slots than they have layers.
+func (m *Model) cacheSlots() int {
+	if s, ok := m.arch.(CacheSlotted); ok {
+		return s.CacheSlots()
+	}
+	return m.cfg.NumLayers
+}
 
 // MTPAvailable reports whether the loaded model has a multi-token
 // prediction head (raw Qwen3.5 HF exports with mtp.* weights). When true,
@@ -1825,7 +1835,7 @@ func (m *Model) adoptPersistedSlot(tokenIDs []int, imageKey string) int {
 	if !ok {
 		return -1
 	}
-	cache, err := m.prefixStore.Load(path, m.cfg.NumLayers, m.stream, m.backend)
+	cache, err := m.prefixStore.Load(path, m.cacheSlots(), m.stream, m.backend)
 	if err != nil {
 		return -1
 	}

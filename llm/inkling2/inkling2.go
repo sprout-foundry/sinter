@@ -80,6 +80,45 @@ func Load(dir string, b tensor.Backend, s tensor.Stream) (*Model, error) {
 
 // Interface methods.
 
+// CacheSlots reports one cache slot per layer visit: the pre-loop layers, the
+// core layers once per pass, and the post-loop layers. Each visit keeps its
+// own K/V and convolution state, so a 24-layer model with a 3-pass core over
+// 12 layers needs 48 slots.
+func (m *Model) CacheSlots() int {
+	c := m.cfg
+	return c.CoreStart + c.NumPasses*(c.CoreEnd-c.CoreStart) + (c.NumHiddenLayers - c.CoreEnd)
+}
+
+// visit is one execution of a physical layer, with the slot its cache state
+// lives in.
+type visit struct {
+	layer int
+	slot  int
+}
+
+// visits enumerates the layer execution order: pre-loop layers once, the core
+// once per pass, then the post-loop layers.
+func (m *Model) visits() []visit {
+	c := m.cfg
+	out := make([]visit, 0, m.CacheSlots())
+	slot := 0
+	for i := 0; i < c.CoreStart; i++ {
+		out = append(out, visit{layer: i, slot: slot})
+		slot++
+	}
+	for pass := 0; pass < c.NumPasses; pass++ {
+		for i := c.CoreStart; i < c.CoreEnd; i++ {
+			out = append(out, visit{layer: i, slot: slot})
+			slot++
+		}
+	}
+	for i := c.CoreEnd; i < c.NumHiddenLayers; i++ {
+		out = append(out, visit{layer: i, slot: slot})
+		slot++
+	}
+	return out
+}
+
 func (m *Model) Config() llm.ModelConfig {
 	return llm.ModelConfig{
 		Arch:                m.cfg.ModelType,
@@ -104,15 +143,16 @@ func (m *Model) SetStream(s tensor.Stream) {
 
 // ForwardPrefill runs the full prompt and returns the last position's logits.
 func (m *Model) ForwardPrefill(ids tensor.Array, seqLen int, cache *llm.KVCache) ([]float32, error) {
-	return m.forward(ids, seqLen, 0)
+	return m.forward(ids, seqLen, 0, cache)
 }
 
 // ForwardPrefillFrom runs a delta sequence that extends an already-processed
-// prefix. Inkling keeps no restorable KV state, so the delta is evaluated on
-// its own; startPos still places it at the right absolute position so the
-// relative-position bias and log scaling see the correct offsets.
+// prefix. The cache must hold that prefix: each visit's K/V and convolution
+// state are read back, so the delta attends to the real history rather than
+// starting cold. startPos places the delta at its absolute position, which
+// the relative-position bias and log scaling depend on.
 func (m *Model) ForwardPrefillFrom(ids tensor.Array, seqLen, startPos int, cache *llm.KVCache) ([]float32, error) {
-	return m.forward(ids, seqLen, startPos)
+	return m.forward(ids, seqLen, startPos, cache)
 }
 
 // ForwardDecode runs one token at an absolute position.
@@ -122,7 +162,7 @@ func (m *Model) ForwardDecode(tokenID int, pos int, cache *llm.KVCache) ([]float
 		return nil, fmt.Errorf("inkling2: decode ids: %w", err)
 	}
 	defer ids.Free()
-	return m.forward(ids, 1, pos)
+	return m.forward(ids, 1, pos, cache)
 }
 
 // InitWeights loads the checkpoint from dir (a directory with sharded

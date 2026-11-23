@@ -60,6 +60,14 @@ type Architecture interface {
 	Config() ModelConfig
 }
 
+// CacheSlotted is implemented by architectures whose KV cache needs more (or
+// fewer) slots than they have physical layers. A looped decoder runs some
+// layers several times per token, and each visit keeps its own K/V and conv
+// state, so NumLayers undercounts the slots required.
+type CacheSlotted interface {
+	CacheSlots() int
+}
+
 // GreedyArchitecture is an optional refinement implemented by architectures
 // that can sample the next token greedily on the GPU. When a Model uses
 // Temperature <= 0, it prefers this path to avoid transferring the full

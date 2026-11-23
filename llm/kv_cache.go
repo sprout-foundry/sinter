@@ -139,22 +139,20 @@ func (c *KVCache) Store(layerIdx int, k, v tensor.Array) error {
 	if err := v.Eval(); err != nil {
 		return fmt.Errorf("kv_cache: eval stored V: %w", err)
 	}
-	if c.layers[layerIdx] != nil {
-		l := c.layers[layerIdx]
-		if l.K != nil {
-			l.K.Free()
-		}
-		if l.V != nil {
-			l.V.Free()
-		}
-		if l.State != nil {
-			l.State.Free()
-		}
-		if l.ConvState != nil {
-			l.ConvState.Free()
-		}
+	// Replace only K/V: a looped decoder's visit may already hold conv state
+	// for this slot, and dropping it would silently lose the window.
+	l := c.layers[layerIdx]
+	if l == nil {
+		l = &KVCacheLayer{}
+		c.layers[layerIdx] = l
 	}
-	c.layers[layerIdx] = &KVCacheLayer{K: k, V: v}
+	if l.K != nil {
+		l.K.Free()
+	}
+	if l.V != nil {
+		l.V.Free()
+	}
+	l.K, l.V = k, v
 	c.initialized[layerIdx] = true
 	return nil
 }
@@ -243,6 +241,36 @@ func (c *KVCache) StoreState(layerIdx int, state, convState tensor.Array) error 
 	}
 	c.layers[layerIdx] = &KVCacheLayer{State: state, ConvState: convState}
 	c.initialized[layerIdx] = true
+	return nil
+}
+
+// SetConvState replaces a layer's convolution state without disturbing the
+// K/V already stored for that layer. StoreState is for layers whose whole
+// state is recurrent (DeltaNet); this is for layers that keep both attention
+// K/V and short-convolution state, such as a looped decoder's visits.
+func (c *KVCache) SetConvState(layerIdx int, state, convState tensor.Array) error {
+	if layerIdx < 0 || layerIdx >= len(c.layers) {
+		return fmt.Errorf("kv_cache: layer index %d out of range", layerIdx)
+	}
+	if state != nil {
+		c.pending = append(c.pending, state)
+	}
+	if convState != nil {
+		c.pending = append(c.pending, convState)
+	}
+	l := c.layers[layerIdx]
+	if l == nil {
+		l = &KVCacheLayer{}
+		c.layers[layerIdx] = l
+	}
+	if l.State != nil {
+		l.State.Free()
+	}
+	if l.ConvState != nil {
+		l.ConvState.Free()
+	}
+	l.State = state
+	l.ConvState = convState
 	return nil
 }
 

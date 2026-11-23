@@ -5,12 +5,13 @@ package inkling2
 import (
 	"fmt"
 
+	"github.com/sprout-foundry/sinter/llm"
 	"github.com/sprout-foundry/sinter/tensor"
 )
 
 // forward is the whole decoder. startPos is the absolute position of the
 // first token in ids.
-func (m *Model) forward(ids tensor.Array, seqLen, startPos int) ([]float32, error) {
+func (m *Model) forward(ids tensor.Array, seqLen, startPos int, cache *llm.KVCache) ([]float32, error) {
 	cfg := m.cfg
 	o := m.o
 
@@ -48,7 +49,7 @@ func (m *Model) forward(ids tensor.Array, seqLen, startPos int) ([]float32, erro
 
 	// Pre-loop layers.
 	for i := 0; i < cfg.CoreStart; i++ {
-		next, nb, lerr := m.runLayer(m.w.layers[i], h, blocks, nil, pos, seqLen, startPos)
+		next, nb, lerr := m.runLayer(m.w.layers[i], h, blocks, nil, pos, seqLen, startPos, cache, i)
 		if lerr != nil {
 			return nil, fmt.Errorf("inkling2: layer %d: %w", i, lerr)
 		}
@@ -90,7 +91,8 @@ func (m *Model) forward(ids tensor.Array, seqLen, startPos int) ([]float32, erro
 					return nil, fmt.Errorf("inkling2: messages layer %d pass %d: %w", layer, pass, err)
 				}
 			}
-			next, newBlocks, lerr := m.runLayer(m.w.layers[layer], h, blocks, messages, pos, seqLen, startPos)
+			slot := cfg.CoreStart + pass*coreLen + k
+			next, newBlocks, lerr := m.runLayer(m.w.layers[layer], h, blocks, messages, pos, seqLen, startPos, cache, slot)
 			freeArr(messages)
 			if lerr != nil {
 				return nil, fmt.Errorf("inkling2: layer %d pass %d: %w", layer, pass, lerr)
@@ -125,8 +127,10 @@ func (m *Model) forward(ids tensor.Array, seqLen, startPos int) ([]float32, erro
 	}
 
 	// Post-loop layers.
+	postBase := cfg.CoreStart + cfg.NumPasses*(cfg.CoreEnd-cfg.CoreStart)
 	for i := cfg.CoreEnd; i < cfg.NumHiddenLayers; i++ {
-		next, nb, lerr := m.runLayer(m.w.layers[i], h, blocks, nil, pos, seqLen, startPos)
+		slot := postBase + i - cfg.CoreEnd
+		next, nb, lerr := m.runLayer(m.w.layers[i], h, blocks, nil, pos, seqLen, startPos, cache, slot)
 		if lerr != nil {
 			return nil, fmt.Errorf("inkling2: layer %d: %w", i, lerr)
 		}
@@ -183,6 +187,15 @@ func (m *Model) forward(ids tensor.Array, seqLen, startPos int) ([]float32, erro
 	if n := cfg.UnpaddedVocabSize; n > 0 && n < len(out) {
 		out = out[:n]
 	}
+
+	// The cache queued this pass's K/V and conv-state updates instead of
+	// dispatching them one by one; send them now. Without this they stay
+	// lazy and their graphs accumulate across decode steps.
+	if cache != nil {
+		if err := cache.FlushPending(); err != nil {
+			return nil, fmt.Errorf("inkling2: flush kv cache: %w", err)
+		}
+	}
 	return out, nil
 }
 
@@ -207,7 +220,7 @@ func (m *Model) lastPosition(h tensor.Array, seqLen int) (tensor.Array, error) {
 
 // runLayer executes one physical layer and returns the new hidden state and
 // block snapshots. h is [B, L, H]; blocks is [B, L, nBlocks, H].
-func (m *Model) runLayer(lw *layerWeights, h, blocks, messages, pos tensor.Array, seqLen, startPos int) (tensor.Array, tensor.Array, error) {
+func (m *Model) runLayer(lw *layerWeights, h, blocks, messages, pos tensor.Array, seqLen, startPos int, cache *llm.KVCache, slot int) (tensor.Array, tensor.Array, error) {
 	cfg := m.cfg
 	o := m.o
 
@@ -276,13 +289,24 @@ func (m *Model) runLayer(lw *layerWeights, h, blocks, messages, pos tensor.Array
 		defer freeArr(vOwned)
 	}
 
-	attnOut, err := m.attention(lw, qIn, kIn, vIn, pos, seqLen, startPos)
+	cs, err := m.loadConvStates(cache, slot)
+	if err != nil {
+		return nil, nil, err
+	}
+	// The four conv states are replaced as each conv runs; the originals are
+	// released once the last one has consumed them.
+	defer cs.free()
+
+	attnOut, cs, err := m.attention(lw, qIn, kIn, vIn, pos, seqLen, startPos, cache, slot, cs)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer attnOut.Free()
 
-	attnOut, err = m.shortConv(attnOut, lw.postAttnConv, seqLen)
+	postAttnState := cs.attnPost
+	cs.attnPost = nil
+	attnOut, cs.attnPost, err = m.shortConv(attnOut, lw.postAttnConv, postAttnState, seqLen)
+	freeArr(postAttnState)
 	if err != nil {
 		return nil, nil, fmt.Errorf("post_attention_convolution: %w", err)
 	}
@@ -352,7 +376,10 @@ func (m *Model) runLayer(lw *layerWeights, h, blocks, messages, pos tensor.Array
 	}
 	defer mlpOut.Free()
 
-	mlpOut, err = m.shortConv(mlpOut, lw.postMLPConv, seqLen)
+	postMLPState := cs.mlpPost
+	cs.mlpPost = nil
+	mlpOut, cs.mlpPost, err = m.shortConv(mlpOut, lw.postMLPConv, postMLPState, seqLen)
+	freeArr(postMLPState)
 	if err != nil {
 		freeArr(newBlocks)
 		return nil, nil, fmt.Errorf("post_mlp_convolution: %w", err)
@@ -375,6 +402,11 @@ func (m *Model) runLayer(lw *layerWeights, h, blocks, messages, pos tensor.Array
 			return nil, nil, fmt.Errorf("layer dtype cast: %w", cerr)
 		}
 		out = cast
+	}
+	if err := m.storeConvStates(cache, slot, cs); err != nil {
+		out.Free()
+		freeArr(newBlocks)
+		return nil, nil, err
 	}
 	return out, newBlocks, nil
 }
