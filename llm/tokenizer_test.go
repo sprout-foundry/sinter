@@ -3,6 +3,8 @@
 package llm
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
@@ -196,5 +198,43 @@ func TestMiniCPM5ChatTemplate(t *testing.T) {
 	}
 	if !strings.Contains(p2, "<|im_start|>assistant\n<think>\n\n</think>\n\nHello.") {
 		t.Fatal("history assistant turn missing the empty think block")
+	}
+}
+
+// TestInklingSnapshotHoldback checks that a turn's prompt, minus the tokens
+// held back from the prefix-cache snapshot, is a token prefix of the next
+// turn's prompt. Inkling's generation prompt opens a reasoning block that the
+// next turn renders differently; without the holdback every turn misses the
+// cache and re-prefills the whole conversation.
+func TestInklingSnapshotHoldback(t *testing.T) {
+	home, _ := os.UserHomeDir()
+	path := filepath.Join(home, ".sprout-local", "models", "inkling-2-mini-4bit", "tokenizer.json")
+	if _, err := os.Stat(path); err != nil {
+		t.Skip("Inkling 2 checkpoint not present")
+	}
+	tok, err := LoadTokenizer(path)
+	if err != nil {
+		t.Fatalf("LoadTokenizer: %v", err)
+	}
+	msgs := []ChatMessage{
+		{Role: "system", Content: "You review Go code."},
+		{Role: "user", Content: "What is 2+2?"},
+	}
+	turn1 := tok.Encode(tok.FormatChat(msgs))
+	msgs = append(msgs, ChatMessage{Role: "assistant", Content: "4"}, ChatMessage{Role: "user", Content: "And 3+3?"})
+	turn2 := tok.Encode(tok.FormatChat(msgs))
+
+	hold := tok.snapshotHoldback(turn1)
+	if hold == 0 {
+		t.Fatalf("no holdback for a prompt ending in %q", tok.Decode(turn1[len(turn1)-1:]))
+	}
+	stable := turn1[:len(turn1)-hold]
+	if len(turn2) < len(stable) {
+		t.Fatalf("turn 2 (%d tokens) shorter than turn 1's stable prefix (%d)", len(turn2), len(stable))
+	}
+	for i, id := range stable {
+		if turn2[i] != id {
+			t.Fatalf("turn 2 diverges from turn 1's stable prefix at token %d of %d", i, len(stable))
+		}
 	}
 }

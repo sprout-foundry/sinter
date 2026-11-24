@@ -156,3 +156,75 @@ func assertFloat32Equal(t *testing.T, label string, got, want []float32) {
 		}
 	}
 }
+
+// TestKVCacheTrimFront checks that trimming keeps the last positions, moves
+// the layer's offset so CachedLen still counts the dropped ones, lets the
+// layer keep appending, and that the offset survives a spill round trip.
+func TestKVCacheTrimFront(t *testing.T) {
+	backend := tensor.DetectBackend()
+	if backend == nil || !backend.Available() {
+		t.Skip("no tensor backend available on this platform")
+	}
+	stream, err := backend.DefaultGPUStream()
+	if err != nil {
+		t.Fatalf("get stream: %v", err)
+	}
+
+	c := NewKVCache(1, stream, backend)
+	defer c.Free()
+	// Five positions of one head, head dim 1: K = 1..5, V = 10..50.
+	k, _ := backend.NewArrayFromFloat32([]float32{1, 2, 3, 4, 5}, []int{1, 1, 5, 1})
+	v, _ := backend.NewArrayFromFloat32([]float32{10, 20, 30, 40, 50}, []int{1, 1, 5, 1})
+	if err := c.Store(0, k, v); err != nil {
+		t.Fatalf("store: %v", err)
+	}
+	if err := c.TrimFront(0, 2); err != nil {
+		t.Fatalf("trim: %v", err)
+	}
+	if err := c.FlushPending(); err != nil {
+		t.Fatalf("flush: %v", err)
+	}
+	if got := c.CachedLen(); got != 5 {
+		t.Fatalf("CachedLen after trim = %d, want 5", got)
+	}
+	if got := c.Offset(0); got != 3 {
+		t.Fatalf("Offset after trim = %d, want 3", got)
+	}
+	l, _ := c.Get(0)
+	kd, _ := l.K.Float32Data()
+	assertFloat32Equal(t, "trimmed K", kd, []float32{4, 5})
+
+	nk, _ := backend.NewArrayFromFloat32([]float32{6}, []int{1, 1, 1, 1})
+	nv, _ := backend.NewArrayFromFloat32([]float32{60}, []int{1, 1, 1, 1})
+	kw, vw, err := c.AppendWindow(0, nk, nv)
+	if err != nil {
+		t.Fatalf("append: %v", err)
+	}
+	kwd, _ := kw.Float32Data()
+	vwd, _ := vw.Float32Data()
+	kw.Free()
+	vw.Free()
+	assertFloat32Equal(t, "K after append", kwd, []float32{4, 5, 6})
+	assertFloat32Equal(t, "V after append", vwd, []float32{40, 50, 60})
+	if got := c.CachedLen(); got != 6 {
+		t.Fatalf("CachedLen after append = %d, want 6", got)
+	}
+
+	path := filepath.Join(t.TempDir(), "trimmed.bin")
+	if err := c.SaveToDisk(path); err != nil {
+		t.Fatalf("save: %v", err)
+	}
+	r, err := LoadKVCacheFromDisk(path, stream, backend)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	defer r.Free()
+	if r.Offset(0) != 3 || r.CachedLen() != 6 {
+		t.Fatalf("after round trip: offset %d len %d, want 3 and 6", r.Offset(0), r.CachedLen())
+	}
+	snap := c.SnapshotPrefix()
+	defer snap.Free()
+	if snap.Offset(0) != 3 {
+		t.Fatalf("snapshot offset %d, want 3", snap.Offset(0))
+	}
+}

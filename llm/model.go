@@ -718,6 +718,18 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 	// built from different images has identical token ids but different
 	// K/V, so the key is part of the match.
 	imageKey := imageKeyFor(parts)
+
+	// Trailing generation-prompt tokens that the next turn will render
+	// differently are held back: the cache is built and snapshotted up to
+	// just before them, then they are prefilled on their own. Everything
+	// from here to the snapshot works on the stable prefix.
+	fullIDs := tokenIDs
+	hold := 0
+	if len(parts) == 0 {
+		hold = m.tokenizer.snapshotHoldback(tokenIDs)
+	}
+	tokenIDs = tokenIDs[:len(tokenIDs)-hold]
+
 	shared, slotIdx := 0, -1
 	if len(tokenIDs) <= m.maxPrefixLenTokens() {
 		shared, slotIdx = m.bestPrefixSlot(tokenIDs, imageKey)
@@ -763,6 +775,20 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 		if err != nil {
 			return fmt.Errorf("delta prefill: %w", err)
 		}
+	} else if hold > 0 && slotIdx >= 0 && shared == len(tokenIDs) {
+		// The stable prefix is exactly the slot: restore it as is. The
+		// held-back tokens produce the logits below, so nothing here needs
+		// the last position's hidden state, and the slot needs no new
+		// snapshot.
+		m.prefixSlots[slotIdx].lastUsed = m.prefixSeq
+		slotCache, err := m.ensureSlotResident(slotIdx)
+		if err != nil {
+			return fmt.Errorf("load spilled prefix slot: %w", err)
+		}
+		if err := cache.RestorePrefix(slotCache); err != nil {
+			return fmt.Errorf("restore prefix: %w", err)
+		}
+		skippedPrefill = true
 	} else if slotIdx >= 0 && shared == len(tokenIDs) {
 		// Exact prompt hit: the slot's tokens are the whole request. This is
 		// the text prompt that matches a slot exactly, and the image prompt
@@ -871,7 +897,9 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 	// hash for the match to be safe, and the slot now carries the last
 	// position's hidden state, so a repeated prompt skips the prefill
 	// entirely instead of re-running it for no gain.
-	if len(tokenIDs) <= m.maxPrefixLenTokens() {
+	if hold > 0 && skippedPrefill {
+		// The restored slot already is this prefix; keep it as is.
+	} else if len(tokenIDs) <= m.maxPrefixLenTokens() {
 		snap, snapErr := cache.SnapshotPrefixCopy()
 		if snapErr != nil {
 			return fmt.Errorf("snapshot prefix: %w", snapErr)
@@ -891,6 +919,15 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 		// benefit.
 		m.releaseSlotStorage(m.prefixSlots[slotIdx])
 		m.prefixSlots = append(m.prefixSlots[:slotIdx], m.prefixSlots[slotIdx+1:]...)
+	}
+
+	if hold > 0 {
+		tail := fullIDs[len(tokenIDs):]
+		logits, err = m.arch.ForwardPrefillFrom(m.makeIDsArray(tail), len(tail), len(tokenIDs), cache)
+		if err != nil {
+			return fmt.Errorf("held-back prefill: %w", err)
+		}
+		tokenIDs = fullIDs
 	}
 
 	// posBase is the absolute position of the first generated token. It

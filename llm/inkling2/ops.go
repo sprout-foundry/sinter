@@ -55,34 +55,21 @@ func (o *ops) rmsNorm(x, weight tensor.Array, eps float32) (tensor.Array, error)
 
 // unweightedRMSNorm normalizes over the last axis with no learned scale. Used
 // for the message gates, value states and the block-residual attention keys.
+//
+// The result is float32 whatever x is: the block snapshots and the value
+// cache are carried at that precision.
 func (o *ops) unweightedRMSNorm(x tensor.Array, eps float32) (tensor.Array, error) {
-	sq, err := o.b.Square(x, o.s)
-	if err != nil {
-		return nil, fmt.Errorf("unweighted rms square: %w", err)
+	if x.Dtype() != tensor.Float32 {
+		f, err := o.b.AsType(x, tensor.Float32, o.s)
+		if err != nil {
+			return nil, fmt.Errorf("unweighted rms cast: %w", err)
+		}
+		defer f.Free()
+		x = f
 	}
-	defer sq.Free()
-
-	mean, err := o.b.Mean(sq, []int{-1}, true, o.s)
+	out, err := o.b.FastRMSNorm(x, nil, eps, o.s)
 	if err != nil {
-		return nil, fmt.Errorf("unweighted rms mean: %w", err)
-	}
-	defer mean.Free()
-
-	denom, err := o.b.Add(mean, o.scalar(eps), o.s)
-	if err != nil {
-		return nil, fmt.Errorf("unweighted rms eps: %w", err)
-	}
-	defer denom.Free()
-
-	rsqrt, err := o.b.Power(denom, -0.5, o.s)
-	if err != nil {
-		return nil, fmt.Errorf("unweighted rms rsqrt: %w", err)
-	}
-	defer rsqrt.Free()
-
-	out, err := o.b.Multiply(x, rsqrt, o.s)
-	if err != nil {
-		return nil, fmt.Errorf("unweighted rms scale: %w", err)
+		return nil, fmt.Errorf("unweighted rms norm: %w", err)
 	}
 	return out, nil
 }
@@ -119,6 +106,7 @@ func (o *ops) l2Clip(x tensor.Array, threshold float32) (tensor.Array, error) {
 	if err != nil {
 		return nil, fmt.Errorf("l2 clip ratio: %w", err)
 	}
+	defer ratio.Free()
 
 	// clamp(max=1): a vector shorter than the threshold is left alone.
 	// Expressed as 1 - relu(1 - ratio) since the backend has no min op.
@@ -156,11 +144,13 @@ func (o *ops) logScale(x, pos tensor.Array, alpha float64, floor int) (tensor.Ar
 	if err != nil {
 		return nil, fmt.Errorf("log scale shift: %w", err)
 	}
+	defer shifted.Free()
 
 	ratio, err := o.b.Divide(shifted, o.scalar(float32(floor)), o.s)
 	if err != nil {
 		return nil, fmt.Errorf("log scale ratio: %w", err)
 	}
+	defer ratio.Free()
 
 	clamped, err := o.b.Maximum(ratio, o.scalar(1), o.s)
 	if err != nil {
@@ -172,11 +162,13 @@ func (o *ops) logScale(x, pos tensor.Array, alpha float64, floor int) (tensor.Ar
 	if err != nil {
 		return nil, fmt.Errorf("log scale log: %w", err)
 	}
+	defer lg.Free()
 
 	scaled, err := o.b.Multiply(lg, o.scalar(float32(alpha)), o.s)
 	if err != nil {
 		return nil, fmt.Errorf("log scale alpha: %w", err)
 	}
+	defer scaled.Free()
 
 	factor, err := o.b.Add(scaled, o.scalar(1), o.s)
 	if err != nil {
@@ -212,11 +204,13 @@ func (o *ops) softcap(x tensor.Array, cap float32) (tensor.Array, error) {
 	if err != nil {
 		return nil, fmt.Errorf("softcap divide: %w", err)
 	}
+	defer scaled.Free()
 
 	th, err := o.b.Tanh(scaled, o.s)
 	if err != nil {
 		return nil, fmt.Errorf("softcap tanh: %w", err)
 	}
+	defer th.Free()
 
 	out, err := o.b.Multiply(th, o.scalar(cap), o.s)
 	if err != nil {

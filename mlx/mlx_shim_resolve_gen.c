@@ -207,6 +207,8 @@ int mlx_shim_resolve_dispatch(void* handle, mlx_shim_dispatch_t* d) {
   if (!p) return 0; d->mlx_slice = (int (*)(mlx_array* res, const mlx_array a, const int* start, size_t start_num, const int* stop, size_t stop_num, const int* strides, size_t strides_num, const mlx_stream s))p;
   p = dlsym(handle, "mlx_slice_update");
   if (!p) return 0; d->mlx_slice_update = (int (*)(mlx_array* res, const mlx_array src, const mlx_array update, const int* start, size_t start_num, const int* stop, size_t stop_num, const int* strides, size_t strides_num, const mlx_stream s))p;
+  p = dlsym(handle, "mlx_slice_update_dynamic");
+  if (!p) return 0; d->mlx_slice_update_dynamic = (int (*)(mlx_array* res, const mlx_array src, const mlx_array update, const mlx_array start, const int* axes, size_t axes_num, const mlx_stream s))p;
   p = dlsym(handle, "mlx_softmax");
   if (!p) return 0; d->mlx_softmax = (int (*)(mlx_array* res, const mlx_array a, bool precise, const mlx_stream s))p;
   p = dlsym(handle, "mlx_softmax_axis");

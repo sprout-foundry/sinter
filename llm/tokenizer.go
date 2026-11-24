@@ -624,9 +624,9 @@ func (h *hfTokenizer) UnmarshalJSON(data []byte) error {
 	// {"type": "Sequence", "normalizers": [...]} — capture only a
 	// top-level NFC marker.
 	var raw struct {
-		Model      hfModel          `json:"model"`
-		AddedTokens []hfAddedToken  `json:"added_tokens"`
-		Normalizer *json.RawMessage `json:"normalizer"`
+		Model       hfModel          `json:"model"`
+		AddedTokens []hfAddedToken   `json:"added_tokens"`
+		Normalizer  *json.RawMessage `json:"normalizer"`
 	}
 	if err := json.Unmarshal(data, &raw); err != nil {
 		return err
@@ -793,6 +793,19 @@ func (t *Tokenizer) FormatChatPrefix(messages []ChatMessage) string {
 		return t.formatPreserveThinkingBody(messages)
 	}
 	return t.formatQwenBody(messages)
+}
+
+// snapshotHoldback returns how many trailing prompt tokens will not survive
+// into the next turn's rendering of this conversation, so the prefix cache
+// must snapshot before them. Inkling's generation prompt opens a reasoning
+// block (<|content_thinking|>), but the template renders a past model turn
+// with only its <|content_text|>, so a snapshot that includes the opener is
+// never a prefix of the next turn's prompt.
+func (t *Tokenizer) snapshotHoldback(ids []int) int {
+	if t.inklingStop && len(ids) > 0 && ids[len(ids)-1] == t.IDOf("<|content_thinking|>") {
+		return 1
+	}
+	return 0
 }
 
 // isInkling reports whether this vocab is Inkling 2's: the message/content

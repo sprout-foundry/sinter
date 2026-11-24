@@ -64,6 +64,11 @@ type KVCacheLayer struct {
 	// mode (K/V sized exactly to the sequence), which is how prefill leaves it.
 	capacity int
 	used     int
+
+	// offset is the absolute position of K/V's first row. It is zero unless
+	// TrimFront dropped older positions, which a sliding-window layer never
+	// attends to again.
+	offset int
 }
 
 // NewKVCache creates a cache for the given number of layers.
@@ -298,6 +303,11 @@ func (c *KVCache) CachedLen() int {
 	if l.K == nil {
 		return 0
 	}
+	return l.offset + l.stored()
+}
+
+// stored returns how many positions a layer's K/V hold.
+func (l *KVCacheLayer) stored() int {
 	if l.capacity > 0 {
 		return l.used
 	}
@@ -306,6 +316,70 @@ func (c *KVCache) CachedLen() int {
 		return 0
 	}
 	return shape[2]
+}
+
+// Offset returns the absolute position of a layer's first stored K/V row.
+func (c *KVCache) Offset(layerIdx int) int {
+	if layerIdx < 0 || layerIdx >= len(c.layers) || c.layers[layerIdx] == nil {
+		return 0
+	}
+	return c.layers[layerIdx].offset
+}
+
+// TrimFront drops all but a layer's last keep positions, for layers that
+// attend through a sliding window and so never read older keys again. The
+// kept rows are copied into a buffer of their own: a view would keep the
+// whole old buffer alive.
+func (c *KVCache) TrimFront(layerIdx, keep int) error {
+	if layerIdx < 0 || layerIdx >= len(c.layers) {
+		return fmt.Errorf("kv_cache: layer index %d out of range", layerIdx)
+	}
+	l := c.layers[layerIdx]
+	if l == nil || l.K == nil {
+		return nil
+	}
+	n := l.stored()
+	if keep < 0 || n <= keep {
+		return nil
+	}
+	compact := func(a tensor.Array) (tensor.Array, error) {
+		shape := a.Shape()
+		part, err := c.backend.Slice(a, []int{0, 0, n - keep, 0}, []int{shape[0], shape[1], n, shape[3]}, []int{1, 1, 1, 1}, c.stream)
+		if err != nil {
+			return nil, err
+		}
+		defer part.Free()
+		dst, err := c.backend.Zeros([]int{shape[0], shape[1], keep, shape[3]}, a.Dtype(), c.stream)
+		if err != nil {
+			return nil, err
+		}
+		defer dst.Free()
+		return c.backend.SliceUpdate(dst, part, []int{0, 0, 0, 0}, []int{shape[0], shape[1], keep, shape[3]}, c.stream)
+	}
+	k, err := compact(l.K)
+	if err != nil {
+		return fmt.Errorf("kv_cache: trim K: %w", err)
+	}
+	v, err := compact(l.V)
+	if err != nil {
+		k.Free()
+		return fmt.Errorf("kv_cache: trim V: %w", err)
+	}
+	// The arrays being replaced may be queued for FlushPending; the copies
+	// depend on them, so evaluating the copies covers them.
+	kept := c.pending[:0]
+	for _, a := range c.pending {
+		if a != l.K && a != l.V {
+			kept = append(kept, a)
+		}
+	}
+	c.pending = append(kept, k, v)
+	l.K.Free()
+	l.V.Free()
+	l.K, l.V = k, v
+	l.offset += n - keep
+	l.used, l.capacity = keep, keep
+	return nil
 }
 
 // SnapshotPrefix returns a new KVCache whose arrays are retained copies of
@@ -348,6 +422,7 @@ func (c *KVCache) SnapshotPrefix() *KVCache {
 		// from padding.
 		cp.capacity = l.capacity
 		cp.used = l.used
+		cp.offset = l.offset
 		snap.layers[i] = cp
 		snap.initialized[i] = c.initialized[i]
 	}
@@ -384,7 +459,7 @@ func (c *KVCache) SnapshotPrefixCopy() (*KVCache, error) {
 		if l == nil {
 			continue
 		}
-		cp := &KVCacheLayer{capacity: l.capacity, used: l.used}
+		cp := &KVCacheLayer{capacity: l.capacity, used: l.used, offset: l.offset}
 		var err error
 		if cp.K, err = copyOf(l.K); err != nil {
 			snap.Free()
@@ -459,6 +534,7 @@ func (c *KVCache) RestorePrefix(snap *KVCache) error {
 		}
 		cp.capacity = l.capacity
 		cp.used = l.used
+		cp.offset = l.offset
 		c.layers[i] = cp
 		c.initialized[i] = snap.initialized[i]
 	}
@@ -625,7 +701,9 @@ var kvSpillMagic = [4]byte{'S', 'P', 'K', 'V'}
 
 // kvSpillVersion 2 added the trailing last-hidden record. Version 1 files
 // are rejected rather than read with the wrong layout.
-const kvSpillVersion = uint32(2)
+// kvSpillVersion 3 adds each layer's offset; version 2 files read as
+// offset 0.
+const kvSpillVersion = uint32(3)
 
 // SaveToDisk serializes the cache's raw arrays to path (created or
 // truncated). Used to spill an inactive conversation's KV cache out of GPU
@@ -679,6 +757,9 @@ func (c *KVCache) WriteSpill(out io.Writer) error {
 			return err
 		}
 		if err := binary.Write(w, binary.LittleEndian, int32(l.used)); err != nil {
+			return err
+		}
+		if err := binary.Write(w, binary.LittleEndian, int32(l.offset)); err != nil {
 			return err
 		}
 		if hasKV {
@@ -763,7 +844,7 @@ func ReadSpill(r io.Reader, s tensor.Stream, backend tensor.Backend) (_ *KVCache
 	if err := binary.Read(r, binary.LittleEndian, &version); err != nil {
 		return nil, err
 	}
-	if version != kvSpillVersion {
+	if version != kvSpillVersion && version != 2 {
 		return nil, fmt.Errorf("kv_cache: unsupported spill version %d", version)
 	}
 	if err := binary.Read(r, binary.LittleEndian, &numLayers); err != nil {
@@ -801,7 +882,13 @@ func ReadSpill(r io.Reader, s tensor.Stream, backend tensor.Backend) (_ *KVCache
 		if err := binary.Read(r, binary.LittleEndian, &used); err != nil {
 			return nil, err
 		}
-		l := &KVCacheLayer{capacity: int(capacity), used: int(used)}
+		var offset int32
+		if version >= 3 {
+			if err := binary.Read(r, binary.LittleEndian, &offset); err != nil {
+				return nil, err
+			}
+		}
+		l := &KVCacheLayer{capacity: int(capacity), used: int(used), offset: int(offset)}
 		if hasKV {
 			if l.K, err = readSpillArray(r, backend); err != nil {
 				return nil, fmt.Errorf("kv_cache: read layer %d K: %w", i, err)

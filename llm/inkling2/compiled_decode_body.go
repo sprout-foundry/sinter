@@ -21,26 +21,27 @@ import (
 func (m *Model) compiledDecodeBody(in []*mlx.Array) ([]*mlx.Array, error) {
 	cfg := m.cfg
 	slots := m.CacheSlots()
-	if len(in) != 2+4*slots {
-		return nil, fmt.Errorf("inkling2: compiled body: got %d inputs, want %d", len(in), 2+4*slots)
+	if want := compiledLeadIO + slotIO*slots; len(in) != want {
+		return nil, fmt.Errorf("inkling2: compiled body: got %d inputs, want %d", len(in), want)
 	}
 
 	st := &compiledState{
-		pos:       tensor.Array(in[1]),
-		kBufs:     make([]tensor.Array, slots),
-		vBufs:     make([]tensor.Array, slots),
-		kvConvs:   make([]tensor.Array, slots),
-		postConvs: make([]tensor.Array, slots),
+		pos:     tensor.Array(in[1]),
+		ringPos: tensor.Array(in[2]),
+		kBufs:   make([]tensor.Array, slots),
+		vBufs:   make([]tensor.Array, slots),
+		convs:   make([]convWindows, slots),
 	}
 	for slot := 0; slot < slots; slot++ {
-		base := 2 + 4*slot
+		base := compiledLeadIO + slotIO*slot
 		st.kBufs[slot] = in[base]
 		st.vBufs[slot] = in[base+1]
-		st.kvConvs[slot] = in[base+2]
-		st.postConvs[slot] = in[base+3]
+		for w := range st.convs[slot] {
+			st.convs[slot][w] = in[base+2+w]
+		}
 	}
 
-	if err := m.buildStepTables(st, st.kBufs[0].Shape()[2]); err != nil {
+	if err := m.buildStepTables(st); err != nil {
 		return nil, err
 	}
 	defer st.freeTables()
@@ -161,14 +162,15 @@ func (m *Model) compiledDecodeBody(in []*mlx.Array) ([]*mlx.Array, error) {
 	// An untouched slot's state may be the input array itself, and the shim
 	// frees the inputs after the body returns, so each output takes its own
 	// ref.
-	outs := make([]*mlx.Array, 0, 4*slots+1)
+	outs := make([]*mlx.Array, 0, slotIO*slots+1)
 	retain := func(a tensor.Array) *mlx.Array {
 		return m.b.RetainArray(a).(*mlx.Array)
 	}
 	for slot := 0; slot < slots; slot++ {
-		outs = append(outs,
-			retain(st.kBufs[slot]), retain(st.vBufs[slot]),
-			retain(st.kvConvs[slot]), retain(st.postConvs[slot]))
+		outs = append(outs, retain(st.kBufs[slot]), retain(st.vBufs[slot]))
+		for _, w := range st.convs[slot] {
+			outs = append(outs, retain(w))
+		}
 	}
 	outs = append(outs, retain(capped))
 	return outs, nil
@@ -177,66 +179,59 @@ func (m *Model) compiledDecodeBody(in []*mlx.Array) ([]*mlx.Array, error) {
 // compiledState is the per-slot cache state during one body run. Every slot
 // is replaced as its layer visit runs.
 type compiledState struct {
-	kBufs     []tensor.Array
-	vBufs     []tensor.Array
-	kvConvs   []tensor.Array
-	postConvs []tensor.Array
-	pos       tensor.Array
+	kBufs   []tensor.Array
+	vBufs   []tensor.Array
+	convs   []convWindows
+	pos     tensor.Array
+	ringPos tensor.Array // pos mod the local slots' ring length
 
 	stepTables
 }
 
 // stepTables are the position-only tensors every layer visit reads. They
-// depend on nothing but pos and the buffer capacity, so they are built once
-// per step instead of once per visit; with 48 visits that is most of the
-// small-op count of the step.
+// depend on nothing but pos and the buffer sizes, so they are built once per
+// step instead of once per visit. The full tables serve the full-attention
+// slots, indexed by position; the ring tables serve the local slots, indexed
+// by position mod ring length.
 type stepTables struct {
-	rowMask   tensor.Array // [1,1,cap,1] bool, true at pos
-	fullBand  tensor.Array // [1,1,1,cap] additive causal mask
-	localBand tensor.Array // [1,1,1,cap] causal mask cut to the window
-	distIdx   tensor.Array // [1,1,1,cap] int32 relative-bias column per key
-	distMask  tensor.Array // [1,1,1,cap] 1 where the distance is in range
+	writeAt  tensor.Array // [1] int32, pos
+	fullBand tensor.Array // [1,1,1,cap] additive causal mask
+	distIdx  tensor.Array // [1,1,1,cap] int32 relative-bias column per key
+	distMask tensor.Array // [1,1,1,cap] 1 where the distance is in range
+
+	ringWriteAt tensor.Array // [1] int32, pos mod ring
+	ringBand    tensor.Array // [1,1,1,ring] additive mask for unwritten slots
+	ringDistIdx tensor.Array // [1,1,1,ring] int32 distance of each slot's key
 }
 
 func (t *stepTables) freeTables() {
-	for _, a := range []tensor.Array{t.rowMask, t.fullBand, t.localBand, t.distIdx, t.distMask} {
+	for _, a := range []tensor.Array{t.writeAt, t.fullBand, t.distIdx, t.distMask,
+		t.ringWriteAt, t.ringBand, t.ringDistIdx} {
 		freeArr(a)
 	}
 }
 
-func (m *Model) buildStepTables(st *compiledState, capacity int) error {
-	var err error
+func (m *Model) buildStepTables(st *compiledState) error {
 	b, s := m.b, m.s
 	posFlat, err := b.Reshape(st.pos, []int{1}, s)
 	if err != nil {
 		return err
 	}
 	defer posFlat.Free()
-	rg, err := b.Arange(0, float64(capacity), 1, tensor.Int32, s)
-	if err != nil {
-		return err
-	}
-	defer rg.Free()
 
-	eq, err := mlx.Equal(rg.(*mlx.Array), posFlat.(*mlx.Array), s.(*mlx.Stream))
-	if err != nil {
-		return err
-	}
-	st.rowMask, err = b.Reshape(eq, []int{1, 1, capacity, 1}, s)
-	eq.Free()
-	if err != nil {
-		return err
-	}
-
-	if st.fullBand, err = m.paddedMask(capacity, st.pos, false); err != nil {
-		return err
-	}
-	if st.localBand, err = m.paddedMask(capacity, st.pos, true); err != nil {
+	capacity := m.cd.capacity
+	st.writeAt = b.RetainArray(posFlat)
+	if st.fullBand, err = m.causalBand(capacity, st.pos); err != nil {
 		return err
 	}
 
 	// Distance for key j is pos-j; out of [0, extent) it gathers column 0
 	// and is zeroed by distMask.
+	rg, err := b.Arange(0, float64(capacity), 1, tensor.Int32, s)
+	if err != nil {
+		return err
+	}
+	defer rg.Free()
 	extent := m.w.layers[0].attn.relProj.Shape()[1]
 	dist, err := b.Subtract(posFlat, rg, s)
 	if err != nil {
@@ -283,5 +278,69 @@ func (m *Model) buildStepTables(st *compiledState, capacity int) error {
 	}
 	st.distMask, err = b.Reshape(maskF, []int{1, 1, 1, capacity}, s)
 	maskF.Free()
+	if err != nil {
+		return err
+	}
+	return m.buildRingTables(st, m.cd.ringLen, posFlat)
+}
+
+// buildRingTables builds the local slots' tables. Ring slot i holds the
+// latest position congruent to i, at distance (ringPos-i) mod ring; it has
+// been written once that distance is at most pos. The ring is never longer
+// than the window, so every written slot is inside it.
+func (m *Model) buildRingTables(st *compiledState, ring int, posFlat tensor.Array) error {
+	b, s := m.b, m.s
+	ringFlat, err := b.Reshape(st.ringPos, []int{1}, s)
+	if err != nil {
+		return err
+	}
+	defer ringFlat.Free()
+	st.ringWriteAt = b.RetainArray(ringFlat)
+
+	rg, err := b.Arange(0, float64(ring), 1, tensor.Int32, s)
+	if err != nil {
+		return err
+	}
+	defer rg.Free()
+	raw, err := b.Subtract(ringFlat, rg, s)
+	if err != nil {
+		return err
+	}
+	defer raw.Free()
+	minusOne, err := b.NewArrayFromInt32([]int32{-1}, []int{1})
+	if err != nil {
+		return err
+	}
+	defer minusOne.Free()
+	ringArr, err := b.NewArrayFromInt32([]int32{int32(ring)}, []int{1})
+	if err != nil {
+		return err
+	}
+	defer ringArr.Free()
+	wrapped, err := b.Add(raw, ringArr, s)
+	if err != nil {
+		return err
+	}
+	defer wrapped.Free()
+	negative, err := mlx.LessEqual(raw.(*mlx.Array), minusOne.(*mlx.Array), s.(*mlx.Stream))
+	if err != nil {
+		return err
+	}
+	defer negative.Free()
+	dist, err := b.Where(negative, wrapped, raw, s)
+	if err != nil {
+		return err
+	}
+	defer dist.Free()
+	if st.ringDistIdx, err = b.Reshape(dist, []int{1, 1, 1, ring}, s); err != nil {
+		return err
+	}
+
+	written, err := mlx.LessEqual(dist.(*mlx.Array), posFlat.(*mlx.Array), s.(*mlx.Stream))
+	if err != nil {
+		return err
+	}
+	defer written.Free()
+	st.ringBand, err = m.additiveMask(written, ring)
 	return err
 }

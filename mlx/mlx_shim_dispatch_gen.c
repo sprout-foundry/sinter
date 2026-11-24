@@ -401,6 +401,10 @@ int mlx_slice_update(mlx_array* res, const mlx_array src, const mlx_array update
   if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return 1; }
   return mlx_dispatch.mlx_slice_update(res, src, update, start, start_num, stop, stop_num, strides, strides_num, s);
 }
+int mlx_slice_update_dynamic(mlx_array* res, const mlx_array src, const mlx_array update, const mlx_array start, const int* axes, size_t axes_num, const mlx_stream s) {
+  if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return 1; }
+  return mlx_dispatch.mlx_slice_update_dynamic(res, src, update, start, axes, axes_num, s);
+}
 int mlx_softmax(mlx_array* res, const mlx_array a, bool precise, const mlx_stream s) {
   if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return 1; }
   return mlx_dispatch.mlx_softmax(res, a, precise, s);

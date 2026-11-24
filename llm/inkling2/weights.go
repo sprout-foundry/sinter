@@ -68,18 +68,21 @@ type attnWeights struct {
 	numKVHeads int
 	headDim    int
 
-	qProj *llm.Linear // [hidden, heads*headDim]
+	// inProj is q, gate, r and sink merged into one projection, since all
+	// four read the q input; local layers append k and v, which read the
+	// same input whenever no loop messages are mixed in. inSplit holds the
+	// cumulative output widths, in that order.
+	inProj  *llm.Linear
+	inSplit []int
+
 	kProj *llm.Linear // [hidden, kvHeads*headDim]
 	vProj *llm.Linear // [hidden, kvHeads*headDim]
 	oProj *llm.Linear // [heads*headDim, hidden]
-	gate  *llm.Linear // [hidden, heads*headDim], sigmoid gate on the attn output
-	sink  *llm.Linear // [hidden, heads]
 
 	// Per-head learned scale and clip state.
-	qScale    tensor.Array // [heads, headDim]
-	relScale  tensor.Array // [heads, dRel]
-	relProj   tensor.Array // [dRel, relExtent]
-	relLinear *llm.Linear  // [hidden, heads*dRel]
+	qScale   tensor.Array // [heads, headDim]
+	relScale tensor.Array // [heads, dRel]
+	relProj  tensor.Array // [dRel, relExtent]
 
 	// Depthwise convs on K and V.
 	kConv *shortConvWeights
@@ -118,9 +121,8 @@ type expertWeight struct {
 // messageGateWeights mixes a hidden state with a message from the previous
 // loop pass: (1 - tanh(forget)) * x + tanh(message) * message.
 type messageGateWeights struct {
-	down    *llm.Linear // [2*hidden, rank]
-	forget  *llm.Linear // [rank, hidden]
-	message *llm.Linear // [rank, hidden]
+	down *llm.Linear // [2*hidden, rank]
+	up   *llm.Linear // [rank, 2*hidden]: forget_gate_proj then message_gate_proj
 }
 
 func loadWeights(path string, cfg *Config, b tensor.Backend, s tensor.Stream) (*weights, error) {
@@ -262,9 +264,11 @@ func loadAttention(sf *llm.SafetensorsFile, cfg *Config, i int, p string, b tens
 
 	ap := p + ".self_attn"
 	var err error
-	if a.qProj, err = llm.LoadLinear(sf, ap+".q_proj.weight", b, s, quantOf(cfg)); err != nil {
+	qProj, err := llm.LoadLinear(sf, ap+".q_proj.weight", b, s, quantOf(cfg))
+	if err != nil {
 		return nil, fmt.Errorf("q_proj: %w", err)
 	}
+	defer qProj.Free()
 	if a.kProj, err = llm.LoadLinear(sf, ap+".k_proj.weight", b, s, quantOf(cfg)); err != nil {
 		return nil, fmt.Errorf("k_proj: %w", err)
 	}
@@ -274,14 +278,35 @@ func loadAttention(sf *llm.SafetensorsFile, cfg *Config, i int, p string, b tens
 	if a.oProj, err = llm.LoadLinear(sf, ap+".o_proj.weight", b, s, quantOf(cfg)); err != nil {
 		return nil, fmt.Errorf("o_proj: %w", err)
 	}
-	if a.gate, err = llm.LoadLinear(sf, ap+".gate_proj.weight", b, s, quantOf(cfg)); err != nil {
+	gate, err := llm.LoadLinear(sf, ap+".gate_proj.weight", b, s, quantOf(cfg))
+	if err != nil {
 		return nil, fmt.Errorf("gate_proj: %w", err)
 	}
-	if a.sink, err = llm.LoadLinear(sf, ap+".sink_proj.weight", b, s, quantOf(cfg)); err != nil {
+	defer gate.Free()
+	sink, err := llm.LoadLinear(sf, ap+".sink_proj.weight", b, s, quantOf(cfg))
+	if err != nil {
 		return nil, fmt.Errorf("sink_proj: %w", err)
 	}
-	if a.relLinear, err = llm.LoadLinear(sf, ap+".r_proj.weight", b, s, quantOf(cfg)); err != nil {
+	defer sink.Free()
+	rel, err := llm.LoadLinear(sf, ap+".r_proj.weight", b, s, quantOf(cfg))
+	if err != nil {
 		return nil, fmt.Errorf("r_proj: %w", err)
+	}
+	defer rel.Free()
+
+	// At decode every projection is its own kernel launch, and the launch,
+	// not the weight read, is what they cost.
+	parts := []*llm.Linear{qProj, gate, rel, sink}
+	if cfg.LocalLayer[i] {
+		parts = append(parts, a.kProj, a.vProj)
+	}
+	if a.inProj, err = llm.MergeLinears(b, s, parts...); err != nil {
+		return nil, fmt.Errorf("merge input projections: %w", err)
+	}
+	width := 0
+	for _, l := range parts {
+		width += outDim(l)
+		a.inSplit = append(a.inSplit, width)
 	}
 
 	if a.qScale, err = sf.Get(ap+".q_l2_clip.scale", b, s); err != nil {
@@ -422,11 +447,18 @@ func loadMessageGate(sf *llm.SafetensorsFile, p string, b tensor.Backend, s tens
 	if g.down, err = llm.LoadLinear(sf, p+".down_proj.weight", b, s, nil); err != nil {
 		return nil, fmt.Errorf("%s down_proj: %w", p, err)
 	}
-	if g.forget, err = llm.LoadLinear(sf, p+".forget_gate_proj.weight", b, s, nil); err != nil {
+	forget, err := llm.LoadLinear(sf, p+".forget_gate_proj.weight", b, s, nil)
+	if err != nil {
 		return nil, fmt.Errorf("%s forget_gate_proj: %w", p, err)
 	}
-	if g.message, err = llm.LoadLinear(sf, p+".message_gate_proj.weight", b, s, nil); err != nil {
+	defer forget.Free()
+	message, err := llm.LoadLinear(sf, p+".message_gate_proj.weight", b, s, nil)
+	if err != nil {
 		return nil, fmt.Errorf("%s message_gate_proj: %w", p, err)
+	}
+	defer message.Free()
+	if g.up, err = llm.MergeLinears(b, s, forget, message); err != nil {
+		return nil, fmt.Errorf("%s merge gate projections: %w", p, err)
 	}
 	return g, nil
 }
@@ -484,7 +516,7 @@ func (lw *layerWeights) free() {
 }
 
 func (a *attnWeights) free() {
-	for _, l := range []*llm.Linear{a.qProj, a.kProj, a.vProj, a.oProj, a.gate, a.sink, a.relLinear} {
+	for _, l := range []*llm.Linear{a.inProj, a.kProj, a.vProj, a.oProj} {
 		if l != nil {
 			l.Free()
 		}
@@ -527,7 +559,7 @@ func (e *expertWeight) free() {
 }
 
 func (g *messageGateWeights) free() {
-	for _, l := range []*llm.Linear{g.down, g.forget, g.message} {
+	for _, l := range []*llm.Linear{g.down, g.up} {
 		if l != nil {
 			l.Free()
 		}
@@ -538,4 +570,12 @@ func freeArr(a tensor.Array) {
 	if a != nil {
 		a.Free()
 	}
+}
+
+// outDim is a projection's output width.
+func outDim(l *llm.Linear) int {
+	if l.IsQuantized() {
+		return l.QW().Shape()[0]
+	}
+	return l.WT().Shape()[1]
 }

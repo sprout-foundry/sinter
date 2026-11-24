@@ -326,6 +326,18 @@ func SliceUpdate(src, update *Array, start, stop []int, s *Stream) (*Array, erro
 	return wrapResult(out, rc, "slice_update")
 }
 
+// SliceUpdateDynamic writes update into src starting at the offsets held in
+// start (one per axis in axes). The offsets are an array rather than Go ints,
+// so a compiled closure can take them as an input and replay with a new
+// position each call.
+func SliceUpdateDynamic(src, update, start *Array, axes []int, s *Stream) (*Array, error) {
+	out := newOutput()
+	axesPtr, _ := cIntPtrs(axes)
+	rc := C.mlx_slice_update_dynamic(&out, src.cHandle(), update.cHandle(), start.cHandle(),
+		axesPtr, C.size_t(len(axes)), s.cHandle())
+	return wrapResult(out, rc, "slice_update_dynamic")
+}
+
 // Conv1D applies a 1D convolution. input is [B, L, C_in]; weight is
 // [C_out, C_in/groups, kernel]. stride/padding/dilation are as documented
 // for mlx_conv1d. For the DeltaNet block: groups == C_in (depthwise) and

@@ -7,6 +7,7 @@ import (
 	"math"
 
 	"github.com/sprout-foundry/sinter/llm"
+	"github.com/sprout-foundry/sinter/mlx"
 	"github.com/sprout-foundry/sinter/tensor"
 )
 
@@ -21,53 +22,13 @@ func (m *Model) attention(lw *layerWeights, qIn, kIn, vIn, pos tensor.Array, seq
 	o := m.o
 	a := lw.attn
 
-	// Input norms. Local layers share one norm for q, k and v; full layers
-	// have three.
-	normed := func(x tensor.Array, w tensor.Array) (tensor.Array, error) {
-		if w == nil {
-			w = lw.inputNorm
-		}
-		return o.rmsNorm(x, w, float32(cfg.RMSNormEPS))
-	}
-
-	qNormed, err := normed(qIn, lw.qInputNorm)
+	in, err := m.projectInputs(lw, qIn, kIn, vIn)
 	if err != nil {
-		return nil, nil, fmt.Errorf("q norm: %w", err)
+		return nil, nil, err
 	}
-	defer qNormed.Free()
-
-	kNormed, err := normed(kIn, lw.kInputNorm)
-	if err != nil {
-		return nil, nil, fmt.Errorf("k norm: %w", err)
-	}
-	defer kNormed.Free()
-
-	vNormed, err := normed(vIn, lw.vInputNorm)
-	if err != nil {
-		return nil, nil, fmt.Errorf("v norm: %w", err)
-	}
-	defer vNormed.Free()
-
-	// Projections.
-	q, err := a.qProj.Forward(qNormed, m.b, m.s)
-	if err != nil {
-		return nil, nil, fmt.Errorf("q_proj: %w", err)
-	}
-	defer q.Free()
-
-	k, err := a.kProj.Forward(kNormed, m.b, m.s)
-	if err != nil {
-		return nil, nil, fmt.Errorf("k_proj: %w", err)
-	}
-	defer k.Free()
-
-	v, err := a.vProj.Forward(vNormed, m.b, m.s)
-	if err != nil {
-		return nil, nil, fmt.Errorf("v_proj: %w", err)
-	}
-	defer q.Free()
-	defer k.Free()
-	defer v.Free()
+	defer in.free()
+	q, k, v := in.q, in.k, in.v
+	kNormed, vNormed := in.kNormed, in.vNormed
 
 	// Q: per-head learned scale, L2 clip, and log scaling on full layers.
 	q, err = m.scaleQ(q, a, lw, pos, seqLen)
@@ -155,19 +116,18 @@ func (m *Model) attention(lw *layerWeights, qIn, kIn, vIn, pos tensor.Array, seq
 		}
 	}
 
-	// Local layers see only the trailing window of history. The cache keeps
-	// every key (later full-attention layers and the next turn's prefix
-	// still need them), so the window is applied here: drop the keys no
-	// query can reach, then band-mask the remainder. Without this a local
-	// layer attends arbitrarily far back, outside the window it was trained
-	// on, and a cached decode drifts from a full prefill once the prompt
-	// passes the window.
+	// Local layers see only the trailing window of history: drop the keys no
+	// query in this call can reach, then band-mask the remainder. The cache
+	// trims these slots between calls too (trimLocalSlots), but it keeps a
+	// slack during decode, and an uncached prefill holds every key. Without
+	// this a local layer attends outside the window it was trained on.
 	//
 	// Without a cache the keys are only this call's tokens, which start at
-	// startPos; with one they are the whole history from position 0.
-	kvStart := 0
-	if cache == nil {
-		kvStart = startPos
+	// startPos; with one they are the history from the slot's first kept
+	// position (local slots drop what their window can no longer reach).
+	kvStart := startPos
+	if cache != nil {
+		kvStart = cache.Offset(slot)
 	}
 	if lw.isLocal && cfg.SlidingWindow > 0 {
 		kvLen := kAttn.Shape()[2]
@@ -201,29 +161,17 @@ func (m *Model) attention(lw *layerWeights, qIn, kIn, vIn, pos tensor.Array, seq
 	// Take the key length from the arrays actually being attended over, so
 	// a sliding-window slice that returns a shorter window still lines up.
 	kvLen := kAttn.Shape()[2]
-	bias, err := m.relativeBias(a, lw, qNormed, pos, seqLen, kvLen, startPos, kvStart)
-	if err != nil {
-		return nil, nil, fmt.Errorf("relative bias: %w", err)
+	var ctx tensor.Array
+	if seqLen > 1 {
+		ctx, err = m.attendPrefill(a, lw, in, q, kAttn, vAttn, pos, seqLen, kvLen, startPos, kvStart)
+	} else {
+		ctx, err = m.attendDecode(a, lw, in, q, kAttn, vAttn, pos, kvLen, startPos, kvStart)
 	}
-	defer bias.Free()
-
-	// Attention sink: one extra zero logit per query.
-	sinks, err := a.sink.Forward(qNormed, m.b, m.s)
-	if err != nil {
-		return nil, nil, fmt.Errorf("sink_proj: %w", err)
-	}
-	defer sinks.Free()
-	sinks, err = m.reshapeSinks(sinks, a.numHeads, seqLen)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer sinks.Free()
-
-	ctx, err := m.attend(q, kAttn, vAttn, bias, sinks, lw.isLocal, seqLen, kvLen, kvStart, startPos)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer ctx.Free()
+
 	// [B, heads, L, headDim] -> [B, L, heads*headDim].
 	merged, err := m.b.TransposeAxes(ctx, []int{0, 2, 1, 3}, m.s)
 	if err != nil {
@@ -237,13 +185,7 @@ func (m *Model) attention(lw *layerWeights, qIn, kIn, vIn, pos tensor.Array, seq
 	defer merged.Free()
 
 	// Output gate: sigmoid(gate_proj(x)) * attn, then o_proj.
-	gate, err := a.gate.Forward(qNormed, m.b, m.s)
-	if err != nil {
-		return nil, nil, fmt.Errorf("gate_proj: %w", err)
-	}
-	defer gate.Free()
-
-	gate, err = m.b.Sigmoid(gate, m.s)
+	gate, err := m.b.Sigmoid(in.gate, m.s)
 	if err != nil {
 		return nil, nil, fmt.Errorf("gate sigmoid: %w", err)
 	}
@@ -489,19 +431,25 @@ func (m *Model) causalWindows(x, state tensor.Array, kernel, seqLen, numHeads, h
 	return out, nextState, nil
 }
 
-// relativeBias computes the learned bias-vs-distance term, [B, heads, L, L].
-func (m *Model) relativeBias(a *attnWeights, lw *layerWeights, x, pos tensor.Array, seqLen, kvLen, startPos, kvStart int) (tensor.Array, error) {
+// relativeBias computes the learned bias-vs-distance term for a single query,
+// [B, heads, 1, kvLen], from the r_proj output relIn.
+func (m *Model) relativeBias(a *attnWeights, lw *layerWeights, relIn, pos tensor.Array, kvLen, startPos, kvStart int) (tensor.Array, error) {
+	bank, err := m.relativeBank(a, lw, relIn, pos, 1)
+	if err != nil {
+		return nil, err
+	}
+	defer bank.Free()
+	return m.gatherByDistance(bank, kvLen, startPos-kvStart)
+}
+
+// relativeBank computes each query's bias-vs-distance profile per head,
+// [B, heads, L, extent], from the r_proj output relIn.
+func (m *Model) relativeBank(a *attnWeights, lw *layerWeights, relIn, pos tensor.Array, seqLen int) (tensor.Array, error) {
 	cfg := m.cfg
 	o := m.o
 
 	// Per-token relative states: [B, L, heads*dRel] -> [B, L, heads, dRel].
-	rel, err := a.relLinear.Forward(x, m.b, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("r_proj: %w", err)
-	}
-	defer rel.Free()
-
-	rel, err = m.b.Reshape(rel, []int{1, seqLen, a.numHeads, cfg.DRel}, m.s)
+	rel, err := m.b.Reshape(relIn, []int{1, seqLen, a.numHeads, cfg.DRel}, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("rel reshape: %w", err)
 	}
@@ -535,178 +483,143 @@ func (m *Model) relativeBias(a *attnWeights, lw *layerWeights, x, pos tensor.Arr
 	defer logits.Free()
 
 	// [B, L, heads, extent] -> [B, heads, L, extent].
-	logits, err = m.b.TransposeAxes(logits, []int{0, 2, 1, 3}, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("rel transpose: %w", err)
-	}
-	defer logits.Free()
-
-	// Gather by distance: each query row picks the column for its distance
-	// to each key, zero outside [0, extent).
-	return m.gatherByDistance(logits, seqLen, kvLen, startPos, kvStart)
+	return m.b.TransposeAxes(logits, []int{0, 2, 1, 3}, m.s)
 }
 
-// gatherByDistance turns [B, heads, L, extent] bias banks into
-// [B, heads, qLen, kvLen] by selecting the column matching each distance.
-func (m *Model) gatherByDistance(bank tensor.Array, seqLen, kvLen, startPos, kvStart int) (tensor.Array, error) {
+// gatherByDistance turns a single query's [B, heads, 1, extent] bias bank
+// into [B, heads, 1, kvLen] by selecting the column for each key's distance;
+// offset is the query's position relative to the first key. Outside
+// [0, extent) the bias is zero.
+func (m *Model) gatherByDistance(bank tensor.Array, kvLen, offset int) (tensor.Array, error) {
 	extent := bank.Shape()[3]
 
-	// Query i sits at absolute position startPos+i and key j at kvStart+j,
-	// so the distance is startPos+i-kvStart-j. Outside [0, extent) the bias
-	// is zero.
-	//
-	// At decode the query is a single position, so every row of the index
-	// table is the same distance run. Building it on the CPU per layer per
-	// token is measurable overhead, so the run is cached and only the
-	// leading kvLen entries are used.
-	offset := startPos - kvStart
-	var idx []int32
-	var mask []float32
-	if seqLen == 1 {
-		idx, mask = m.decodeDistance(offset, extent, kvLen)
-	} else {
-		idx = make([]int32, seqLen*kvLen)
-		mask = make([]float32, seqLen*kvLen)
-		for i := 0; i < seqLen; i++ {
-			for j := 0; j < kvLen; j++ {
-				d := i - j + offset
-				if d < 0 || d >= extent {
-					idx[i*kvLen+j] = 0
-					mask[i*kvLen+j] = 0
-				} else {
-					idx[i*kvLen+j] = int32(d)
-					mask[i*kvLen+j] = 1
-				}
-			}
-		}
-	}
+	// The run is the same for every layer at a given offset, so it is
+	// cached rather than rebuilt per layer per token.
+	idx, mask := m.decodeDistance(offset, extent, kvLen)
 
-	idxArr, err := m.b.NewArrayFromInt32(idx, []int{seqLen, kvLen})
+	idxArr, err := m.b.NewArrayFromInt32(idx, []int{1, 1, 1, kvLen})
 	if err != nil {
 		return nil, fmt.Errorf("distance index: %w", err)
 	}
 	defer idxArr.Free()
-
-	maskArr, err := m.b.NewArrayFromFloat32(mask, []int{1, 1, seqLen, kvLen})
+	maskArr, err := m.b.NewArrayFromFloat32(mask, []int{1, 1, 1, kvLen})
 	if err != nil {
 		return nil, fmt.Errorf("distance mask: %w", err)
 	}
 	defer maskArr.Free()
-
-	// Broadcast the index over batch and heads, then gather on the last axis.
-	idxArr, err = m.b.Reshape(idxArr, []int{1, 1, seqLen, kvLen}, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("distance index reshape: %w", err)
-	}
-	defer idxArr.Free()
 
 	gathered, err := m.b.TakeAlongAxis(bank, idxArr, 3, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("distance gather: %w", err)
 	}
 	defer gathered.Free()
-
-	out, err := m.b.Multiply(gathered, maskArr, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("distance mask apply: %w", err)
-	}
-	return out, nil
+	return m.b.Multiply(gathered, maskArr, m.s)
 }
 
-// attend runs attention over the cached keys and values. seqLen is the
-// number of query positions and kvLen the number of keys; kvStart is the
-// absolute position of the first key (0 unless a window was applied) and
-// startPos that of the first query. bias is additive and, for a single query,
-// is the whole mask.
-//
-// The attention sink is one extra logit per query per head. It runs as an
-// extra score column: append it to the scores, softmax, drop the column.
-func (m *Model) attend(q, k, v, bias, sinks tensor.Array, isLocal bool, seqLen, kvLen, kvStart, startPos int) (tensor.Array, error) {
-	headDim := q.Shape()[3]
-	scale := float32(1.0 / math.Sqrt(float64(headDim)))
-
-	mask := bias
-	if seqLen > 1 {
-		band, err := m.causalMask(seqLen, kvLen, startPos, kvStart, localWindow(isLocal, m.cfg))
-		if err != nil {
-			return nil, err
-		}
-		defer band.Free()
-		combined, err := m.b.Add(bias, band, m.s)
-		if err != nil {
-			return nil, fmt.Errorf("attention mask: %w", err)
-		}
-		defer combined.Free()
-		mask = combined
-	}
-
-	// The sink column needs the full score matrix, so the KV heads are
-	// expanded rather than left to a GQA kernel.
-	kvHeads := k.Shape()[1]
-	if kvHeads != q.Shape()[1] {
-		rep := q.Shape()[1] / kvHeads
-		var err error
-		k, err = m.repeatKV(k, rep, kvLen, headDim)
-		if err != nil {
-			return nil, fmt.Errorf("repeat k: %w", err)
-		}
-		defer k.Free()
-		v, err = m.repeatKV(v, rep, kvLen, headDim)
-		if err != nil {
-			return nil, fmt.Errorf("repeat v: %w", err)
-		}
-		defer v.Free()
-	}
-
-	kT, err := m.b.TransposeAxes(k, []int{0, 1, 3, 2}, m.s)
+// attend runs single-query attention over the cached keys and values. bias
+// is the additive mask. The attention sink is one extra logit per head that
+// enters the softmax denominator only, which is exactly SDPA's sinks
+// argument, so this is one fused kernel with native GQA.
+func (m *Model) attend(q, k, v, bias, sinks tensor.Array) (tensor.Array, error) {
+	scale := float32(1.0 / math.Sqrt(float64(q.Shape()[3])))
+	flat, err := m.b.Reshape(sinks, []int{q.Shape()[1]}, m.s)
 	if err != nil {
-		return nil, fmt.Errorf("k transpose: %w", err)
+		return nil, fmt.Errorf("sink reshape: %w", err)
 	}
-	defer kT.Free()
+	defer flat.Free()
+	return m.b.FastScaledDotProductAttention(q, k, v, scale, "array", bias, flat, m.s)
+}
 
-	scores, err := m.b.MatMul(q, kT, m.s)
+// attendDecode is attention for one query position.
+func (m *Model) attendDecode(a *attnWeights, lw *layerWeights, in *attnInputs, q, k, v, pos tensor.Array, kvLen, startPos, kvStart int) (tensor.Array, error) {
+	bias, err := m.relativeBias(a, lw, in.rel, pos, kvLen, startPos, kvStart)
 	if err != nil {
-		return nil, fmt.Errorf("scores matmul: %w", err)
+		return nil, fmt.Errorf("relative bias: %w", err)
 	}
-	defer scores.Free()
+	defer bias.Free()
+	sinks, err := m.reshapeSinks(in.sink, a.numHeads, 1)
+	if err != nil {
+		return nil, err
+	}
+	defer sinks.Free()
+	return m.attend(q, k, v, bias, sinks)
+}
 
-	scores, err = m.b.Multiply(scores, m.o.scalar(scale), m.s)
+// attendPrefill is attention for several query positions. The sink varies
+// per query here, so it cannot use SDPA's per-head sinks; instead K and V
+// gain one all-zero row, whose score is 0 plus its mask entry, and the mask
+// carries each query's sink logit there. The bias bank gains the sink and a
+// zero column, so one gather builds the whole mask: bias for in-range keys,
+// zero for keys past the bank, the sink for the extra row.
+func (m *Model) attendPrefill(a *attnWeights, lw *layerWeights, in *attnInputs, q, k, v, pos tensor.Array, seqLen, kvLen, startPos, kvStart int) (tensor.Array, error) {
+	b, s := m.b, m.s
+	bank, err := m.relativeBank(a, lw, in.rel, pos, seqLen)
 	if err != nil {
-		return nil, fmt.Errorf("scores scale: %w", err)
+		return nil, fmt.Errorf("relative bias: %w", err)
 	}
-	defer scores.Free()
+	defer bank.Free()
+	extent := bank.Shape()[3]
 
-	scores, err = m.b.Add(scores, mask, m.s)
+	sinks, err := m.reshapeSinks(in.sink, a.numHeads, seqLen)
 	if err != nil {
-		return nil, fmt.Errorf("scores mask: %w", err)
+		return nil, err
 	}
-	defer scores.Free()
+	defer sinks.Free()
+	zeroCol, err := b.Zeros([]int{1, a.numHeads, seqLen, 1}, bank.Dtype(), s)
+	if err != nil {
+		return nil, err
+	}
+	defer zeroCol.Free()
+	sinkCol, err := b.AsType(sinks, bank.Dtype(), s)
+	if err != nil {
+		return nil, err
+	}
+	defer sinkCol.Free()
+	full, err := b.ConcatenateAxis([]tensor.Array{bank, zeroCol, sinkCol}, 3, s)
+	if err != nil {
+		return nil, fmt.Errorf("bias bank extend: %w", err)
+	}
+	defer full.Free()
 
-	withSink, err := m.b.ConcatenateAxis([]tensor.Array{scores, sinks}, -1, m.s)
+	tab, err := m.prefillTable(seqLen, kvLen, startPos, kvStart, localWindow(lw.isLocal, m.cfg), extent)
 	if err != nil {
-		return nil, fmt.Errorf("sink concat: %w", err)
+		return nil, err
 	}
-	defer withSink.Free()
+	gathered, err := b.TakeAlongAxis(full, tab.idx, 3, s)
+	if err != nil {
+		return nil, fmt.Errorf("distance gather: %w", err)
+	}
+	defer gathered.Free()
+	mask, err := b.Add(gathered, tab.band, s)
+	if err != nil {
+		return nil, fmt.Errorf("attention mask: %w", err)
+	}
+	defer mask.Free()
 
-	probs, err := m.b.SoftmaxAxis(withSink, -1, m.s)
+	ks := k.Shape()
+	zk, err := b.Zeros([]int{ks[0], ks[1], 1, ks[3]}, k.Dtype(), s)
 	if err != nil {
-		return nil, fmt.Errorf("softmax: %w", err)
+		return nil, err
 	}
-	defer probs.Free()
+	defer zk.Free()
+	kz, err := b.ConcatenateAxis([]tensor.Array{k, zk}, 2, s)
+	if err != nil {
+		return nil, fmt.Errorf("sink key row: %w", err)
+	}
+	defer kz.Free()
+	zv, err := b.Zeros([]int{ks[0], ks[1], 1, v.Shape()[3]}, v.Dtype(), s)
+	if err != nil {
+		return nil, err
+	}
+	defer zv.Free()
+	vz, err := b.ConcatenateAxis([]tensor.Array{v, zv}, 2, s)
+	if err != nil {
+		return nil, fmt.Errorf("sink value row: %w", err)
+	}
+	defer vz.Free()
 
-	pshape := probs.Shape()
-	probs, err = m.b.Slice(probs, []int{0, 0, 0, 0},
-		[]int{pshape[0], pshape[1], pshape[2], kvLen}, []int{1, 1, 1, 1}, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("sink drop: %w", err)
-	}
-	defer probs.Free()
-
-	ctx, err := m.b.MatMul(probs, v, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("context matmul: %w", err)
-	}
-	return ctx, nil
+	scale := float32(1.0 / math.Sqrt(float64(q.Shape()[3])))
+	return b.FastScaledDotProductAttention(q, kz, vz, scale, "array", mask, nil, s)
 }
 
 // localWindow returns the sliding window for a local layer, or 0 when the
@@ -743,43 +656,6 @@ func (m *Model) sliceKV(k, v tensor.Array, lo int) (kvView, error) {
 	return kvView{k: kk, v: vv}, nil
 }
 
-// repeatKV expands grouped KV heads to query-head count.
-func (m *Model) repeatKV(x tensor.Array, rep, kvLen, headDim int) (tensor.Array, error) {
-	shape := x.Shape()
-	// [B, kvHeads, L, D] -> [B, kvHeads, rep, L, D] -> [B, heads, L, D].
-	exp, err := m.b.Reshape(x, []int{shape[0], shape[1], 1, kvLen, headDim}, m.s)
-	if err != nil {
-		return nil, err
-	}
-	defer exp.Free()
-	exp, err = m.b.RepeatAxis(exp, rep, 2, m.s)
-	if err != nil {
-		return nil, err
-	}
-	defer exp.Free()
-	return m.b.Reshape(exp, []int{shape[0], shape[1] * rep, kvLen, headDim}, m.s)
-}
-
-// causalMask builds an additive [1,1,qLen,kvLen] mask that is 0 on and below
-// the diagonal and -inf above it. Query i sits at absolute position
-// startPos+i and key j at kvStart+j, so query i may attend to keys up to its
-// own position. On a local layer the window additionally cuts off keys before
-// startPos+i-window+1.
-func (m *Model) causalMask(qLen, kvLen, startPos, kvStart, window int) (tensor.Array, error) {
-	offset := kvLen - qLen
-	vals := make([]float32, qLen*kvLen)
-	for i := 0; i < qLen; i++ {
-		for j := 0; j < kvLen; j++ {
-			tooNew := j > i+offset
-			tooOld := window > 0 && kvStart+j < startPos+i-window+1
-			if tooNew || tooOld {
-				vals[i*kvLen+j] = -1e9
-			}
-		}
-	}
-	return m.b.NewArrayFromFloat32(vals, []int{1, 1, qLen, kvLen})
-}
-
 // toHeads splits the head axis and moves it before the sequence axis:
 // [B, L, heads*headDim] -> [B, heads, L, headDim].
 func toHeads(x tensor.Array, heads, headDim int, m *Model) (tensor.Array, error) {
@@ -788,14 +664,8 @@ func toHeads(x tensor.Array, heads, headDim int, m *Model) (tensor.Array, error)
 	if err != nil {
 		return nil, err
 	}
-	// Transpose may return a view onto the reshaped buffer, so the reshape
-	// cannot be freed here; the caller owns the result only.
-	out, err := m.b.TransposeAxes(reshaped, []int{0, 2, 1, 3}, m.s)
-	if err != nil {
-		reshaped.Free()
-		return nil, err
-	}
-	return out, nil
+	defer reshaped.Free()
+	return m.b.TransposeAxes(reshaped, []int{0, 2, 1, 3}, m.s)
 }
 
 // reshapeSinks turns [B, L, heads] into [B, heads, L, 1].
@@ -834,4 +704,250 @@ func (m *Model) decodeDistance(offset, extent, kvLen int) ([]int32, []float32) {
 		}
 	}
 	return idx, mask
+}
+
+// attnInputs are one layer visit's projected attention inputs. kNormed and
+// vNormed are the normalized k and v inputs, which the dynamic convs read.
+type attnInputs struct {
+	q, gate, rel, sink, k, v tensor.Array
+	kNormed, vNormed         tensor.Array
+}
+
+func (p *attnInputs) free() {
+	for _, a := range []tensor.Array{p.q, p.gate, p.rel, p.sink, p.k, p.v, p.kNormed, p.vNormed} {
+		freeArr(a)
+	}
+}
+
+// projectInputs normalizes the q, k and v inputs and runs every projection
+// that reads them. On a local layer without loop messages all three inputs
+// are the same array under the same norm, so one norm and one merged matmul
+// produce everything; otherwise k and v are projected separately.
+func (m *Model) projectInputs(lw *layerWeights, qIn, kIn, vIn tensor.Array) (*attnInputs, error) {
+	a := lw.attn
+	eps := float32(m.cfg.RMSNormEPS)
+	norm := func(x, w tensor.Array) (tensor.Array, error) {
+		if w == nil {
+			w = lw.inputNorm
+		}
+		return m.o.rmsNorm(x, w, eps)
+	}
+
+	p := &attnInputs{}
+	qNormed, err := norm(qIn, lw.qInputNorm)
+	if err != nil {
+		return nil, fmt.Errorf("q norm: %w", err)
+	}
+	defer qNormed.Free()
+
+	merged, err := a.inProj.Forward(qNormed, m.b, m.s)
+	if err != nil {
+		return nil, fmt.Errorf("input projections: %w", err)
+	}
+	defer merged.Free()
+	shape := merged.Shape()
+	cols := func(lo, hi int) (tensor.Array, error) {
+		return m.b.Slice(merged, []int{0, 0, lo}, []int{shape[0], shape[1], hi}, []int{1, 1, 1}, m.s)
+	}
+	outs := []*tensor.Array{&p.q, &p.gate, &p.rel, &p.sink, &p.k, &p.v}
+	shared := len(a.inSplit) == 6 && qIn == kIn && kIn == vIn
+	n := 4
+	if shared {
+		n = 6
+	}
+	lo := 0
+	for i := 0; i < n; i++ {
+		if *outs[i], err = cols(lo, a.inSplit[i]); err != nil {
+			p.free()
+			return nil, fmt.Errorf("input projection split: %w", err)
+		}
+		lo = a.inSplit[i]
+	}
+	if shared {
+		p.kNormed = m.b.RetainArray(qNormed)
+		p.vNormed = m.b.RetainArray(qNormed)
+		return p, nil
+	}
+
+	if p.kNormed, err = norm(kIn, lw.kInputNorm); err != nil {
+		p.free()
+		return nil, fmt.Errorf("k norm: %w", err)
+	}
+	if p.vNormed, err = norm(vIn, lw.vInputNorm); err != nil {
+		p.free()
+		return nil, fmt.Errorf("v norm: %w", err)
+	}
+	if p.k, err = a.kProj.Forward(p.kNormed, m.b, m.s); err != nil {
+		p.free()
+		return nil, fmt.Errorf("k_proj: %w", err)
+	}
+	if p.v, err = a.vProj.Forward(p.vNormed, m.b, m.s); err != nil {
+		p.free()
+		return nil, fmt.Errorf("v_proj: %w", err)
+	}
+	return p, nil
+}
+
+// prefillTab is one chunk geometry's attention tables, [1, 1, L, kvLen+1]:
+// idx selects each key's column of the extended bias bank, band is 0 where
+// the key is visible and -1e9 where it is not. The last key column is the
+// sink row.
+type prefillTab struct{ idx, band tensor.Array }
+
+type prefillKey struct{ seqLen, kvLen, startPos, kvStart, window, extent int }
+
+// prefillTable returns the tables for one chunk geometry, built on the GPU
+// and shared by every layer visit with that geometry until the forward pass
+// ends.
+func (m *Model) prefillTable(seqLen, kvLen, startPos, kvStart, window, extent int) (*prefillTab, error) {
+	key := prefillKey{seqLen, kvLen, startPos, kvStart, window, extent}
+	if t, ok := m.prefillTabs[key]; ok {
+		return t, nil
+	}
+	b, s := m.b, m.s
+	var keep []tensor.Array
+	defer func() {
+		for _, a := range keep {
+			a.Free()
+		}
+	}()
+	i32 := func(v int) (tensor.Array, error) {
+		a, err := b.NewArrayFromInt32([]int32{int32(v)}, []int{1})
+		keep = append(keep, a)
+		return a, err
+	}
+	track := func(a tensor.Array, err error) (tensor.Array, error) {
+		if a != nil {
+			keep = append(keep, a)
+		}
+		return a, err
+	}
+
+	// d[i][j] = (startPos+i) - (kvStart+j): query position minus key position.
+	qi, err := track(b.Arange(0, float64(seqLen), 1, tensor.Int32, s))
+	if err != nil {
+		return nil, err
+	}
+	qi, err = track(b.Reshape(qi, []int{seqLen, 1}, s))
+	if err != nil {
+		return nil, err
+	}
+	off, err := i32(startPos - kvStart)
+	if err != nil {
+		return nil, err
+	}
+	qi, err = track(b.Add(qi, off, s))
+	if err != nil {
+		return nil, err
+	}
+	kj, err := track(b.Arange(0, float64(kvLen), 1, tensor.Int32, s))
+	if err != nil {
+		return nil, err
+	}
+	d, err := track(b.Subtract(qi, kj, s))
+	if err != nil {
+		return nil, err
+	}
+
+	zero, err := i32(0)
+	if err != nil {
+		return nil, err
+	}
+	causal, err := track(mlx.LessEqual(zero.(*mlx.Array), d.(*mlx.Array), s.(*mlx.Stream)))
+	if err != nil {
+		return nil, err
+	}
+	hi, err := i32(extent - 1)
+	if err != nil {
+		return nil, err
+	}
+	inBank, err := track(mlx.LessEqual(d.(*mlx.Array), hi.(*mlx.Array), s.(*mlx.Stream)))
+	if err != nil {
+		return nil, err
+	}
+	inBank, err = track(b.Multiply(inBank, causal, s))
+	if err != nil {
+		return nil, err
+	}
+	zeroCol, err := i32(extent)
+	if err != nil {
+		return nil, err
+	}
+	idx, err := track(b.Where(inBank, d, zeroCol, s))
+	if err != nil {
+		return nil, err
+	}
+
+	visible := causal
+	if window > 0 {
+		w, err := i32(window - 1)
+		if err != nil {
+			return nil, err
+		}
+		inWindow, err := track(mlx.LessEqual(d.(*mlx.Array), w.(*mlx.Array), s.(*mlx.Stream)))
+		if err != nil {
+			return nil, err
+		}
+		if visible, err = track(b.Multiply(causal, inWindow, s)); err != nil {
+			return nil, err
+		}
+	}
+	zf, err := track(b.Zeros([]int{1}, tensor.Float32, s))
+	if err != nil {
+		return nil, err
+	}
+	neg, err := track(b.NewArrayFromFloat32([]float32{-1e9}, []int{1}))
+	if err != nil {
+		return nil, err
+	}
+	band, err := track(b.Where(visible, zf, neg, s))
+	if err != nil {
+		return nil, err
+	}
+
+	// The sink row: always visible, reads the bank's last column.
+	sinkIdx := make([]int32, seqLen)
+	for i := range sinkIdx {
+		sinkIdx[i] = int32(extent + 1)
+	}
+	si, err := track(b.NewArrayFromInt32(sinkIdx, []int{seqLen, 1}))
+	if err != nil {
+		return nil, err
+	}
+	sb, err := track(b.Zeros([]int{seqLen, 1}, tensor.Float32, s))
+	if err != nil {
+		return nil, err
+	}
+
+	t := &prefillTab{}
+	full, err := track(b.ConcatenateAxis([]tensor.Array{idx, si}, 1, s))
+	if err != nil {
+		return nil, err
+	}
+	if t.idx, err = b.Reshape(full, []int{1, 1, seqLen, kvLen + 1}, s); err != nil {
+		return nil, err
+	}
+	full, err = track(b.ConcatenateAxis([]tensor.Array{band, sb}, 1, s))
+	if err != nil {
+		t.idx.Free()
+		return nil, err
+	}
+	if t.band, err = b.Reshape(full, []int{1, 1, seqLen, kvLen + 1}, s); err != nil {
+		t.idx.Free()
+		return nil, err
+	}
+	if m.prefillTabs == nil {
+		m.prefillTabs = map[prefillKey]*prefillTab{}
+	}
+	m.prefillTabs[key] = t
+	return t, nil
+}
+
+// freePrefillTables drops the tables built during a forward pass.
+func (m *Model) freePrefillTables() {
+	for k, t := range m.prefillTabs {
+		t.idx.Free()
+		t.band.Free()
+		delete(m.prefillTabs, k)
+	}
 }

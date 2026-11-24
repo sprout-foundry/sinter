@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 
+	"github.com/sprout-foundry/sinter/mlx"
 	"github.com/sprout-foundry/sinter/tensor"
 )
 
@@ -127,22 +128,33 @@ func (m *Model) applyMessageGate(gate *messageGateWeights, x, messages tensor.Ar
 		return m.b.RetainArray(msg), nil
 	}
 
-	xn, err := o.unweightedRMSNorm(x, float32(m.cfg.RMSNormEPS))
+	// Both inputs are normalized over their own hidden axis, so stacking
+	// them as [B, L, 2, H] lets one norm serve both; the result is already
+	// the down projection's [B, L, 2H] input once flattened.
+	hidden := shape[len(shape)-1]
+	x4, err := m.b.Reshape(x, []int{shape[0], shape[1], 1, hidden}, m.s)
 	if err != nil {
-		return nil, fmt.Errorf("gate norm x: %w", err)
+		return nil, fmt.Errorf("gate x reshape: %w", err)
 	}
-	defer xn.Free()
-
-	mn, err := o.unweightedRMSNorm(msg, float32(m.cfg.RMSNormEPS))
+	defer x4.Free()
+	m4, err := m.b.Reshape(msg, []int{shape[0], shape[1], 1, hidden}, m.s)
 	if err != nil {
-		return nil, fmt.Errorf("gate norm msg: %w", err)
+		return nil, fmt.Errorf("gate msg reshape: %w", err)
 	}
-	defer mn.Free()
-
-	// Concatenate along the hidden axis: [B, L, 2H].
-	cat, err := m.b.ConcatenateAxis([]tensor.Array{xn, mn}, -1, m.s)
+	defer m4.Free()
+	stacked, err := m.b.ConcatenateAxis([]tensor.Array{x4, m4}, 2, m.s)
 	if err != nil {
-		return nil, fmt.Errorf("gate concat: %w", err)
+		return nil, fmt.Errorf("gate stack: %w", err)
+	}
+	defer stacked.Free()
+	normed, err := o.unweightedRMSNorm(stacked, float32(m.cfg.RMSNormEPS))
+	if err != nil {
+		return nil, fmt.Errorf("gate norm: %w", err)
+	}
+	defer normed.Free()
+	cat, err := m.b.Reshape(normed, []int{shape[0], shape[1], 2 * hidden}, m.s)
+	if err != nil {
+		return nil, fmt.Errorf("gate flatten: %w", err)
 	}
 	defer cat.Free()
 
@@ -152,25 +164,25 @@ func (m *Model) applyMessageGate(gate *messageGateWeights, x, messages tensor.Ar
 	}
 	defer rank.Free()
 
-	forget, err := gate.forget.Forward(rank, m.b, m.s)
+	// forget and message gates in one matmul: [B, L, 2H], forget first.
+	both, err := gate.up.Forward(rank, m.b, m.s)
 	if err != nil {
-		return nil, fmt.Errorf("gate forget_proj: %w", err)
+		return nil, fmt.Errorf("gate up projections: %w", err)
+	}
+	defer both.Free()
+	both, err = m.b.Tanh(both, m.s)
+	if err != nil {
+		return nil, fmt.Errorf("gate tanh: %w", err)
+	}
+	defer both.Free()
+	forget, err := m.b.Slice(both, []int{0, 0, 0}, []int{shape[0], shape[1], hidden}, []int{1, 1, 1}, m.s)
+	if err != nil {
+		return nil, fmt.Errorf("gate forget split: %w", err)
 	}
 	defer forget.Free()
-	forget, err = m.b.Tanh(forget, m.s)
+	msgGate, err := m.b.Slice(both, []int{0, 0, hidden}, []int{shape[0], shape[1], 2 * hidden}, []int{1, 1, 1}, m.s)
 	if err != nil {
-		return nil, fmt.Errorf("gate forget tanh: %w", err)
-	}
-	defer forget.Free()
-
-	msgGate, err := gate.message.Forward(rank, m.b, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("gate message_proj: %w", err)
-	}
-	defer msgGate.Free()
-	msgGate, err = m.b.Tanh(msgGate, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("gate message tanh: %w", err)
+		return nil, fmt.Errorf("gate message split: %w", err)
 	}
 	defer msgGate.Free()
 
@@ -320,6 +332,10 @@ func (m *Model) moe(mw *moeWeights, x tensor.Array) (tensor.Array, error) {
 	}
 	defer normed.Free()
 
+	if seqLen*k >= sortedMoEMinPairs {
+		return m.moeSorted(mw, flat, idx, normed, shape)
+	}
+
 	// Expert matmuls via gather_qmm: [L, 1, 1, H] x [E, out, in].
 	x3, err := m.b.Reshape(flat, []int{seqLen, 1, 1, hidden}, m.s)
 	if err != nil {
@@ -327,7 +343,169 @@ func (m *Model) moe(mw *moeWeights, x tensor.Array) (tensor.Array, error) {
 	}
 	defer x3.Free()
 
-	gateUp, err := m.gatherExpert(x3, mw.gateUp, idx)
+	down, err := m.expertMLP(mw, x3, idx, false)
+	if err != nil {
+		return nil, err
+	}
+	defer down.Free()
+
+	// down is [L, k, 1, H]; weight by the router scores and sum over k.
+	w4, err := m.b.Reshape(normed, []int{seqLen, k, 1, 1}, m.s)
+	if err != nil {
+		return nil, fmt.Errorf("moe weight reshape: %w", err)
+	}
+	defer w4.Free()
+
+	weighted, err := m.b.Multiply(down, w4, m.s)
+	if err != nil {
+		return nil, fmt.Errorf("moe weight apply: %w", err)
+	}
+	defer weighted.Free()
+
+	summed, err := m.b.Sum(weighted, []int{1, 2}, false, m.s)
+	if err != nil {
+		return nil, fmt.Errorf("moe sum: %w", err)
+	}
+	defer summed.Free()
+
+	return m.b.Reshape(summed, []int{shape[0], seqLen, hidden}, m.s)
+}
+
+// sortedMoEMinPairs is the (token, expert) pair count from which the experts
+// run sorted. Unsorted, gather_qmm does one matvec per pair and re-reads the
+// expert's weights each time; sorted by expert, MLX batches each expert's
+// pairs into one matmul that reads its weights once.
+const sortedMoEMinPairs = 64
+
+// moeSorted is the experts half of moe for many tokens: it sorts the
+// flattened (token, expert) pairs by expert, runs both expert matmuls in that
+// order, and restores token order once at the end.
+func (m *Model) moeSorted(mw *moeWeights, flat, idx, normed tensor.Array, shape []int) (tensor.Array, error) {
+	b, s := m.b, m.s
+	seqLen, hidden := shape[1], shape[len(shape)-1]
+	k := m.cfg.NumExpertsPerTok
+	n := seqLen * k
+
+	pairs, err := b.Reshape(idx, []int{n}, s)
+	if err != nil {
+		return nil, fmt.Errorf("moe pairs: %w", err)
+	}
+	defer pairs.Free()
+	order, err := argsort(pairs, s)
+	if err != nil {
+		return nil, fmt.Errorf("moe sort: %w", err)
+	}
+	defer order.Free()
+	experts, err := b.TakeAlongAxis(pairs, order, 0, s)
+	if err != nil {
+		return nil, fmt.Errorf("moe sorted experts: %w", err)
+	}
+	defer experts.Free()
+
+	// Pair p belongs to token p / k.
+	orderF, err := b.AsType(order, tensor.Float32, s)
+	if err != nil {
+		return nil, err
+	}
+	defer orderF.Free()
+	tokF, err := b.Divide(orderF, m.o.scalar(float32(k)), s)
+	if err != nil {
+		return nil, err
+	}
+	defer tokF.Free()
+	tok, err := b.AsType(tokF, tensor.Int32, s)
+	if err != nil {
+		return nil, err
+	}
+	defer tok.Free()
+	rows, err := m.takeRows(flat, tok, n, hidden)
+	if err != nil {
+		return nil, fmt.Errorf("moe gather tokens: %w", err)
+	}
+	defer rows.Free()
+	x3, err := b.Reshape(rows, []int{n, 1, hidden}, s)
+	if err != nil {
+		return nil, err
+	}
+	defer x3.Free()
+
+	down, err := m.expertMLP(mw, x3, experts, true)
+	if err != nil {
+		return nil, err
+	}
+	defer down.Free()
+
+	// Weight each pair by its router score, then put the pairs back in
+	// token order and sum each token's k experts.
+	weights, err := b.Reshape(normed, []int{n}, s)
+	if err != nil {
+		return nil, err
+	}
+	defer weights.Free()
+	weights, err = b.TakeAlongAxis(weights, order, 0, s)
+	if err != nil {
+		return nil, fmt.Errorf("moe sorted weights: %w", err)
+	}
+	defer weights.Free()
+	w2, err := b.Reshape(weights, []int{n, 1}, s)
+	if err != nil {
+		return nil, err
+	}
+	defer w2.Free()
+	down2, err := b.Reshape(down, []int{n, hidden}, s)
+	if err != nil {
+		return nil, err
+	}
+	defer down2.Free()
+	weighted, err := b.Multiply(down2, w2, s)
+	if err != nil {
+		return nil, fmt.Errorf("moe weight apply: %w", err)
+	}
+	defer weighted.Free()
+
+	inv, err := argsort(order, s)
+	if err != nil {
+		return nil, fmt.Errorf("moe unsort: %w", err)
+	}
+	defer inv.Free()
+	unsorted, err := m.takeRows(weighted, inv, n, hidden)
+	if err != nil {
+		return nil, fmt.Errorf("moe unsort rows: %w", err)
+	}
+	defer unsorted.Free()
+	perToken, err := b.Reshape(unsorted, []int{seqLen, k, hidden}, s)
+	if err != nil {
+		return nil, err
+	}
+	defer perToken.Free()
+	summed, err := b.Sum(perToken, []int{1}, false, s)
+	if err != nil {
+		return nil, fmt.Errorf("moe sum: %w", err)
+	}
+	defer summed.Free()
+	return b.Reshape(summed, []int{shape[0], seqLen, hidden}, s)
+}
+
+// argsort returns the indices that sort a 1-D array ascending.
+func argsort(a tensor.Array, s tensor.Stream) (tensor.Array, error) {
+	return mlx.ArgSortAxis(a.(*mlx.Array), 0, s.(*mlx.Stream))
+}
+
+// takeRows gathers rows of a [rows, width] matrix: out[i] = x[at[i]].
+func (m *Model) takeRows(x, at tensor.Array, n, width int) (tensor.Array, error) {
+	at2, err := m.b.Reshape(at, []int{n, 1}, m.s)
+	if err != nil {
+		return nil, err
+	}
+	defer at2.Free()
+	return m.b.TakeAlongAxis(x, at2, 0, m.s)
+}
+
+// expertMLP runs the selected experts' gate_up, softcapped SwiGLU and down
+// projections. x is [..., 1, H] and broadcasts against idx; sorted says idx
+// is in ascending expert order.
+func (m *Model) expertMLP(mw *moeWeights, x, idx tensor.Array, sorted bool) (tensor.Array, error) {
+	gateUp, err := m.gatherExpert(x, mw.gateUp, idx, sorted)
 	if err != nil {
 		return nil, fmt.Errorf("moe gate_up: %w", err)
 	}
@@ -335,7 +513,7 @@ func (m *Model) moe(mw *moeWeights, x tensor.Array) (tensor.Array, error) {
 
 	// The checkpoint interleaves gate and up along the output axis: even
 	// columns are gate, odd are up. Split by reshaping to [..., inter, 2].
-	inter := cfg.IntermediateSize
+	inter := m.cfg.IntermediateSize
 	guShape := gateUp.Shape()
 	reshaped, err := m.b.Reshape(gateUp, append(append([]int{}, guShape[:len(guShape)-1]...), inter, 2), m.s)
 	if err != nil {
@@ -366,38 +544,17 @@ func (m *Model) moe(mw *moeWeights, x tensor.Array) (tensor.Array, error) {
 	}
 	defer act.Free()
 
-	down, err := m.gatherExpert(act, mw.down, idx)
+	down, err := m.gatherExpert(act, mw.down, idx, sorted)
 	if err != nil {
 		return nil, fmt.Errorf("moe down: %w", err)
 	}
-	defer down.Free()
-
-	// down is [L, k, 1, H]; weight by the router scores and sum over k.
-	w4, err := m.b.Reshape(normed, []int{seqLen, k, 1, 1}, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("moe weight reshape: %w", err)
-	}
-	defer w4.Free()
-
-	weighted, err := m.b.Multiply(down, w4, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("moe weight apply: %w", err)
-	}
-	defer weighted.Free()
-
-	summed, err := m.b.Sum(weighted, []int{1, 2}, false, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("moe sum: %w", err)
-	}
-	defer summed.Free()
-
-	return m.b.Reshape(summed, []int{shape[0], seqLen, hidden}, m.s)
+	return down, nil
 }
 
 // gatherExpert dispatches each token to its selected experts.
-func (m *Model) gatherExpert(x tensor.Array, e *expertWeight, idx tensor.Array) (tensor.Array, error) {
+func (m *Model) gatherExpert(x tensor.Array, e *expertWeight, idx tensor.Array, sorted bool) (tensor.Array, error) {
 	out, err := m.b.GatherQuantizedMatMul(x, e.packed, e.scales, nil, e.globalSc, nil, idx,
-		true, e.groupSize, e.bits, e.mode, false, m.s)
+		true, e.groupSize, e.bits, e.mode, sorted, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("gather_qmm: %w", err)
 	}

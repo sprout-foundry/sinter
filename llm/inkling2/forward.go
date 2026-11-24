@@ -9,10 +9,49 @@ import (
 	"github.com/sprout-foundry/sinter/tensor"
 )
 
+// prefillChunk is the longest span one forward pass runs. The relative bias
+// and attention scores are [heads, chunk, context], so without a bound a long
+// prompt would need tens of GB for a single pass; chunked, each pass extends
+// the cache the way a delta prefill does.
+const prefillChunk = 512
+
+// prefill runs ids through the decoder in chunks of at most prefillChunk,
+// returning the last position's logits. Without a cache there is nothing to
+// carry between chunks, so the sequence runs whole.
+func (m *Model) prefill(ids tensor.Array, seqLen, startPos int, cache *llm.KVCache) ([]float32, error) {
+	if cache == nil || seqLen <= prefillChunk {
+		return m.forward(ids, seqLen, startPos, cache, true)
+	}
+	shape := ids.Shape()
+	var logits []float32
+	for done := 0; done < seqLen; done += prefillChunk {
+		n := min(prefillChunk, seqLen-done)
+		chunk, err := m.b.Slice(ids, []int{0, done}, []int{shape[0], done + n}, []int{1, 1}, m.s)
+		if err != nil {
+			return nil, fmt.Errorf("inkling2: prefill chunk at %d: %w", done, err)
+		}
+		last := done+n == seqLen
+		logits, err = m.forward(chunk, n, startPos+done, cache, last)
+		chunk.Free()
+		if err != nil {
+			return nil, fmt.Errorf("inkling2: prefill chunk at %d: %w", done, err)
+		}
+		if !last {
+			// MLX pools freed buffers; return them between chunks so the
+			// peak stays at one chunk's working set.
+			if err := m.b.ClearCache(); err != nil {
+				return nil, fmt.Errorf("inkling2: prefill chunk at %d: clear cache: %w", done, err)
+			}
+		}
+	}
+	return logits, nil
+}
+
 // forward is the whole decoder. startPos is the absolute position of the
-// first token in ids.
-func (m *Model) forward(ids tensor.Array, seqLen, startPos int, cache *llm.KVCache) ([]float32, error) {
+// first token in ids. Without needLogits it only extends the cache.
+func (m *Model) forward(ids tensor.Array, seqLen, startPos int, cache *llm.KVCache, needLogits bool) ([]float32, error) {
 	cfg := m.cfg
+	defer m.freePrefillTables()
 
 	h, err := m.w.embedTokens.Lookup(ids, m.b, m.s)
 	if err != nil {
@@ -50,6 +89,19 @@ func (m *Model) forward(ids tensor.Array, seqLen, startPos int, cache *llm.KVCac
 		return nil, err
 	}
 	defer h.Free()
+	defer blocks.Free()
+
+	if cache != nil {
+		if err := m.trimLocalSlots(cache, seqLen > 1); err != nil {
+			return nil, err
+		}
+	}
+	if !needLogits {
+		if err := cache.FlushPending(); err != nil {
+			return nil, fmt.Errorf("inkling2: flush kv cache: %w", err)
+		}
+		return nil, nil
+	}
 
 	logits, err := m.logitsFromHidden(h, blocks, seqLen)
 	if err != nil {
@@ -82,6 +134,43 @@ func (m *Model) forward(ids tensor.Array, seqLen, startPos int, cache *llm.KVCac
 		}
 	}
 	return out, nil
+}
+
+// trimSlack is how far past its window a local slot may grow during decode
+// before it is trimmed, so the copy happens once per trimSlack tokens rather
+// than every token.
+const trimSlack = 256
+
+// trimLocalSlots drops the keys local-layer slots can no longer attend to.
+// The next query sits at the cache's length, so window-1 keys before it are
+// all any local layer will read again. Without this, 40 of the 48 slots keep
+// the whole history and hold most of the cache. After a prefill the slots
+// are trimmed exactly; during decode, only once they pass the slack.
+func (m *Model) trimLocalSlots(cache *llm.KVCache, exact bool) error {
+	keep := localWindow(true, m.cfg) - 1
+	if keep <= 0 {
+		return nil
+	}
+	limit := keep
+	if !exact {
+		limit += trimSlack
+	}
+	for _, v := range m.visits() {
+		if !m.cfg.LocalLayer[v.layer] {
+			continue
+		}
+		layer, err := cache.Get(v.slot)
+		if err != nil || layer == nil || layer.K == nil {
+			continue
+		}
+		if cache.CachedLen()-cache.Offset(v.slot) <= limit {
+			continue
+		}
+		if err := cache.TrimFront(v.slot, keep); err != nil {
+			return fmt.Errorf("inkling2: trim slot %d: %w", v.slot, err)
+		}
+	}
+	return nil
 }
 
 // runDecoder runs the pre-loop layers, the looped core and the post-loop
@@ -117,6 +206,15 @@ func (m *Model) runDecoder(h, blocks, pos tensor.Array, seqLen, startPos int, ca
 	preludeBlocks := blocks.Shape()[0]
 	prevH := preH
 	prevBlocks := preBlocks
+	dropPrev := func() {
+		if prevH != preH {
+			prevH.Free()
+		}
+		if prevBlocks != preBlocks {
+			prevBlocks.Free()
+		}
+	}
+	defer func() { dropPrev() }()
 
 	for pass := 0; pass < cfg.NumPasses; pass++ {
 		if pass > 0 {
@@ -156,6 +254,7 @@ func (m *Model) runDecoder(h, blocks, pos tensor.Array, seqLen, startPos int, ca
 		// appended, so only blocks produced after the core's first boundary
 		// are visible.
 		if pass < cfg.NumPasses-1 {
+			dropPrev()
 			prevH = m.b.RetainArray(h)
 			skip := preludeBlocks + 1
 			if skip > blocks.Shape()[0] {
@@ -388,7 +487,7 @@ func (m *Model) runLayer(lw *layerWeights, h, blocks, messages, pos tensor.Array
 			freeArr(newBlocks)
 			return nil, nil, fmt.Errorf("mlp message gate: %w", err)
 		}
-		mlpIn.Free()
+		defer gated.Free()
 		mlpIn = gated
 	}
 

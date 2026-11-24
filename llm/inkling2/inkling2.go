@@ -45,6 +45,10 @@ type Model struct {
 	distIdx  []int32
 	distMask []float32
 
+	// prefillTabs holds the current forward pass's attention tables, one per
+	// chunk geometry; freed when the pass ends.
+	prefillTabs map[prefillKey]*prefillTab
+
 	// cd is the compiled decode closure, live only for the duration of a
 	// generation. Nil outside compiled decode.
 	cd *compiledDecode
@@ -62,15 +66,25 @@ func New(cfg llm.ModelConfig, b tensor.Backend) (llm.Architecture, error) {
 		// dequantize inside gather_qmm.
 		return nil, fmt.Errorf("inkling2: %s backend cannot run NVFP4 experts", b.Name())
 	}
-	s, err := b.DefaultGPUStream()
-	if err != nil {
-		return nil, fmt.Errorf("inkling2: stream: %w", err)
-	}
-	return Load(cfg.ModelDir, b, s)
+	// The engine loads the weights through InitWeights afterwards, on the
+	// OS thread it pins for the load.
+	return newModel(cfg.ModelDir, b, nil)
 }
 
 // Load reads an Inkling 2 Mini checkpoint directory.
 func Load(dir string, b tensor.Backend, s tensor.Stream) (*Model, error) {
+	m, err := newModel(dir, b, s)
+	if err != nil {
+		return nil, err
+	}
+	if err := m.InitWeights(dir+"/model.safetensors", s); err != nil {
+		return nil, err
+	}
+	return m, nil
+}
+
+// newModel builds the model from its config, without weights.
+func newModel(dir string, b tensor.Backend, s tensor.Stream) (*Model, error) {
 	cfg, err := LoadConfig(dir + "/config.json")
 	if err != nil {
 		return nil, err
@@ -80,9 +94,6 @@ func Load(dir string, b tensor.Backend, s tensor.Stream) (*Model, error) {
 		m.dtype = tensor.Float16
 	} else if cfg.TorchDType == "float32" {
 		m.dtype = tensor.Float32
-	}
-	if err := m.InitWeights(dir+"/model.safetensors", s); err != nil {
-		return nil, err
 	}
 	return m, nil
 }
@@ -152,7 +163,7 @@ func (m *Model) SetStream(s tensor.Stream) {
 
 // ForwardPrefill runs the full prompt and returns the last position's logits.
 func (m *Model) ForwardPrefill(ids tensor.Array, seqLen int, cache *llm.KVCache) ([]float32, error) {
-	return m.forward(ids, seqLen, 0, cache)
+	return m.prefill(ids, seqLen, 0, cache)
 }
 
 // ForwardPrefillFrom runs a delta sequence that extends an already-processed
@@ -161,7 +172,7 @@ func (m *Model) ForwardPrefill(ids tensor.Array, seqLen int, cache *llm.KVCache)
 // starting cold. startPos places the delta at its absolute position, which
 // the relative-position bias and log scaling depend on.
 func (m *Model) ForwardPrefillFrom(ids tensor.Array, seqLen, startPos int, cache *llm.KVCache) ([]float32, error) {
-	return m.forward(ids, seqLen, startPos, cache)
+	return m.prefill(ids, seqLen, startPos, cache)
 }
 
 // ForwardDecode runs one token at an absolute position.
@@ -171,15 +182,21 @@ func (m *Model) ForwardDecode(tokenID int, pos int, cache *llm.KVCache) ([]float
 		return nil, fmt.Errorf("inkling2: decode ids: %w", err)
 	}
 	defer ids.Free()
-	return m.forward(ids, 1, pos, cache)
+	return m.forward(ids, 1, pos, cache, true)
 }
 
 // InitWeights loads the checkpoint from dir (a directory with sharded
 // safetensors and an index, or a single safetensors file).
 func (m *Model) InitWeights(path string, s tensor.Stream) error {
+	if m.s == nil {
+		m.SetStream(s)
+	}
 	w, err := loadWeights(path, m.cfg, m.b, s)
 	if err != nil {
 		return err
+	}
+	if m.w != nil {
+		m.w.free()
 	}
 	m.w = w
 	m.logitsW = w.lmHead

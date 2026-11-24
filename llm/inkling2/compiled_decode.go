@@ -21,11 +21,12 @@ import (
 // and its own traced ops. The KV cache's per-slot state becomes explicit
 // closure I/O, with K/V at a fixed capacity so shapes stay constant:
 //
-//	inputs  = ids [1,1], pos [1,1], then per slot (k, v, kvConv, postConv)
-//	outputs = per slot (k, v, kvConv, postConv), then logits
+//	inputs  = ids [1,1], pos [1,1], pos mod ringLen [1,1],
+//	          then per slot (k, v, 4 conv windows)
+//	outputs = per slot (k, v, 4 conv windows), then logits
 //
-// The four conv windows stay packed two-to-an-array, matching the eager
-// path's layout so the cached state transfers directly.
+// The eager cache packs the four conv windows two to an array; the closure
+// carries them separately, so a step never splits or re-joins them.
 
 // compiledDecode holds one model's compiled closure plus its per-slot state.
 type compiledDecode struct {
@@ -36,9 +37,14 @@ type compiledDecode struct {
 	// for a whole generation; a change would recompile.
 	capacity int
 
-	kBufs, vBufs []tensor.Array // per slot, [1, kvHeads, capacity, headDim]
-	kvConvs      []tensor.Array // per slot, [1, kernel-1, 2*kvDim]
-	postConvs    []tensor.Array // per slot, [1, kernel-1, 2*hidden]
+	// ringLen is the K/V length of the local-layer slots. A local layer
+	// only sees its window, so its slots are rings indexed by pos mod
+	// ringLen instead of buffers that grow with the context.
+	ringLen int
+	local   []bool // per slot, true for a local-layer visit
+
+	kBufs, vBufs []tensor.Array // per slot, [1, kvHeads, capacity or ringLen, headDim]
+	convs        []convWindows  // per slot
 
 	backend tensor.Backend
 	stream  tensor.Stream
@@ -57,52 +63,26 @@ func (m *Model) PrepareCompiledDecode(promptLen, maxTokens int, cache *llm.KVCac
 
 	slots := m.CacheSlots()
 	cd := &compiledDecode{
-		capacity:  roundUpTo(promptLen+maxTokens, compiledGrowStep),
-		kBufs:     make([]tensor.Array, slots),
-		vBufs:     make([]tensor.Array, slots),
-		kvConvs:   make([]tensor.Array, slots),
-		postConvs: make([]tensor.Array, slots),
-		backend:   m.b,
-		stream:    m.s,
-		streamM:   m.s.(*mlx.Stream),
+		capacity: roundUpTo(promptLen+maxTokens, compiledGrowStep),
+		kBufs:    make([]tensor.Array, slots),
+		vBufs:    make([]tensor.Array, slots),
+		convs:    make([]convWindows, slots),
+		local:    make([]bool, slots),
+		backend:  m.b,
+		stream:   m.s,
+		streamM:  m.s.(*mlx.Stream),
 	}
 	fail := func(err error) error {
 		m.freeCompiledState(cd)
 		return err
 	}
 
-	n := cache.CachedLen()
-	for slot := 0; slot < slots; slot++ {
-		layer, err := cache.Get(slot)
-		if err != nil {
-			return fail(err)
-		}
-		if layer == nil || layer.K == nil {
-			return fail(fmt.Errorf("inkling2: compiled decode: slot %d has no K/V", slot))
-		}
-		shape := layer.K.Shape()
-		padShape := []int{shape[0], shape[1], cd.capacity, shape[3]}
-		kb, err := m.b.Zeros(padShape, layer.K.Dtype(), m.s)
-		if err != nil {
-			return fail(fmt.Errorf("inkling2: compiled decode: alloc k buf: %w", err))
-		}
-		vb, err := m.b.Zeros(padShape, layer.V.Dtype(), m.s)
-		if err != nil {
-			kb.Free()
-			return fail(fmt.Errorf("inkling2: compiled decode: alloc v buf: %w", err))
-		}
-		if err := m.copyPrefillWindow(cd, slot, kb, vb, layer.K, layer.V, n); err != nil {
-			return fail(err)
-		}
-		state, conv, err := cache.GetState(slot)
-		if err != nil {
-			return fail(err)
-		}
-		if state == nil || conv == nil {
-			return fail(fmt.Errorf("inkling2: compiled decode: slot %d has no conv state", slot))
-		}
-		cd.kvConvs[slot] = m.b.RetainArray(state)
-		cd.postConvs[slot] = m.b.RetainArray(conv)
+	cd.ringLen = min(cd.capacity, localWindow(true, m.cfg))
+	for _, v := range m.visits() {
+		cd.local[v.slot] = m.cfg.LocalLayer[v.layer]
+	}
+	if err := m.loadCompiledState(cd, cache); err != nil {
+		return fail(err)
 	}
 
 	inputs, err := m.compiledDecodePlaceholders(cd)
@@ -165,87 +145,102 @@ func (m *Model) PrepareCompiledDecode(promptLen, maxTokens int, cache *llm.KVCac
 	// ones. The compiled step needs the prefill state intact, so rebuild it
 	// from the cache rather than trusting anything the trace touched.
 	freeArrays(outs)
-	if err := m.reloadCompiledState(cd, cache, n); err != nil {
+	if err := m.loadCompiledState(cd, cache); err != nil {
 		m.ReleaseCompiledDecode()
 		return fmt.Errorf("inkling2: compiled decode: reload state: %w", err)
 	}
 	return nil
 }
 
-// reloadCompiledState rebuilds cd's K/V and conv state from the cache after
-// a trace pass has consumed the originals.
-func (m *Model) reloadCompiledState(cd *compiledDecode, cache *llm.KVCache, n int) error {
+// loadCompiledState fills cd's K/V buffers and conv windows from the
+// prefilled cache. It runs again after the trace, which consumes the arrays
+// it was given.
+func (m *Model) loadCompiledState(cd *compiledDecode, cache *llm.KVCache) error {
+	n := cache.CachedLen()
 	for slot := range cd.kBufs {
 		layer, err := cache.Get(slot)
 		if err != nil {
 			return err
 		}
 		if layer == nil || layer.K == nil {
-			return fmt.Errorf("slot %d has no K/V", slot)
+			return fmt.Errorf("inkling2: compiled decode: slot %d has no K/V", slot)
 		}
-		shape := layer.K.Shape()
-		padShape := []int{shape[0], shape[1], cd.capacity, shape[3]}
-		kb, err := m.b.Zeros(padShape, layer.K.Dtype(), m.s)
-		if err != nil {
-			return err
-		}
-		vb, err := m.b.Zeros(padShape, layer.V.Dtype(), m.s)
-		if err != nil {
-			kb.Free()
-			return err
-		}
-		if err := m.copyPrefillWindow(cd, slot, kb, vb, layer.K, layer.V, n); err != nil {
+		if err := m.copyPrefillWindow(cd, slot, layer.K, layer.V, n, cache.Offset(slot)); err != nil {
 			return err
 		}
 		state, conv, err := cache.GetState(slot)
 		if err != nil {
 			return err
 		}
-		cd.kvConvs[slot] = m.b.RetainArray(state)
-		cd.postConvs[slot] = m.b.RetainArray(conv)
+		if state == nil || conv == nil {
+			return fmt.Errorf("inkling2: compiled decode: slot %d has no conv state", slot)
+		}
+		if cd.convs[slot], err = m.unpackConvWindows(state, conv); err != nil {
+			return err
+		}
 	}
 	return nil
 }
 
-// copyPrefillWindow copies a slot's populated K/V into the fresh
-// fixed-capacity buffers and adopts the result. MLX arrays are
-// value-semantics, so SliceUpdate returns new arrays.
-func (m *Model) copyPrefillWindow(cd *compiledDecode, slot int, kb, vb, srcK, srcV tensor.Array, n int) error {
-	defer kb.Free()
-	defer vb.Free()
+// copyPrefillWindow copies a slot's cached positions [0, n) into fresh
+// fixed-size buffers and adopts them; the slot's arrays hold positions from
+// offset on. A ring slot keeps only the last ringLen positions, each at
+// index pos mod ringLen; a local slot's cache has already dropped the ones
+// before that, apart from the oldest, which the first step overwrites.
+func (m *Model) copyPrefillWindow(cd *compiledDecode, slot int, srcK, srcV tensor.Array, n, offset int) error {
 	shape := srcK.Shape()
-	if n <= 0 || n > shape[2] {
-		n = shape[2]
+	size := cd.capacity
+	if cd.local[slot] {
+		size = cd.ringLen
 	}
-	start := []int{0, 0, 0, 0}
-	stop := []int{shape[0], shape[1], n, shape[3]}
-	wk, err := m.b.SliceUpdate(kb, srcK, start, stop, m.s)
-	if err != nil {
-		return fmt.Errorf("inkling2: prefill copy k: %w", err)
+	from := max(n-size, offset)
+	// Each span is a run of positions that is contiguous in the buffer:
+	// [from, n) wraps the ring at most once.
+	type span struct{ from, to int }
+	split := min(n, (from/size+1)*size)
+	spans := []span{{from, split}, {split, n}}
+
+	bufs := [2]tensor.Array{}
+	for i, src := range []tensor.Array{srcK, srcV} {
+		buf, err := m.b.Zeros([]int{shape[0], shape[1], size, shape[3]}, src.Dtype(), m.s)
+		if err != nil {
+			freeArr(bufs[0])
+			return fmt.Errorf("inkling2: compiled decode: alloc kv buf: %w", err)
+		}
+		for _, sp := range spans {
+			if sp.to <= sp.from {
+				continue
+			}
+			part, err := m.b.Slice(src, []int{0, 0, sp.from - offset, 0}, []int{shape[0], shape[1], sp.to - offset, shape[3]}, []int{1, 1, 1, 1}, m.s)
+			if err != nil {
+				buf.Free()
+				freeArr(bufs[0])
+				return fmt.Errorf("inkling2: prefill copy slice: %w", err)
+			}
+			at := sp.from % size
+			next, err := m.b.SliceUpdate(buf, part, []int{0, 0, at, 0}, []int{shape[0], shape[1], at + sp.to - sp.from, shape[3]}, m.s)
+			part.Free()
+			buf.Free()
+			if err != nil {
+				freeArr(bufs[0])
+				return fmt.Errorf("inkling2: prefill copy: %w", err)
+			}
+			buf = next
+		}
+		if err := buf.Eval(); err != nil {
+			buf.Free()
+			freeArr(bufs[0])
+			return fmt.Errorf("inkling2: prefill copy eval: %w", err)
+		}
+		bufs[i] = buf
 	}
-	wv, err := m.b.SliceUpdate(vb, srcV, start, stop, m.s)
-	if err != nil {
-		wk.Free()
-		return fmt.Errorf("inkling2: prefill copy v: %w", err)
-	}
-	if err := wk.Eval(); err != nil {
-		wk.Free()
-		wv.Free()
-		return fmt.Errorf("inkling2: prefill copy k eval: %w", err)
-	}
-	if err := wv.Eval(); err != nil {
-		wk.Free()
-		wv.Free()
-		return fmt.Errorf("inkling2: prefill copy v eval: %w", err)
-	}
-	cd.kBufs[slot] = wk
-	cd.vBufs[slot] = wv
+	cd.kBufs[slot], cd.vBufs[slot] = bufs[0], bufs[1]
 	return nil
 }
 
 // compiledDecodePlaceholders allocates the trace inputs.
 func (m *Model) compiledDecodePlaceholders(cd *compiledDecode) ([]*mlx.Array, error) {
-	inputs := make([]*mlx.Array, 0, 2+4*len(cd.kBufs))
+	inputs := make([]*mlx.Array, 0, compiledLeadIO+slotIO*len(cd.kBufs))
 	ids, err := m.b.NewArrayFromInt64([]int64{0}, []int{1, 1})
 	if err != nil {
 		return nil, err
@@ -257,10 +252,17 @@ func (m *Model) compiledDecodePlaceholders(cd *compiledDecode) ([]*mlx.Array, er
 		return nil, err
 	}
 	inputs = append(inputs, pos.(*mlx.Array))
+	ringPos, err := m.b.NewArrayFromInt32([]int32{0}, []int{1, 1})
+	if err != nil {
+		freeArrays(inputs)
+		return nil, err
+	}
+	inputs = append(inputs, ringPos.(*mlx.Array))
 	for slot := range cd.kBufs {
-		inputs = append(inputs,
-			cd.kBufs[slot].(*mlx.Array), cd.vBufs[slot].(*mlx.Array),
-			cd.kvConvs[slot].(*mlx.Array), cd.postConvs[slot].(*mlx.Array))
+		inputs = append(inputs, cd.kBufs[slot].(*mlx.Array), cd.vBufs[slot].(*mlx.Array))
+		for _, w := range cd.convs[slot] {
+			inputs = append(inputs, w.(*mlx.Array))
+		}
 	}
 	return inputs, nil
 }
@@ -277,20 +279,26 @@ func (m *Model) ForwardDecodeCompiled(tokenArr tensor.Array, pos int) (tensor.Ar
 		return nil, fmt.Errorf("inkling2: compiled decode: pos array: %w", err)
 	}
 	defer posArr.Free()
+	ringArr, err := m.b.NewArrayFromInt32([]int32{int32(pos % cd.ringLen)}, []int{1, 1})
+	if err != nil {
+		return nil, fmt.Errorf("inkling2: compiled decode: ring pos array: %w", err)
+	}
+	defer ringArr.Free()
 
-	inputs := make([]*mlx.Array, 0, 2+4*len(cd.kBufs))
-	inputs = append(inputs, tokenArr.(*mlx.Array), posArr.(*mlx.Array))
+	inputs := make([]*mlx.Array, 0, compiledLeadIO+slotIO*len(cd.kBufs))
+	inputs = append(inputs, tokenArr.(*mlx.Array), posArr.(*mlx.Array), ringArr.(*mlx.Array))
 	for slot := range cd.kBufs {
-		inputs = append(inputs,
-			cd.kBufs[slot].(*mlx.Array), cd.vBufs[slot].(*mlx.Array),
-			cd.kvConvs[slot].(*mlx.Array), cd.postConvs[slot].(*mlx.Array))
+		inputs = append(inputs, cd.kBufs[slot].(*mlx.Array), cd.vBufs[slot].(*mlx.Array))
+		for _, w := range cd.convs[slot] {
+			inputs = append(inputs, w.(*mlx.Array))
+		}
 	}
 
 	outs, err := cd.closure.Apply(inputs)
 	if err != nil {
 		return nil, fmt.Errorf("inkling2: compiled decode apply: %w", err)
 	}
-	want := 4*len(cd.kBufs) + 1 // state, then logits
+	want := slotIO*len(cd.kBufs) + 1 // state, then logits
 	if len(outs) != want {
 		freeArrays(outs)
 		return nil, fmt.Errorf("inkling2: compiled decode: got %d outputs, want %d", len(outs), want)
@@ -300,13 +308,13 @@ func (m *Model) ForwardDecodeCompiled(tokenArr tensor.Array, pos int) (tensor.Ar
 	for slot := range cd.kBufs {
 		cd.kBufs[slot].Free()
 		cd.vBufs[slot].Free()
-		cd.kvConvs[slot].Free()
-		cd.postConvs[slot].Free()
 		cd.kBufs[slot] = outs[idx]
 		cd.vBufs[slot] = outs[idx+1]
-		cd.kvConvs[slot] = outs[idx+2]
-		cd.postConvs[slot] = outs[idx+3]
-		idx += 4
+		for w := range cd.convs[slot] {
+			cd.convs[slot][w].Free()
+			cd.convs[slot][w] = outs[idx+2+w]
+		}
+		idx += slotIO
 	}
 	logits := outs[idx]
 
@@ -353,8 +361,9 @@ func (m *Model) freeCompiledState(cd *compiledDecode) {
 	for slot := range cd.kBufs {
 		freeArr(cd.kBufs[slot])
 		freeArr(cd.vBufs[slot])
-		freeArr(cd.kvConvs[slot])
-		freeArr(cd.postConvs[slot])
+		for _, w := range cd.convs[slot] {
+			freeArr(w)
+		}
 	}
 }
 
@@ -375,4 +384,38 @@ func roundUpTo(n, m int) int {
 		m = 1
 	}
 	return ((n + m - 1) / m) * m
+}
+
+// convWindows are one slot's conv states: k_sconv, v_sconv, post-attention,
+// post-MLP, each [1, kernel-1, channels].
+type convWindows [4]tensor.Array
+
+// slotIO is the number of closure inputs (and outputs) per slot, after the
+// compiledLeadIO leading inputs (ids, pos, pos mod ringLen).
+const (
+	slotIO         = 2 + len(convWindows{})
+	compiledLeadIO = 3
+)
+
+// unpackConvWindows splits the eager cache's packed (k|v) and (attn|mlp)
+// states into separate windows.
+func (m *Model) unpackConvWindows(kv, post tensor.Array) (convWindows, error) {
+	var w convWindows
+	for i, src := range []struct {
+		packed tensor.Array
+		half   int
+	}{{kv, 0}, {kv, 1}, {post, 0}, {post, 1}} {
+		var err error
+		w[i], err = m.halfConv(src.packed, src.half)
+		if err == nil {
+			err = w[i].Eval()
+		}
+		if err != nil {
+			for _, a := range w {
+				freeArr(a)
+			}
+			return convWindows{}, fmt.Errorf("inkling2: compiled decode: unpack conv state: %w", err)
+		}
+	}
+	return w, nil
 }

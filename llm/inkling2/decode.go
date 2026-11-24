@@ -106,6 +106,9 @@ func (m *Model) decodeLogitsArray(ids tensor.Array, pos int, cache *llm.KVCache)
 	defer blocks.Free()
 
 	if cache != nil {
+		if err := m.trimLocalSlots(cache, false); err != nil {
+			return nil, err
+		}
 		if err := cache.FlushPending(); err != nil {
 			return nil, fmt.Errorf("inkling2: flush kv cache: %w", err)
 		}
