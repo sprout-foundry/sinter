@@ -343,6 +343,9 @@ func loadShortConv(sf *llm.SafetensorsFile, cfg *Config, p string, i int, b tens
 	if c.dynamicProj, err = llm.LoadLinear(sf, p+".weight_proj.weight", b, s, quantOf(cfg)); err != nil {
 		return nil, fmt.Errorf("weight_proj: %w", err)
 	}
+	if err := c.dynamicProj.EnableMatVec(b, s); err != nil {
+		return nil, fmt.Errorf("weight_proj: %w", err)
+	}
 	return c, nil
 }
 
@@ -354,6 +357,9 @@ func loadMoE(sf *llm.SafetensorsFile, cfg *Config, p string, b tensor.Backend, s
 	// The router stays in fp32; the reference's cast_predicate excludes it
 	// from quantization.
 	if m.gate, err = llm.LoadLinear(sf, mp+".gate.weight", b, s, nil); err != nil {
+		return nil, fmt.Errorf("moe gate: %w", err)
+	}
+	if err := m.gate.EnableMatVec(b, s); err != nil {
 		return nil, fmt.Errorf("moe gate: %w", err)
 	}
 	if m.gateBias, err = sf.Get(mp+".gate.e_score_correction_bias", b, s); err != nil {

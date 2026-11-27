@@ -31,7 +31,7 @@ func (m *Model) attention(lw *layerWeights, qIn, kIn, vIn, pos tensor.Array, seq
 	kNormed, vNormed := in.kNormed, in.vNormed
 
 	// Q: per-head learned scale, L2 clip, and log scaling on full layers.
-	q, err = m.scaleQ(q, a, lw, pos, seqLen)
+	q, err = m.scaleQ(q, a, lw, pos, nil, seqLen, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -43,7 +43,7 @@ func (m *Model) attention(lw *layerWeights, qIn, kIn, vIn, pos tensor.Array, seq
 	// The returned states replace the ones loaded from the cache; cs owns
 	// them from here so runLayer can write them back.
 	prevKState := cs.kvKey
-	k, cs.kvKey, err = m.keyValueConv(k, a.kConv, kNormed, prevKState, lw, seqLen)
+	k, cs.kvKey, err = m.keyValueConv(k, a.kConv, kNormed, prevKState, lw, seqLen, nil)
 	freeArr(prevKState)
 	if err != nil {
 		return nil, nil, fmt.Errorf("k_sconv: %w", err)
@@ -51,7 +51,7 @@ func (m *Model) attention(lw *layerWeights, qIn, kIn, vIn, pos tensor.Array, seq
 	defer k.Free()
 
 	prevVState := cs.kvValue
-	v, cs.kvValue, err = m.keyValueConv(v, a.vConv, vNormed, prevVState, lw, seqLen)
+	v, cs.kvValue, err = m.keyValueConv(v, a.vConv, vNormed, prevVState, lw, seqLen, nil)
 	freeArr(prevVState)
 	if err != nil {
 		return nil, nil, fmt.Errorf("v_sconv: %w", err)
@@ -78,14 +78,14 @@ func (m *Model) attention(lw *layerWeights, qIn, kIn, vIn, pos tensor.Array, seq
 	defer vHeads.Free()
 
 	// K is L2-clipped after the head split.
-	k, err = o.l2Clip(k, float32(cfg.QKL2ClipThreshold))
+	k, err = o.l2Clip(k, float32(cfg.QKL2ClipThreshold), nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("k l2 clip: %w", err)
 	}
 	defer k.Free()
 
 	// V is unweighted-RMS-normalized after the head split.
-	vNormed2, err := o.unweightedRMSNorm(vHeads, float32(cfg.RMSNormEPS))
+	vNormed2, err := o.unweightedRMSNorm(vHeads, float32(cfg.RMSNormEPS), nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("v norm: %w", err)
 	}
@@ -205,48 +205,63 @@ func (m *Model) attention(lw *layerWeights, qIn, kIn, vIn, pos tensor.Array, seq
 }
 
 // scaleQ applies the per-head learned scale, the L2 clip, and (full layers
-// only) log scaling. q is [B, L, heads*headDim].
-func (m *Model) scaleQ(q tensor.Array, a *attnWeights, lw *layerWeights, pos tensor.Array, seqLen int) (tensor.Array, error) {
+// only) log scaling. q is [B, L, heads*headDim]. tau, when given, is the
+// log-scale factor as a [1] array computed by the caller; otherwise it is
+// derived from pos here. outShape, when given, declares the returned
+// layout (same size as q's); otherwise the result is flattened back to
+// q's shape.
+func (m *Model) scaleQ(q tensor.Array, a *attnWeights, lw *layerWeights, pos, tau tensor.Array, seqLen int, outShape []int) (tensor.Array, error) {
 	o := m.o
 	shape := q.Shape()
 	heads := a.numHeads
 	headDim := a.headDim
 
-	// Per-head scale is [heads, headDim]; broadcast over [B, L, heads, headDim].
-	qh, err := m.b.Reshape(q, []int{shape[0], shape[1], heads, headDim}, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("q reshape: %w", err)
+	// Per-head scale is [heads, headDim]; the clip kernel applies it in fp32
+	// and clips in one pass. The result is cast back to q's dtype as the
+	// reference's cast-back does. The kernel reads rows in memory order, so
+	// with outShape the flat q goes in as is; the op-by-op eager path needs
+	// the per-head view.
+	qIn := q
+	if outShape == nil {
+		qh, rerr := m.b.Reshape(q, []int{shape[0], shape[1], heads, headDim}, m.s)
+		if rerr != nil {
+			return nil, fmt.Errorf("q reshape: %w", rerr)
+		}
+		defer qh.Free()
+		qIn = qh
 	}
-	defer qh.Free()
-
-	scaled, err := m.b.Multiply(qh, a.qScale, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("q scale: %w", err)
+	var clipped tensor.Array
+	var err error
+	if !lw.isLocal && tau != nil {
+		// The log scale follows the clip, so one kernel does both.
+		clipped, err = o.l2ClipScaledTau(qIn, a.qScale, tau, float32(m.cfg.QKL2ClipThreshold), outShape)
+	} else {
+		clipped, err = o.l2ClipScaled(qIn, a.qScale, float32(m.cfg.QKL2ClipThreshold), outShape)
 	}
-	defer scaled.Free()
-
-	clipped, err := o.l2Clip(scaled, float32(m.cfg.QKL2ClipThreshold))
 	if err != nil {
 		return nil, fmt.Errorf("q l2 clip: %w", err)
 	}
 	defer clipped.Free()
 
 	out := clipped
-	if !lw.isLocal {
+	if !lw.isLocal && tau == nil {
 		// Log scaling applies to full-attention layers only.
-		ls, err := o.logScale(clipped, pos, m.cfg.LogScalingAlpha, m.cfg.LogScalingNFloor)
-		if err != nil {
-			return nil, fmt.Errorf("q log scale: %w", err)
+		ls, lerr := o.logScale(clipped, pos, m.cfg.LogScalingAlpha, m.cfg.LogScalingNFloor)
+		if lerr != nil {
+			return nil, fmt.Errorf("q log scale: %w", lerr)
 		}
 		out = ls
 	}
+	if outShape != nil {
+		return m.b.RetainArray(out), nil
+	}
 
-	flat, err := m.b.Reshape(out, []int{shape[0], shape[1], heads * headDim}, m.s)
-	if err != nil {
+	flat, ferr := m.b.Reshape(out, []int{shape[0], shape[1], heads * headDim}, m.s)
+	if ferr != nil {
 		if out != clipped {
 			out.Free()
 		}
-		return nil, fmt.Errorf("q flatten: %w", err)
+		return nil, fmt.Errorf("q flatten: %w", ferr)
 	}
 	if out != clipped {
 		out.Free()
@@ -256,11 +271,11 @@ func (m *Model) scaleQ(q tensor.Array, a *attnWeights, lw *layerWeights, pos ten
 
 // keyValueConv applies a layer's K or V short convolution. Local layers use
 // a static depthwise conv; full layers mix a static bank with per-token taps.
-func (m *Model) keyValueConv(x tensor.Array, c *shortConvWeights, dynamicIn, state tensor.Array, lw *layerWeights, seqLen int) (tensor.Array, tensor.Array, error) {
+func (m *Model) keyValueConv(x tensor.Array, c *shortConvWeights, dynamicIn, state tensor.Array, lw *layerWeights, seqLen int, outShape []int) (tensor.Array, tensor.Array, error) {
 	if c.dynamicProj == nil {
-		return m.shortConv(x, c.static, state, seqLen)
+		return m.shortConv(x, c.static, state, seqLen, outShape)
 	}
-	return m.dynamicConv(x, c, dynamicIn, state, lw, seqLen)
+	return m.dynamicConv(x, c, dynamicIn, state, lw, seqLen, outShape)
 }
 
 // depthwiseConv applies a [channels, kernel, 1] causal depthwise conv and
@@ -271,20 +286,43 @@ func (m *Model) keyValueConv(x tensor.Array, c *shortConvWeights, dynamicIn, sta
 
 // dynamicConv applies the full-attention K/V conv: taps are the static bank
 // plus per-token weights projected from the layer input, shared per KV head.
-func (m *Model) dynamicConv(x tensor.Array, c *shortConvWeights, dynamicIn, state tensor.Array, lw *layerWeights, seqLen int) (tensor.Array, tensor.Array, error) {
+func (m *Model) dynamicConv(x tensor.Array, c *shortConvWeights, dynamicIn, state tensor.Array, lw *layerWeights, seqLen int, outShape []int) (tensor.Array, tensor.Array, error) {
+	// Per-token taps: [B, L, numHeads*kernel].
+	var dyn tensor.Array
+	if w := c.dynamicProj.W(); w != nil && dynamicIn.Dtype() == tensor.Float32 && dynamicIn.Size() == dynamicIn.Shape()[len(dynamicIn.Shape())-1] {
+		in := dynamicIn.Shape()
+		dyn = m.fusedMatVec(c.dynamicProj.W(), dynamicIn,
+			append(append([]int{}, in[:len(in)-1]...), c.dynamicProj.W().Shape()[0]))
+	}
+	if dyn == nil {
+		var err error
+		dyn, err = c.dynamicProj.Forward(dynamicIn, m.b, m.s)
+		if err != nil {
+			return nil, nil, fmt.Errorf("dynamic conv proj: %w", err)
+		}
+	}
+	defer dyn.Free()
+
+	if seqLen == 1 {
+		// One token: one kernel mixes the static bank with the token's taps
+		// over the state window, with the residual, scale and state shift.
+		numHeads := lw.attn.numKVHeads
+		if out, next, kerr := m.dynConvStep(x, c.static, dyn, state, c.static.Shape()[0], numHeads, outShape); kerr == nil {
+			return out, next, nil
+		}
+	}
+	return m.dynamicConvOps(x, c, dyn, state, lw, seqLen)
+}
+
+// dynamicConvOps is dynamicConv's multi-token form: the static bank and the
+// per-token taps are broadcast against a window of past inputs.
+func (m *Model) dynamicConvOps(x tensor.Array, c *shortConvWeights, dyn, state tensor.Array, lw *layerWeights, seqLen int) (tensor.Array, tensor.Array, error) {
 	numHeads := lw.attn.numKVHeads
 	headDim := lw.attn.headDim
 	kernel := c.static.Shape()[0]
 	channels := numHeads * headDim
 
-	// Per-token taps: [B, L, numHeads*kernel] -> [B, L, numHeads, 1, kernel].
-	dyn, err := c.dynamicProj.Forward(dynamicIn, m.b, m.s)
-	if err != nil {
-		return nil, nil, fmt.Errorf("dynamic conv proj: %w", err)
-	}
-	defer dyn.Free()
-
-	dyn, err = m.b.Reshape(dyn, []int{1, seqLen, numHeads, 1, kernel}, m.s)
+	dyn, err := m.b.Reshape(dyn, []int{1, seqLen, numHeads, 1, kernel}, m.s)
 	if err != nil {
 		return nil, nil, fmt.Errorf("dynamic conv reshape: %w", err)
 	}
@@ -455,13 +493,7 @@ func (m *Model) relativeBank(a *attnWeights, lw *layerWeights, relIn, pos tensor
 	}
 	defer rel.Free()
 
-	rel, err = m.b.Multiply(rel, a.relScale, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("rel scale: %w", err)
-	}
-	defer rel.Free()
-
-	rel, err = o.l2Clip(rel, float32(cfg.RelL2ClipThreshold))
+	rel, err = o.l2ClipScaled(rel, a.relScale, float32(cfg.RelL2ClipThreshold), nil)
 	if err != nil {
 		return nil, fmt.Errorf("rel l2 clip: %w", err)
 	}
@@ -670,6 +702,10 @@ func toHeads(x tensor.Array, heads, headDim int, m *Model) (tensor.Array, error)
 
 // reshapeSinks turns [B, L, heads] into [B, heads, L, 1].
 func (m *Model) reshapeSinks(s tensor.Array, heads, seqLen int) (tensor.Array, error) {
+	if seqLen == 1 {
+		// [1, 1, heads] and [1, heads, 1, 1] are the same memory.
+		return m.b.Reshape(s, []int{1, heads, 1, 1}, m.s)
+	}
 	tr, err := m.b.TransposeAxes(s, []int{0, 2, 1}, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("sink transpose: %w", err)

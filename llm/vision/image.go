@@ -180,6 +180,100 @@ func Resize(img *Image, width, height int) *Image {
 	return out
 }
 
+// InklingBlock is the inkling2 preprocessor's block: native_patch_size (20)
+// times adapter_merge_size (2). One image token covers one block.
+const InklingBlock = 40
+
+// PreprocessInkling runs the inkling2 processor's pipeline: resize to a
+// block-multiple size within the token budget, pad to block multiples with
+// -1 on the 0-255 scale, normalize (x/255 - 0.5) / 0.5, and patchify in the
+// inkling order: merge blocks in raster order, then the patches of each
+// block, then [patch-row, patch-col, channel] within a patch.
+//
+// Unlike the reference processor, transparent pixels arrive already
+// flattened onto black by Decode (it converts everything to RGB); the
+// reference composites them onto a gray checkerboard. Screenshots are
+// opaque, so this only matters for images with real alpha.
+func PreprocessInkling(img *Image, maxTokens int) (*Pixels, error) {
+	if img.Width <= 0 || img.Height <= 0 {
+		return nil, fmt.Errorf("vision: invalid image size %dx%d", img.Width, img.Height)
+	}
+	// The reference keeps the native size (padded up to block multiples);
+	// the token budget resizes down first, staying on block multiples.
+	blocksH := (img.Height + InklingBlock - 1) / InklingBlock
+	blocksW := (img.Width + InklingBlock - 1) / InklingBlock
+	if blocksH*blocksW > maxTokens {
+		// Scale the block grid to fit, preserving the aspect ratio.
+		scale := math.Sqrt(float64(maxTokens) / float64(blocksH*blocksW))
+		blocksW = max(1, int(math.Round(float64(blocksW)*scale)))
+		blocksH = max(1, maxTokens/blocksW)
+		if blocksH*blocksW > maxTokens {
+			blocksH = max(1, maxTokens/blocksW)
+		}
+	}
+	w, h := blocksW*InklingBlock, blocksH*InklingBlock
+	// The reference keeps the native pixels and pads up to the block grid;
+	// only a budget-driven block-grid shrink resizes.
+	var resized *Image
+	if w < img.Width || h < img.Height {
+		resized = Resize(img, w, h)
+	} else {
+		resized = img
+	}
+
+	const padRaw = -1.0 // on the 0-255 scale, like the reference's padding
+	norm := func(v uint8) float32 {
+		return (float32(v)/255 - 0.5) / 0.5
+	}
+	padNorm := float32((padRaw/255 - 0.5) / 0.5)
+
+	// Patchify: merge blocks raster order, patches within the block,
+	// [patch-row, patch-col, channel] within a patch.
+	p, m := 20, 2
+	gridH := h / p
+	gridW := w / p
+	gridHM := gridH / m
+	gridWM := gridW / m
+	rowOf := func(my, mx, dy, dx int) int {
+		return ((my*gridWM+mx)*m+dy)*m + dx
+	}
+	rowLen := p * p * 3
+	data := make([]float32, gridH*gridW*rowLen)
+	at := func(y, x, c int) float32 {
+		return norm(resized.Pixels[(y*resized.Width+x)*3+c])
+	}
+	for my := 0; my < gridHM; my++ {
+		for mx := 0; mx < gridWM; mx++ {
+			for dy := 0; dy < m; dy++ {
+				for dx := 0; dx < m; dx++ {
+					row := rowOf(my, mx, dy, dx) * rowLen
+					// The patch's top-left corner in pixels.
+					oy, ox := (my*m+dy)*p, (mx*m+dx)*p
+					i := row
+					for py := 0; py < p; py++ {
+						for px := 0; px < p; px++ {
+							for c := 0; c < 3; c++ {
+								if oy+py < resized.Height && ox+px < resized.Width {
+									data[i] = at(oy+py, ox+px, c)
+								} else {
+									data[i] = padNorm
+								}
+								i++
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return &Pixels{
+		Data:          data,
+		GridTHW:       [3]int{1, gridH, gridW},
+		ResizedHeight: h,
+		ResizedWidth:  w,
+	}, nil
+}
+
 // Pixels is one image prepared for the vision tower.
 type Pixels struct {
 	// Data is the normalized pixel tensor in the reference's patch layout:

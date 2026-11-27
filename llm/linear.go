@@ -24,6 +24,12 @@ import (
 type Linear struct {
 	wT tensor.Array // [in, out], nil when quantized
 
+	// w is the same full-precision weight in its native [out, in] layout,
+	// kept only after EnableMatVec. A single-row Forward then computes
+	// w @ x^T, which the Metal matmul kernel runs several times faster than
+	// x @ wT for one row.
+	w tensor.Array
+
 	qW         tensor.Array // packed int32 [out, in*bits/32]
 	qScales    tensor.Array // [out, in/group_size]
 	qBiases    tensor.Array // [out, in/group_size], optional
@@ -48,6 +54,27 @@ func (l *Linear) QBits() int            { return l.qBits }
 func (l *Linear) QMode() string         { return l.qMode }
 func (l *Linear) WT() tensor.Array      { return l.wT }
 
+// W is the native [out, in] weight, present only after EnableMatVec.
+func (l *Linear) W() tensor.Array { return l.w }
+
+// EnableMatVec keeps the weight in its native [out, in] layout too, so
+// single-row Forward calls take the w @ x^T path. It is a no-op for
+// quantized or already-enabled linears.
+func (l *Linear) EnableMatVec(b tensor.Backend, s tensor.Stream) error {
+	if l.qW == nil && l.wT != nil && l.w == nil {
+		w, err := b.Transpose(l.wT, s)
+		if err != nil {
+			return fmt.Errorf("matvec layout: %w", err)
+		}
+		if err := w.Eval(); err != nil {
+			w.Free()
+			return fmt.Errorf("matvec layout eval: %w", err)
+		}
+		l.w = w
+	}
+	return nil
+}
+
 // NumExperts returns the number of experts from the weight's first dimension.
 // For non-MoE (2D) weights, returns 0.
 func (l *Linear) NumExperts() int {
@@ -70,9 +97,30 @@ func (l *Linear) NumExperts() int {
 func (l *Linear) Forward(x tensor.Array, b tensor.Backend, s tensor.Stream) (tensor.Array, error) {
 	var out tensor.Array
 	var err error
-	if l.qW != nil {
+	switch {
+	case l.qW != nil:
 		out, err = b.QuantizedMatMul(x, l.qW, l.qScales, l.qBiases, true, l.qGroupSize, l.qBits, l.qMode, s)
-	} else {
+	case l.w != nil && x.Size() == x.Shape()[len(x.Shape())-1]:
+		// One row: [out, in] @ [in, 1] -> [out, 1], which is [1, ..., out]
+		// in memory. The result is the same product as x @ wT.
+		in := x.Shape()[len(x.Shape())-1]
+		col, cerr := b.Reshape(x, []int{in, 1}, s)
+		if cerr != nil {
+			return nil, fmt.Errorf("matvec reshape: %w", cerr)
+		}
+		defer col.Free()
+		out, err = b.MatMul(l.w, col, s)
+		if err == nil {
+			shape := append([]int{}, x.Shape()[:len(x.Shape())-1]...)
+			shape = append(shape, l.w.Shape()[0])
+			flat, rerr := b.Reshape(out, shape, s)
+			out.Free()
+			if rerr != nil {
+				return nil, fmt.Errorf("matvec output reshape: %w", rerr)
+			}
+			out = flat
+		}
+	default:
 		out, err = b.MatMul(x, l.wT, s)
 	}
 	if err != nil {
@@ -100,6 +148,7 @@ func (l *Linear) Forward(x tensor.Array, b tensor.Backend, s tensor.Stream) (ten
 
 func (l *Linear) Free() {
 	freeArr(l.wT)
+	freeArr(l.w)
 	freeArr(l.qW)
 	freeArr(l.qScales)
 	freeArr(l.qBiases)
@@ -235,6 +284,13 @@ func NewLinearFull(wT tensor.Array) *Linear { return &Linear{wT: wT} }
 // ("{base}.bias"). Returns a nil-array Linear wrapper (bias only) when the
 // key is absent — callers merge it via SetBias. Kept separate so full-
 // precision and quantized loads share one bias path.
+// NewLinearFromArrays builds a Linear from an already-transposed weight
+// ([in, out]) and an optional [out] bias. Used by loaders that keep arrays
+// in memory rather than reading safetensors.
+func NewLinearFromArrays(wT, bias tensor.Array) *Linear {
+	return &Linear{wT: wT, bias: bias}
+}
+
 func (l *Linear) SetBias(sf *SafetensorsFile, base string, b tensor.Backend, s tensor.Stream) error {
 	if !sf.Has(base + ".bias") {
 		return nil // no bias (Qwen3-style)

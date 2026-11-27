@@ -14,11 +14,20 @@ type ops struct {
 	b tensor.Backend
 	s tensor.Stream
 
+	// m is the model the ops run for; the fused kernels need its config
+	// and stream type.
+	m *Model
 	// scalars caches the constant scalars the forward pass multiplies by.
 	// They are created once per model instead of per layer visit: the pass
 	// runs 48 visits per token, so allocating them inline would churn
 	// hundreds of one-element arrays per decode step.
 	scalars map[float32]tensor.Array
+
+	// onesRows caches the all-ones rows the clip kernel uses as a neutral
+	// scale, by row width. zeroVecs holds the neutral residuals for the conv
+	// kernels, by width.
+	onesRows map[int]tensor.Array
+	zeroVecs map[int]tensor.Array
 }
 
 // scalar returns a cached one-element array holding v.
@@ -43,6 +52,14 @@ func (o *ops) freeScalars() {
 		a.Free()
 	}
 	o.scalars = nil
+	for d, a := range o.onesRows {
+		a.Free()
+		delete(o.onesRows, d)
+	}
+	for d, a := range o.zeroVecs {
+		a.Free()
+		delete(o.zeroVecs, d)
+	}
 }
 
 func (o *ops) rmsNorm(x, weight tensor.Array, eps float32) (tensor.Array, error) {
@@ -58,7 +75,10 @@ func (o *ops) rmsNorm(x, weight tensor.Array, eps float32) (tensor.Array, error)
 //
 // The result is float32 whatever x is: the block snapshots and the value
 // cache are carried at that precision.
-func (o *ops) unweightedRMSNorm(x tensor.Array, eps float32) (tensor.Array, error) {
+func (o *ops) unweightedRMSNorm(x tensor.Array, eps float32, outShape []int) (tensor.Array, error) {
+	if out, err := o.m.fusedRMSRows(x, eps, tensor.Float32, outShape); err == nil {
+		return out, nil
+	}
 	if x.Dtype() != tensor.Float32 {
 		f, err := o.b.AsType(x, tensor.Float32, o.s)
 		if err != nil {
@@ -75,8 +95,88 @@ func (o *ops) unweightedRMSNorm(x tensor.Array, eps float32) (tensor.Array, erro
 }
 
 // l2Clip scales each last-axis vector down to threshold when its L2 norm is
-// larger; shorter vectors are unchanged.
-func (o *ops) l2Clip(x tensor.Array, threshold float32) (tensor.Array, error) {
+// larger; shorter vectors are unchanged. With a scale, the vector is first
+// multiplied by it per element (the learned per-head scale on q and rel).
+// The result is in x's dtype, as the reference's cast-back does.
+func (o *ops) l2Clip(x tensor.Array, threshold float32, outShape []int) (tensor.Array, error) {
+	return o.l2ClipScaled(x, nil, threshold, outShape)
+}
+
+// l2ClipScaled is l2Clip with a per-element scale applied first: the
+// learned per-head scale on q and rel.
+func (o *ops) l2ClipScaled(x, scale tensor.Array, threshold float32, outShape []int) (tensor.Array, error) {
+	if out, err := o.m.fusedL2Clip(x, scale, threshold, 1, outShape); err == nil {
+		return out, nil
+	}
+	return o.l2ClipOps(x, scale, threshold)
+}
+
+// l2ClipScaledTau is l2ClipScaled followed by a factor applied after the
+// clip (the full layers' log scale), in one kernel.
+func (o *ops) l2ClipScaledTau(x, scale, tau tensor.Array, threshold float32, outShape []int) (tensor.Array, error) {
+	if tau != nil && tau.Size() == 1 && tau.Dtype() == tensor.Float32 {
+		if out, err := o.m.fusedL2ClipTau(x, scale, tau, threshold, outShape); err == nil {
+			return out, nil
+		}
+	}
+	out, err := o.l2ClipScaled(x, scale, threshold, outShape)
+	if err != nil {
+		return nil, err
+	}
+	if tau == nil {
+		return out, nil
+	}
+	defer out.Free()
+	rank := len(out.Shape())
+	factorShape := make([]int, rank)
+	for i := range factorShape {
+		factorShape[i] = 1
+	}
+	f4, err := o.b.Reshape(tau, factorShape, o.s)
+	if err != nil {
+		return nil, fmt.Errorf("log scale reshape: %w", err)
+	}
+	defer f4.Free()
+	return o.b.Multiply(out, f4, o.s)
+}
+
+func (o *ops) l2ClipOps(x, scale tensor.Array, threshold float32) (tensor.Array, error) {
+	// The multi-op form works in fp32 and casts back, like the kernel.
+	inDtype := x.Dtype()
+	if scale != nil {
+		xh, err := o.b.Reshape(x, []int{x.Shape()[0], x.Shape()[1], x.Shape()[2], x.Shape()[3]}, o.s)
+		if err != nil {
+			return nil, fmt.Errorf("l2 clip scale reshape: %w", err)
+		}
+		defer xh.Free()
+		if scale.Dtype() != tensor.Float32 {
+			f, cerr := o.b.AsType(scale, tensor.Float32, o.s)
+			if cerr != nil {
+				return nil, fmt.Errorf("l2 clip scale cast: %w", cerr)
+			}
+			defer f.Free()
+			scale = f
+		}
+		s4, err := o.b.Reshape(scale, []int{1, 1, scale.Shape()[0], scale.Shape()[1]}, o.s)
+		if err != nil {
+			return nil, fmt.Errorf("l2 clip scale shape: %w", err)
+		}
+		defer s4.Free()
+		scaled, err := o.b.Multiply(xh, s4, o.s)
+		if err != nil {
+			return nil, fmt.Errorf("l2 clip scale: %w", err)
+		}
+		x = scaled
+		defer scaled.Free()
+	}
+	if x.Dtype() != tensor.Float32 {
+		f, err := o.b.AsType(x, tensor.Float32, o.s)
+		if err != nil {
+			return nil, fmt.Errorf("l2 clip cast: %w", err)
+		}
+		defer f.Free()
+		x = f
+	}
 	sq, err := o.b.Square(x, o.s)
 	if err != nil {
 		return nil, fmt.Errorf("l2 clip square: %w", err)
@@ -95,8 +195,7 @@ func (o *ops) l2Clip(x tensor.Array, threshold float32) (tensor.Array, error) {
 	}
 	defer norm.Free()
 
-	eps := o.scalar(1e-6)
-	denom, err := o.b.Add(norm, eps, o.s)
+	denom, err := o.b.Add(norm, o.scalar(1e-6), o.s)
 	if err != nil {
 		return nil, fmt.Errorf("l2 clip eps: %w", err)
 	}
@@ -108,8 +207,7 @@ func (o *ops) l2Clip(x tensor.Array, threshold float32) (tensor.Array, error) {
 	}
 	defer ratio.Free()
 
-	// clamp(max=1): a vector shorter than the threshold is left alone.
-	// Expressed as 1 - relu(1 - ratio) since the backend has no min op.
+	// clamp(max=1): 1 - relu(1 - ratio), since the backend has no min op.
 	one := o.scalar(1)
 	inv, err := o.b.Subtract(one, ratio, o.s)
 	if err != nil {
@@ -123,15 +221,23 @@ func (o *ops) l2Clip(x tensor.Array, threshold float32) (tensor.Array, error) {
 	}
 	defer relu.Free()
 
-	scale, err := o.b.Subtract(one, relu, o.s)
+	clamp, err := o.b.Subtract(one, relu, o.s)
 	if err != nil {
 		return nil, fmt.Errorf("l2 clip clamp: %w", err)
 	}
-	defer scale.Free()
+	defer clamp.Free()
 
-	out, err := o.b.Multiply(x, scale, o.s)
+	out, err := o.b.Multiply(x, clamp, o.s)
 	if err != nil {
 		return nil, fmt.Errorf("l2 clip apply: %w", err)
+	}
+	if inDtype != tensor.Float32 {
+		cast, cerr := o.b.AsType(out, inDtype, o.s)
+		out.Free()
+		if cerr != nil {
+			return nil, fmt.Errorf("l2 clip cast back: %w", cerr)
+		}
+		out = cast
 	}
 	return out, nil
 }

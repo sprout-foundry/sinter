@@ -52,6 +52,22 @@ type Model struct {
 	// cd is the compiled decode closure, live only for the duration of a
 	// generation. Nil outside compiled decode.
 	cd *compiledDecode
+
+	// lastHidden is the [1,1,H] hidden state at the last processed
+	// position, after the final block attention and before the final norm:
+	// all an exact prompt-cache hit needs for its logits.
+	lastHidden tensor.Array
+
+	// vision is the checkpoint's vision tower, loaded when the config has a
+	// vision_config. Nil for a text-only checkpoint.
+	vision *visionTower
+
+	// imgFeatures holds the vision tower's merged output for the current
+	// image prefill: [1, totalImageTokens, textHidden] in prompt order.
+	// imgSpans locates each image's token run in the prompt. Both are set
+	// only for the duration of ForwardPrefillImages.
+	imgFeatures tensor.Array
+	imgSpans    []llm.ImageInput
 }
 
 // New builds the architecture from the engine's model config. Inkling's
@@ -89,7 +105,8 @@ func newModel(dir string, b tensor.Backend, s tensor.Stream) (*Model, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := &Model{cfg: cfg, b: b, s: s, o: ops{b: b, s: s}, dtype: tensor.BFloat16}
+	m := &Model{cfg: cfg, b: b, s: s, dtype: tensor.BFloat16}
+	m.o = ops{b: b, s: s, m: m}
 	if cfg.TorchDType == "float16" {
 		m.dtype = tensor.Float16
 	} else if cfg.TorchDType == "float32" {
@@ -161,6 +178,46 @@ func (m *Model) SetStream(s tensor.Stream) {
 	m.o.s = s
 }
 
+// LastHidden returns the [1,1,H] hidden state recorded at the last
+// processed position. The caller must not free it. Nil until a forward pass
+// has run with prompt caching.
+func (m *Model) LastHidden() tensor.Array { return m.lastHidden }
+
+// LogitsFromHidden applies the final norm and vocabulary head to a [1,1,H]
+// hidden state recorded by a previous forward pass (the post-final-block
+// attention value logitsFromHidden keeps). This is the whole cost of an
+// exact prompt-cache hit: the K/V and convolution states are already in the
+// cache, and this hidden state is all the logits need.
+func (m *Model) LogitsFromHidden(h tensor.Array) ([]float32, error) {
+	cfg := m.cfg
+	normed, err := m.o.rmsNorm(h, m.w.finalNorm, float32(cfg.RMSNormEPS))
+	if err != nil {
+		return nil, fmt.Errorf("inkling2: cached final norm: %w", err)
+	}
+	defer normed.Free()
+
+	logits, err := m.logitsW.Logits(normed, m.b, m.s)
+	if err != nil {
+		return nil, fmt.Errorf("inkling2: cached logits: %w", err)
+	}
+	defer logits.Free()
+
+	capped, err := m.o.softcap(logits, float32(cfg.FinalLogitSoftcapping))
+	if err != nil {
+		return nil, err
+	}
+	defer capped.Free()
+
+	out, err := capped.Float32Data()
+	if err != nil {
+		return nil, err
+	}
+	if n := cfg.UnpaddedVocabSize; n > 0 && n < len(out) {
+		out = out[:n]
+	}
+	return out, nil
+}
+
 // ForwardPrefill runs the full prompt and returns the last position's logits.
 func (m *Model) ForwardPrefill(ids tensor.Array, seqLen int, cache *llm.KVCache) ([]float32, error) {
 	return m.prefill(ids, seqLen, 0, cache)
@@ -200,6 +257,22 @@ func (m *Model) InitWeights(path string, s tensor.Stream) error {
 	}
 	m.w = w
 	m.logitsW = w.lmHead
+
+	if m.cfg.Vision != nil {
+		sf, err := llm.OpenSafetensors(path)
+		if err != nil {
+			return fmt.Errorf("inkling2: vision tower: %w", err)
+		}
+		defer sf.Close()
+		v, err := loadVisionTower(sf, m.cfg, m.b, s)
+		if err != nil {
+			return fmt.Errorf("inkling2: vision tower: %w", err)
+		}
+		if m.vision != nil {
+			m.vision.free()
+		}
+		m.vision = v
+	}
 	return nil
 }
 
@@ -207,6 +280,10 @@ func (m *Model) FreeWeights() {
 	if m.w != nil {
 		m.w.free()
 		m.w = nil
+	}
+	if m.vision != nil {
+		m.vision.free()
+		m.vision = nil
 	}
 	m.o.freeScalars()
 }

@@ -778,7 +778,7 @@ func (t *Tokenizer) formatMiniCPM5Body(messages []ChatMessage) string {
 // unrelated conversations — see Model.WarmSystemPrefix.
 func (t *Tokenizer) FormatChatPrefix(messages []ChatMessage) string {
 	if t.isInkling() {
-		return t.formatInklingBody(messages)
+		return t.formatInklingBody(messages, "")
 	}
 	if _, isLFM2 := t.vocab["<|im_start|>"]; isLFM2 && t.bosID > 0 && t.specialTokens["<|startoftext|>"] > 0 {
 		return "<|startoftext|>" + t.formatLFM2Body(messages)
@@ -793,6 +793,16 @@ func (t *Tokenizer) FormatChatPrefix(messages []ChatMessage) string {
 		return t.formatPreserveThinkingBody(messages)
 	}
 	return t.formatQwenBody(messages)
+}
+
+// FormatChatWithTools renders the conversation with a tool declaration.
+// toolDeclare is the architecture's rendered tool block ("" for none);
+// only the inkling template consumes it, other architectures ignore it.
+func (t *Tokenizer) FormatChatWithTools(messages []ChatMessage, toolDeclare string) string {
+	if t.isInkling() {
+		return t.formatInklingBody(messages, toolDeclare) + "<|message_model|><|content_thinking|>"
+	}
+	return t.FormatChat(messages)
 }
 
 // snapshotHoldback returns how many trailing prompt tokens will not survive
@@ -821,38 +831,126 @@ func (t *Tokenizer) isInkling() bool {
 // Each message is <|message_ROLE|><|content_text|>body<|end_message|>. The
 // reference template (chat_template.jinja) prepends a thinking-effort system
 // message before the first non-system turn and closes assistant turns with
-// <|content_model_end_sampling|>; the effort message is omitted here (it is a
-// sampling knob, not conversation state). The cue opens the thinking block,
-// which is the template's default effort (0.9): the model writes its
-// reasoning, then closes it and writes its answer.
+// <|content_model_end_sampling|>; the effort level is the template's default
+// (0.9), which is also the effort the generation cue's plain thinking block
+// implies. The cue opens the thinking block: the model writes its reasoning,
+// then closes it and writes its answer.
 func (t *Tokenizer) formatInklingChat(messages []ChatMessage) string {
-	return t.formatInklingBody(messages) + "<|message_model|><|content_thinking|>"
+	return t.formatInklingBody(messages, "") + "<|message_model|><|content_thinking|>"
 }
 
-func (t *Tokenizer) formatInklingBody(messages []ChatMessage) string {
+// formatInklingBody renders the conversation without the generation cue,
+// matching chat_template.jinja: the thinking-effort system message goes
+// before the first non-system turn (or at the end when every message is a
+// system message), and each assistant turn closes with
+// <|content_model_end_sampling|>.
+func (t *Tokenizer) formatInklingBody(messages []ChatMessage, toolDeclare string) string {
 	var sb strings.Builder
+	// The reference template writes the tool declaration before everything
+	// else, including the thinking-effort system message.
+	sb.WriteString(toolDeclare)
+	effort := "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>"
+	effortEmitted := false
+	emitEffort := func() {
+		if !effortEmitted {
+			sb.WriteString(effort)
+			effortEmitted = true
+		}
+	}
+	// The template resolves a tool result's name from the assistant call
+	// with the matching id when the message itself carries none.
+	callNames := map[string]string{}
 	for _, msg := range messages {
+		for _, tc := range msg.ToolCalls {
+			if tc.ID != "" {
+				callNames[tc.ID] = tc.Name
+			}
+		}
+	}
+	for _, msg := range messages {
+		if msg.Role != "system" {
+			emitEffort()
+		}
+		header := ""
 		switch msg.Role {
 		case "assistant":
-			sb.WriteString("<|message_model|>")
+			header = "<|message_model|>"
 		case "system":
-			sb.WriteString("<|message_system|>")
+			header = "<|message_system|>"
 		case "tool":
-			sb.WriteString("<|message_tool|>")
+			header = "<|message_tool|>"
 		default:
-			sb.WriteString("<|message_user|>")
+			header = "<|message_user|>"
 		}
+		name := msg.Name
+		if name == "" && msg.Role == "tool" && msg.ToolCallID != "" {
+			name = callNames[msg.ToolCallID]
+		}
+		header += name
 		if msg.ReasoningContent != "" {
+			sb.WriteString(header)
 			sb.WriteString("<|content_thinking|>")
 			sb.WriteString(msg.ReasoningContent)
 			sb.WriteString("<|end_message|>")
 		}
-		if msg.Content != "" || msg.ReasoningContent == "" {
+		// The template skips the text block on an assistant turn that has
+		// tool calls or thinking but no content.
+		emitText := msg.Content != ""
+		if !emitText && msg.Role != "assistant" {
+			emitText = true
+		} else if !emitText && msg.Role == "assistant" {
+			emitText = len(msg.ToolCalls) == 0 && msg.ReasoningContent == ""
+		}
+		if emitText {
+			sb.WriteString(header)
 			sb.WriteString("<|content_text|>")
 			sb.WriteString(msg.Content)
 			sb.WriteString("<|end_message|>")
 		}
+		if msg.Role == "assistant" {
+			for _, tc := range msg.ToolCalls {
+				sb.WriteString("<|message_model|>")
+				sb.WriteString(tc.Name)
+				sb.WriteString("<|content_invoke_tool_json|>")
+				sb.WriteString(inklingInvokeJSON(tc))
+				sb.WriteString("<|end_message|>")
+			}
+			sb.WriteString("<|content_model_end_sampling|>")
+		}
 	}
+	emitEffort()
+	return sb.String()
+}
+
+// inklingInvokeJSON renders one invoke block's payload: the template's
+// {"name":"...","args":{...}} with the args keys sorted (dictsort) and
+// compact separators.
+func inklingInvokeJSON(tc ToolCall) string {
+	var args map[string]any
+	if tc.Args != "" {
+		if err := json.Unmarshal([]byte(tc.Args), &args); err != nil {
+			args = map[string]any{}
+		}
+	}
+	keys := make([]string, 0, len(args))
+	for k := range args {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	var sb strings.Builder
+	name, _ := json.Marshal(tc.Name)
+	sb.WriteString(`{"name":` + string(name) + `,"args":{`)
+	for i, k := range keys {
+		if i > 0 {
+			sb.WriteString(",")
+		}
+		kj, _ := json.Marshal(k)
+		vj, _ := json.Marshal(args[k])
+		sb.Write(kj)
+		sb.WriteString(":")
+		sb.Write(vj)
+	}
+	sb.WriteString("}}")
 	return sb.String()
 }
 
@@ -966,9 +1064,17 @@ func (t *Tokenizer) formatQwenBody(messages []ChatMessage) string {
 	return sb.String()
 }
 
+// ToolCall is one tool invocation on an assistant turn. Args is the
+// arguments as a JSON object's text (the OpenAI wire format).
+type ToolCall struct {
+	ID   string
+	Name string
+	Args string
+}
+
 // ChatMessage is a single message in a chat conversation.
 type ChatMessage struct {
-	Role    string // "system", "user", or "assistant"
+	Role    string // "system", "user", "assistant", or "tool"
 	Content string
 	// ReasoningContent is the assistant's thinking trace for this turn.
 	// Only used by preserve-thinking templates (Qwen3.8 family): history
@@ -978,6 +1084,17 @@ type ChatMessage struct {
 	// better multi-turn decision consistency and KV-cache reuse). Ignored
 	// by the Qwen3.5/MiniCPM5/LFM2 empty-block templates and Gemma.
 	ReasoningContent string
+	// Name is the tool name on a tool result (or an assistant turn the
+	// template renders with a name). The inkling template appends it to
+	// the message header.
+	Name string
+	// ToolCalls carries an assistant turn's tool invocations (inkling
+	// template: one invoke block per call).
+	ToolCalls []ToolCall
+	// ToolCallID ties a tool result to the assistant's call that produced
+	// it; when Name is empty the inkling template resolves the name from
+	// the matching call.
+	ToolCallID string
 }
 
 // VocabSize returns the vocabulary size.

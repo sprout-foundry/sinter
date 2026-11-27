@@ -1,15 +1,14 @@
 # bench
 
-Reference-engine benchmarks compared against sinter's own decode harness
-(`llm/qwen35/zz_paths_test.go`, `TestScratchDecodePaths`).
+Reference-engine benchmarks compared against sinter's own decode harness.
 
 ## mlx-lm
 
 `mlx_vs_sinter.py` is the comparison that matters. It encodes the SAME
 prompts through mlx-lm's own tokenizer (15 and 2541 tokens), runs best of 3,
-and measures decode first-token-to-last. Pair it with sinter's
-`TestScratchMlxPaired` (llm/qwen35/zz_ablate_test.go, gitignored), which
-uses the identical prompts and accounting.
+and measures decode first-token-to-last. Pair it with sinter's paired test
+(`llm/qwen35/zz_ablate_test.go`, gitignored), which uses the identical
+prompts and accounting.
 
 `mlxlm_tokenexact.py` is kept only as a warning: it fed mlx-lm the token ids
 sinter *generated* (62-63 tokens), so its "long" rows measured a short
@@ -36,7 +35,7 @@ python3.12 -m venv /tmp/sprout/mlxenv
   /Users/alanp/dev/llm-models/Qwen3.5-2B-4bit
 
 SINTER_BACKEND=metal SINTER_VISION_MODEL=/Users/alanp/dev/llm-models/Qwen3.5-2B-4bit \
-  go test -count=1 -run TestScratchMlxPaired -v ./llm/qwen35/
+  go test -count=1 -run 'TestScratch.*Paired' -v ./llm/qwen35/
 ```
 
 Benchmark on a quiet machine. `sysctl -n vm.loadavg` above ~10 makes the

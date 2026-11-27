@@ -72,6 +72,20 @@ func (m *Model) forward(ids tensor.Array, seqLen, startPos int, cache *llm.KVCac
 	}
 	defer h.Free()
 
+	// Image prefill: replace the placeholder rows with the vision tower's
+	// output. The embeddings computed for those positions are discarded —
+	// the tower's features take their place, bypassing the embed norm as
+	// the reference does.
+	if m.imgFeatures != nil {
+		spliced, err := m.spliceImageFeatures(h, seqLen)
+		if err != nil {
+			return nil, err
+		}
+		h.Free()
+		h = spliced
+		defer h.Free()
+	}
+
 	pos, err := m.positions(startPos, seqLen)
 	if err != nil {
 		return nil, err
@@ -103,7 +117,7 @@ func (m *Model) forward(ids tensor.Array, seqLen, startPos int, cache *llm.KVCac
 		return nil, nil
 	}
 
-	logits, err := m.logitsFromHidden(h, blocks, seqLen)
+	logits, err := m.logitsFromHidden(h, blocks, seqLen, cache)
 	if err != nil {
 		return nil, err
 	}
@@ -292,12 +306,14 @@ func (m *Model) runDecoder(h, blocks, pos tensor.Array, seqLen, startPos int, ca
 
 // logitsFromHidden applies the final block attention, the final norm and the
 // vocabulary head to the decoder's last hidden state, returning [1, 1, vocab]
-// logits before softcapping.
-func (m *Model) logitsFromHidden(h, blocks tensor.Array, seqLen int) (tensor.Array, error) {
+// logits before softcapping. When cache is non-nil, the last position's
+// post-block-attention hidden state is retained into the cache so an exact
+// prompt-cache hit can reproduce the logits without re-running the prompt.
+func (m *Model) logitsFromHidden(h, blocks tensor.Array, seqLen int, cache *llm.KVCache) (tensor.Array, error) {
 	cfg := m.cfg
 	o := m.o
 
-	finalNormed, err := o.unweightedRMSNorm(h, float32(cfg.RMSNormEPS))
+	finalNormed, err := o.unweightedRMSNorm(h, float32(cfg.RMSNormEPS), nil)
 	if err != nil {
 		return nil, fmt.Errorf("inkling2: final_input norm: %w", err)
 	}
@@ -308,6 +324,26 @@ func (m *Model) logitsFromHidden(h, blocks tensor.Array, seqLen int) (tensor.Arr
 		return nil, fmt.Errorf("inkling2: final_input: %w", err)
 	}
 	defer h.Free()
+
+	if cache != nil {
+		// The final norm and vocabulary head are all a prompt-cache hit
+		// needs from here on, so the model and the cache keep this exact
+		// array.
+		var last tensor.Array
+		if seqLen > 1 {
+			last, err = m.lastPosition(h, seqLen)
+			if err != nil {
+				return nil, err
+			}
+		} else {
+			last = m.b.RetainArray(h)
+		}
+		if m.lastHidden != nil {
+			m.lastHidden.Free()
+		}
+		m.lastHidden = last
+		cache.SetLastHidden(m.b.RetainArray(last))
+	}
 
 	h, err = o.rmsNorm(h, m.w.finalNorm, float32(cfg.RMSNormEPS))
 	if err != nil {
@@ -357,7 +393,7 @@ func (m *Model) runLayer(lw *layerWeights, h, blocks, messages, pos tensor.Array
 
 	// Block snapshots store the normalized residual, and both block-attention
 	// sites read that same normalized state.
-	normedResidual, err := o.unweightedRMSNorm(blockResidual, float32(cfg.RMSNormEPS))
+	normedResidual, err := o.unweightedRMSNorm(blockResidual, float32(cfg.RMSNormEPS), nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("block residual norm: %w", err)
 	}
@@ -434,7 +470,7 @@ func (m *Model) runLayer(lw *layerWeights, h, blocks, messages, pos tensor.Array
 
 	postAttnState := cs.attnPost
 	cs.attnPost = nil
-	attnOut, cs.attnPost, err = m.shortConv(attnOut, lw.postAttnConv, postAttnState, seqLen)
+	attnOut, cs.attnPost, err = m.shortConv(attnOut, lw.postAttnConv, postAttnState, seqLen, nil)
 	freeArr(postAttnState)
 	if err != nil {
 		return nil, nil, fmt.Errorf("post_attention_convolution: %w", err)
@@ -466,7 +502,7 @@ func (m *Model) runLayer(lw *layerWeights, h, blocks, messages, pos tensor.Array
 		mlpBlocks = newBlocks
 	}
 
-	mlpNorm, err := o.unweightedRMSNorm(residual, float32(cfg.RMSNormEPS))
+	mlpNorm, err := o.unweightedRMSNorm(residual, float32(cfg.RMSNormEPS), nil)
 	if err != nil {
 		freeArr(newBlocks)
 		return nil, nil, fmt.Errorf("mlp input norm: %w", err)
@@ -507,7 +543,7 @@ func (m *Model) runLayer(lw *layerWeights, h, blocks, messages, pos tensor.Array
 
 	postMLPState := cs.mlpPost
 	cs.mlpPost = nil
-	mlpOut, cs.mlpPost, err = m.shortConv(mlpOut, lw.postMLPConv, postMLPState, seqLen)
+	mlpOut, cs.mlpPost, err = m.shortConv(mlpOut, lw.postMLPConv, postMLPState, seqLen, nil)
 	freeArr(postMLPState)
 	if err != nil {
 		freeArr(newBlocks)

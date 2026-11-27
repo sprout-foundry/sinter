@@ -113,7 +113,7 @@ func (m *Model) decodeLogitsArray(ids tensor.Array, pos int, cache *llm.KVCache)
 			return nil, fmt.Errorf("inkling2: flush kv cache: %w", err)
 		}
 	}
-	return m.logitsFromHidden(out, blocks, 1)
+	return m.logitsFromHidden(out, blocks, 1, cache)
 }
 
 // argmaxOf returns the vocabulary argmax of a [1, 1, vocab] logits array.

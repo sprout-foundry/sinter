@@ -218,9 +218,10 @@ func (s *Server) HandleChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Build the prompt via the chat template.
+	marker := s.imageMarker()
 	msgs := make([]llm.ChatMessage, len(req.Messages))
 	for i, m := range req.Messages {
-		msgs[i] = llm.ChatMessage{Role: m.Role, Content: m.Content.renderText()}
+		msgs[i] = llm.ChatMessage{Role: m.Role, Content: m.Content.renderText(marker)}
 	}
 
 	// Decode any images before building the prompt, so an oversized or
@@ -232,23 +233,31 @@ func (s *Server) HandleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("HandleChat: %d messages, stream=%v, tools=%d, images=%d, prompt_tokens_est=%d", len(msgs), req.Stream, len(req.Tools), len(images), promptTokenEstimate(req.Messages))
 
-	// If tools are provided, inject them into the system prompt using the
-	// Qwen3.5 tool-calling template. The fine-tuned model was trained with
-	// this exact format.
-	toolsJSON := ""
-	if len(req.Tools) > 0 {
-		toolsJSON = formatToolsPrompt(req.Tools)
+	// Architectures with a native tool template (inkling2) render the
+	// conversation themselves, tool calls and all; the others get the
+	// Qwen3.5 text-injection format the Qwen family was fine-tuned with.
+	var inklingFormat bool
+	var prompt string
+	if fmtModel, ok := s.model.(inklingFormatter); ok {
+		if formatted, ok := fmtModel.FormatChatTools(msgs, toToolSpecs(req.Tools)); ok {
+			prompt = formatted
+			inklingFormat = true
+		}
 	}
+	if !inklingFormat {
+		toolsJSON := ""
+		if len(req.Tools) > 0 {
+			toolsJSON = formatToolsPrompt(req.Tools)
+		}
 
-	// Convert tool_calls and tool messages to text for the model.
-	// OpenAI sends: assistant message with tool_calls, then tool result as
-	// role="tool" message. We convert these to the Qwen3.5 format:
-	// <tool_call>...</tool_call> and <tool_response>...</tool_response>.
-	msgs = convertToolMessages(msgs, req.Messages)
+		// Convert tool_calls and tool messages to text for the model in the
+		// Qwen3.5 XML format the Qwen family was fine-tuned with.
+		msgs = convertToolMessages(msgs, req.Messages)
 
-	prompt := s.model.FormatChat(msgs)
-	if toolsJSON != "" {
-		prompt = toolsJSON + prompt
+		prompt = s.model.FormatChat(msgs)
+		if toolsJSON != "" {
+			prompt = toolsJSON + prompt
+		}
 	}
 
 	cfg := llm.DefaultGenerateConfig()
@@ -482,6 +491,117 @@ func (s *Server) HandleHealth(w http.ResponseWriter, r *http.Request) {
 		"status": "ok",
 		"model":  s.modelName,
 	})
+}
+
+// inklingFormatter is implemented by models with the inkling2 native tool
+// template.
+type inklingFormatter interface {
+	FormatChatTools(messages []llm.ChatMessage, tools []llm.ToolSpec) (string, bool)
+}
+
+// toToolSpecs converts the OpenAI tool definitions to the llm package's
+// wire shape.
+func toToolSpecs(tools []toolDef) []llm.ToolSpec {
+	out := make([]llm.ToolSpec, 0, len(tools))
+	for _, t := range tools {
+		out = append(out, llm.ToolSpec{
+			Type:        t.Type,
+			Name:        t.Function.Name,
+			Description: t.Function.Description,
+			Parameters:  t.Function.Parameters,
+		})
+	}
+	return out
+}
+
+// toChatToolCalls converts the request's tool_call objects to the llm
+// package's shape for the chat template.
+func toChatToolCalls(tcs []toolCallChunk) []llm.ToolCall {
+	out := make([]llm.ToolCall, 0, len(tcs))
+	for _, tc := range tcs {
+		out = append(out, llm.ToolCall{ID: tc.ID, Name: tc.Function.Name, Args: tc.Function.Arguments})
+	}
+	return out
+}
+
+// parseInklingToolCalls extracts the inkling template's invoke blocks from
+// the model's output:
+//
+//	<|message_model|>NAME<|content_invoke_tool_json|>{"name":"NAME","args":{...}}<|end_message|>
+//
+// Returns the text before the first block as content.
+func parseInklingToolCalls(text string) (string, []toolCallChunk) {
+	const marker = "<|content_invoke_tool_json|>"
+	first := strings.Index(text, marker)
+	if first < 0 {
+		return text, nil
+	}
+	content := strings.TrimSpace(text[:first])
+	// Trim a trailing <|message_model|> header from the content tail.
+	content = strings.TrimSuffix(content, "<|message_model|>")
+	content = strings.TrimSpace(content)
+
+	var calls []toolCallChunk
+	rest := text[first:]
+	for {
+		i := strings.Index(rest, marker)
+		if i < 0 {
+			break
+		}
+		rest = rest[i+len(marker):]
+		// The payload is a JSON object; find its matching close brace.
+		depth := 0
+		end := -1
+		inStr := false
+		esc := false
+		for j := 0; j < len(rest); j++ {
+			c := rest[j]
+			if inStr {
+				if esc {
+					esc = false
+				} else if c == '\\' {
+					esc = true
+				} else if c == '"' {
+					inStr = false
+				}
+				continue
+			}
+			switch c {
+			case '"':
+				inStr = true
+			case '{':
+				depth++
+			case '}':
+				depth--
+				if depth == 0 {
+					end = j
+				}
+			}
+			if end >= 0 {
+				break
+			}
+		}
+		if end < 0 {
+			break
+		}
+		var payload struct {
+			Name string `json:"name"`
+			Args map[string]any `json:"args"`
+		}
+		if err := json.Unmarshal([]byte(rest[:end+1]), &payload); err == nil && payload.Name != "" {
+			args, _ := json.Marshal(payload.Args)
+			calls = append(calls, toolCallChunk{
+				ID:   fmt.Sprintf("call_%d", len(calls)),
+				Type: "function",
+				Function: toolCallFunction{
+					Name:      payload.Name,
+					Arguments: string(args),
+				},
+			})
+		}
+		rest = rest[end+1:]
+	}
+	return content, calls
 }
 
 // formatToolsPrompt builds the Qwen3.5 tool-calling system prompt from the

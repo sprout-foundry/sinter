@@ -175,6 +175,15 @@ type ImageInput struct {
 	GridTHW [3]int
 }
 
+// ImageMarkerArchitecture is implemented by architectures whose chat
+// template marks an image with a placeholder token other than <|image_pad|>.
+// The engine expands one marker to ImageTokens copies of that token.
+type ImageMarkerArchitecture interface {
+	// ImageMarkerToken is the placeholder token id the template writes once
+	// per image.
+	ImageMarkerToken() int
+}
+
 // MultimodalArchitecture is implemented by architectures whose text model
 // takes 3-D (time, row, column) rotary positions. A prompt containing images
 // runs through ForwardPrefillImages; text-only prompts keep using the plain

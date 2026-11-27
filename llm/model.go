@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"log"
 	"math"
@@ -1655,6 +1656,91 @@ func (m *Model) WarmSystemPrefix(prompt string) error {
 }
 
 // DecodeToken converts a single token ID back to text (for streaming deltas).
+// ImageMarker is the text the model's chat template emits for one image:
+// the engine expands it to the image's real token count. The empty string
+// means the model takes no images.
+func (m *Model) ImageMarker() string {
+	if m.cfg.Arch == "inkling2_loop_text" {
+		if m.arch != nil {
+			if ima, ok := m.arch.(ImageMarkerArchitecture); ok {
+				return fmt.Sprintf("<|unused_%d|>", ima.ImageMarkerToken())
+			}
+		}
+	}
+	return "<|vision_start|><|image_pad|><|vision_end|>"
+}
+
+// PreprocessImage runs the model's image preprocessing pipeline on one
+// decoded image. maxTokens caps how many image tokens the image may expand
+// to (0 = no cap).
+func (m *Model) PreprocessImage(img *vision.Image, maxTokens int) (*vision.Pixels, error) {
+	if m.cfg.Arch == "inkling2_loop_text" {
+		cap := maxTokens
+		if cap <= 0 {
+			cap = int(^uint(0) >> 1)
+		}
+		return vision.PreprocessInkling(img, cap)
+	}
+	cfg := vision.DefaultConfig()
+	if maxTokens > 0 {
+		cfg = cfg.WithMaxTokens(maxTokens)
+	}
+	return vision.Preprocess(img, cfg)
+}
+
+// ToolSpec is one tool definition in the OpenAI wire format.
+type ToolSpec struct {
+	Type        string          `json:"type"`
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Parameters  json.RawMessage `json:"parameters"`
+}
+
+// FormatChatTools renders the conversation with the architecture's native
+// tool template. ok is false for architectures without one; the caller then
+// falls back to its text-injection path.
+func (m *Model) FormatChatTools(messages []ChatMessage, tools []ToolSpec) (string, bool) {
+	if m.cfg.Arch != "inkling2_loop_text" {
+		return "", false
+	}
+	return m.tokenizer.FormatChatWithTools(messages, inklingToolDeclare(tools)), true
+}
+
+// inklingToolDeclare renders the template's tool_declare system message:
+// the specs as one compact JSON array with sorted keys.
+func inklingToolDeclare(tools []ToolSpec) string {
+	if len(tools) == 0 {
+		return ""
+	}
+	// Marshal each spec through a map so the JSON keys come out sorted,
+	// matching the template's dictsort.
+	list := make([]map[string]any, 0, len(tools))
+	for _, t := range tools {
+		typ := t.Type
+		if typ == "" {
+			typ = "function"
+		}
+		params := any(map[string]any{})
+		if len(t.Parameters) > 0 {
+			var parsed any
+			if json.Unmarshal(t.Parameters, &parsed) == nil {
+				params = parsed
+			}
+		}
+		list = append(list, map[string]any{
+			"description": t.Description,
+			"name":        t.Name,
+			"parameters":  params,
+			"type":        typ,
+		})
+	}
+	body, err := json.Marshal(list)
+	if err != nil {
+		return ""
+	}
+	return "<|message_system|>tool_declare<|content_xml|>" + string(body) + "<|end_message|>"
+}
+
 func (m *Model) DecodeToken(id int) string {
 	return m.tokenizer.Decode([]int{id})
 }

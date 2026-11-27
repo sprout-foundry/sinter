@@ -148,7 +148,7 @@ func (m *Model) compiledDecodeBody(in []*mlx.Array) ([]*mlx.Array, error) {
 		}
 	}
 
-	logits, err := m.logitsFromHidden(h, blocks, 1)
+	logits, err := m.logitsFromHidden(h, blocks, 1, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -202,13 +202,51 @@ type stepTables struct {
 	ringWriteAt tensor.Array // [1] int32, pos mod ring
 	ringBand    tensor.Array // [1,1,1,ring] additive mask for unwritten slots
 	ringDistIdx tensor.Array // [1,1,1,ring] int32 distance of each slot's key
+	ringOnes    tensor.Array // [1,1,1,ring] all ones: every ring distance is in the bank
+
+	// tau is the full-attention layers' log-scale factor at this step's
+	// position, 1 + alpha*log(max((pos+1)/floor, 1)), as a [1] array. One
+	// computation per step serves every q and rel clip that needs it.
+	tau tensor.Array
 }
 
 func (t *stepTables) freeTables() {
 	for _, a := range []tensor.Array{t.writeAt, t.fullBand, t.distIdx, t.distMask,
-		t.ringWriteAt, t.ringBand, t.ringDistIdx} {
+		t.ringWriteAt, t.ringBand, t.ringDistIdx, t.ringOnes, t.tau} {
 		freeArr(a)
 	}
+}
+
+// buildTau computes the full layers' log-scale factor for the step's
+// position.
+func (m *Model) buildTau(posFlat tensor.Array) (tensor.Array, error) {
+	o := m.o
+	shifted, err := m.b.Add(posFlat, o.scalar(1), m.s)
+	if err != nil {
+		return nil, err
+	}
+	defer shifted.Free()
+	ratio, err := m.b.Divide(shifted, o.scalar(float32(m.cfg.LogScalingNFloor)), m.s)
+	if err != nil {
+		return nil, err
+	}
+	defer ratio.Free()
+	clamped, err := m.b.Maximum(ratio, o.scalar(1), m.s)
+	if err != nil {
+		return nil, err
+	}
+	defer clamped.Free()
+	lg, err := m.b.Log(clamped, m.s)
+	if err != nil {
+		return nil, err
+	}
+	defer lg.Free()
+	scaled, err := m.b.Multiply(lg, o.scalar(float32(m.cfg.LogScalingAlpha)), m.s)
+	if err != nil {
+		return nil, err
+	}
+	defer scaled.Free()
+	return m.b.Add(scaled, o.scalar(1), m.s)
 }
 
 func (m *Model) buildStepTables(st *compiledState) error {
@@ -281,6 +319,9 @@ func (m *Model) buildStepTables(st *compiledState) error {
 	if err != nil {
 		return err
 	}
+	if st.tau, err = m.buildTau(posFlat); err != nil {
+		return err
+	}
 	return m.buildRingTables(st, m.cd.ringLen, posFlat)
 }
 
@@ -341,6 +382,17 @@ func (m *Model) buildRingTables(st *compiledState, ring int, posFlat tensor.Arra
 		return err
 	}
 	defer written.Free()
-	st.ringBand, err = m.additiveMask(written, ring)
-	return err
+	if st.ringBand, err = m.additiveMask(written, ring); err != nil {
+		return err
+	}
+	if st.ringOnes, err = m.b.Zeros([]int{1, 1, 1, ring}, tensor.Float32, s); err != nil {
+		return err
+	}
+	ones, err := m.b.Add(st.ringOnes, m.o.scalar(1), s)
+	if err != nil {
+		return err
+	}
+	st.ringOnes.Free()
+	st.ringOnes = ones
+	return nil
 }

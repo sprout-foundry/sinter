@@ -1,0 +1,85 @@
+//go:build !darwin || !arm64 || !cgo
+
+package inkling2
+
+import (
+	"fmt"
+
+	"github.com/sprout-foundry/sinter/tensor"
+)
+
+func (m *Model) fusedBlockAttention(query, blocks, h tensor.Array) (tensor.Array, error) {
+	return nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}
+
+func (m *Model) fusedExpertRouting(logits, bias tensor.Array, topK int, routeScale float32) (tensor.Array, tensor.Array, error) {
+	return nil, nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}
+
+func (m *Model) fusedL2Clip(x, scale tensor.Array, threshold, tau float32, outShape []int) (tensor.Array, error) {
+	return nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}
+
+func (m *Model) fusedRMSRows(x tensor.Array, eps float32, dt tensor.Dtype, outShape []int) (tensor.Array, error) {
+	return nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}
+
+func (m *Model) fusedSwiglu(gu tensor.Array, gateCap, upCap float32) (tensor.Array, error) {
+	return nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}
+
+func (m *Model) fusedL2ClipTau(x, scale, tau tensor.Array, threshold float32, outShape []int) (tensor.Array, error) {
+	return nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}
+
+func (m *Model) fusedMatVec(w, x tensor.Array, outShape []int) tensor.Array {
+	return nil
+}
+
+func (m *Model) convStep(x, weight, state, res tensor.Array, kernel int, outShape []int) (tensor.Array, tensor.Array, error) {
+	return nil, nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}
+
+func (m *Model) convStepOut(x, weight, state, res tensor.Array, kernel int, dt tensor.Dtype, outShape []int) (tensor.Array, tensor.Array, error) {
+	return nil, nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}
+
+func (m *Model) dynConvStep(x, stat, dyn, state tensor.Array, kernel, heads int, outShape []int) (tensor.Array, tensor.Array, error) {
+	return nil, nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}
+
+func (m *Model) messageNorm(x, msg tensor.Array, eps float32) (tensor.Array, error) {
+	return nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}
+
+func (m *Model) messageGateForward(g *messageGateWeights, cat, x, msg tensor.Array) (tensor.Array, error) {
+	return nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}
+
+func (m *Model) fusedL2ClipTau(x, scale, tau tensor.Array, threshold float32, outShape []int) (tensor.Array, error) {
+	return nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}
+
+func (m *Model) fusedMatVec(w, x tensor.Array, outShape []int) tensor.Array {
+	return nil
+}
+
+func (m *Model) convStep(x, weight, state, res tensor.Array, kernel int, outShape []int) (tensor.Array, tensor.Array, error) {
+	return nil, nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}
+
+func (m *Model) convStepOut(x, weight, state, res tensor.Array, kernel int, dt tensor.Dtype, outShape []int) (tensor.Array, tensor.Array, error) {
+	return nil, nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}
+
+func (m *Model) dynConvStep(x, stat, dyn, state tensor.Array, kernel, heads int, outShape []int) (tensor.Array, tensor.Array, error) {
+	return nil, nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}
+
+func (m *Model) messageNorm(x, msg tensor.Array, eps float32) (tensor.Array, error) {
+	return nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}
+
+func (m *Model) messageGateForward(g *messageGateWeights, cat, x, msg tensor.Array) (tensor.Array, error) {
+	return nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}

@@ -4,6 +4,7 @@ package inkling2
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/sprout-foundry/sinter/llm"
 	"github.com/sprout-foundry/sinter/mlx"
@@ -99,7 +100,13 @@ func (m *Model) PrepareCompiledDecode(promptLen, maxTokens int, cache *llm.KVCac
 
 	// NO_SIMPLIFY keeps the eager op sequence, so the compiled path stays
 	// bit-identical to eager and parity tests keep their meaning.
-	if err := mlx.SetCompileMode(mlx.CompileModeNoSimplify); err != nil {
+	mode := mlx.CompileModeNoSimplify
+	if os.Getenv("INKL_FUSE") == "1" {
+		mode = mlx.CompileModeEnabled
+	} else if os.Getenv("INKL_FUSE") == "2" {
+		mode = mlx.CompileModeNoFuse
+	}
+	if err := mlx.SetCompileMode(mode); err != nil {
 		plain.Free()
 		freeArrays(inputs)
 		return fail(fmt.Errorf("inkling2: compiled decode: set compile mode: %w", err))

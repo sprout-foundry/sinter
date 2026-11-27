@@ -69,21 +69,43 @@ type contentSegment struct {
 	ImageIx int // -1 for a text segment
 }
 
-// imageMarker is what the Qwen3.5 chat template emits for one image. The
-// model expands the single <|image_pad|> to the image's real token count at
-// request time.
-const imageMarker = "<|vision_start|><|image_pad|><|vision_end|>"
+// imageMarker is what the chat template emits for one image. The model
+// expands the single placeholder to the image's real token count at request
+// time. inkling2 marks images with one <|unused_200054|> token instead, so
+// the marker comes from the model when it can say so.
+const qwenImageMarker = "<|vision_start|><|image_pad|><|vision_end|>"
+
+// imageMarkerModel is implemented by models that can name their own image
+// marker.
+type imageMarkerModel interface {
+	ImageMarker() string
+}
+
+func (s *Server) imageMarker() string {
+	if im, ok := s.model.(imageMarkerModel); ok {
+		if marker := im.ImageMarker(); marker != "" {
+			return marker
+		}
+	}
+	return qwenImageMarker
+}
+
+// preprocessModel is implemented by models that run their own image
+// preprocessing pipeline.
+type preprocessModel interface {
+	PreprocessImage(img *vision.Image, maxTokens int) (*vision.Pixels, error)
+}
 
 // renderText rebuilds the message text with an image marker at each image's
 // position, so the template sees the images where the client put them.
-func (c *messageContent) renderText() string {
+func (c *messageContent) renderText(marker string) string {
 	if len(c.Images) == 0 {
 		return c.Text
 	}
 	var sb strings.Builder
 	for _, seg := range c.Segments {
 		if seg.ImageIx >= 0 {
-			sb.WriteString(imageMarker)
+			sb.WriteString(marker)
 			continue
 		}
 		sb.WriteString(seg.Text)
@@ -126,7 +148,7 @@ func (c *messageContent) UnmarshalJSON(data []byte) error {
 // decodeDataURL turns a `data:image/png;base64,...` URL into pixels ready for
 // the vision tower. Plain http(s) URLs are rejected: fetching them would make
 // the server a proxy for arbitrary network requests.
-func decodeDataURL(url string, cfg vision.Config) (*vision.Pixels, error) {
+func decodeDataURL(url string, cfg vision.Config, preprocess func(*vision.Image, int) (*vision.Pixels, error)) (*vision.Pixels, error) {
 	if !strings.HasPrefix(url, "data:") {
 		return nil, fmt.Errorf("only data: URLs are supported, got %q", truncateURL(url))
 	}
@@ -154,7 +176,7 @@ func decodeDataURL(url string, cfg vision.Config) (*vision.Pixels, error) {
 	if err != nil {
 		return nil, fmt.Errorf("decode image: %w", err)
 	}
-	return vision.Preprocess(img, cfg)
+	return preprocess(img, 0)
 }
 
 // truncateURL shortens a URL for error messages so a multi-megabyte data URL
@@ -180,6 +202,17 @@ func buildImageParts(images []*vision.Pixels) []llm.ImagePart {
 // decodeRequestImages decodes every image in the request, in message order,
 // enforcing the count and per-image size limits.
 func (s *Server) decodeRequestImages(msgs []chatMessage) ([]*vision.Pixels, error) {
+	preprocess := func(img *vision.Image, maxTokens int) (*vision.Pixels, error) {
+		cfg := vision.DefaultConfig()
+		if maxTokens > 0 {
+			cfg = cfg.WithMaxTokens(maxTokens)
+		}
+		return vision.Preprocess(img, cfg)
+	}
+	if pm, ok := s.model.(preprocessModel); ok {
+		preprocess = pm.PreprocessImage
+	}
+
 	total := 0
 	for _, m := range msgs {
 		total += len(m.Content.Images)
@@ -194,7 +227,9 @@ func (s *Server) decodeRequestImages(msgs []chatMessage) ([]*vision.Pixels, erro
 	cfg := vision.DefaultConfig().WithMaxTokens(s.ImageMaxTokens)
 	for _, m := range msgs {
 		for _, url := range m.Content.Images {
-			px, err := decodeDataURL(url, cfg)
+			px, err := decodeDataURL(url, cfg, func(img *vision.Image, _ int) (*vision.Pixels, error) {
+				return preprocess(img, s.ImageMaxTokens)
+			})
 			if err != nil {
 				return nil, err
 			}

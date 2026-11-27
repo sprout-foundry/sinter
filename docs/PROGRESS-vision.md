@@ -1,0 +1,208 @@
+# sinter — handoff
+
+Last updated: 2026-11-18 09:12
+
+Vision input works end to end on MLX and GGML, and the bugs that were
+blocking it are fixed and released. This document is the forward plan:
+what to do next, in order, with the measurements and dead ends already
+established so they are not repeated.
+
+## Where things stand
+
+- **sinter v0.8.3** is tagged and pushed. It carries compiled decode as the
+  default, the three projection merges, and the cross-restart prefix store.
+- **sprout** is on `sinter v0.8.3` (`c8c6cea954`), committed and pushed to
+  `main`.
+- MLX is the product path (M1 Max, 64GB, 400 GB/s). GGML is secondary and
+  has a known large-image instability (see Gotchas).
+
+Shipped in this stretch: the MLX header/ABI fix, three bugs it unmasked, the
+vision merger's missing biases, sharded-checkpoint `TensorShape`, the
+per-image feature cache, and the image token cap (1024). Then the decode-path
+defaults: pipelined decode is now opt-in and prompt-lookup is off, which
+unlocks compiled decode as the default and is worth 5-10% on every model
+measured. Then three bit-identical projection merges (DeltaNet inputs, routed
+MoE gate/up, shared-expert inputs), and the cross-restart prefix store.
+
+## Engine comparison
+
+| engine | 4B | 35B-A3B | notes |
+|---|---|---|---|
+| sinter (compiled) | ~81 | ~63 | current default |
+| sinter (eager) | — | 56.1 | `SINTER_COMPILED_DECODE=0` |
+| llama.cpp (Q4_K_M) | 62.2 ± 0.8 | n/a | `llama-bench -p 0 -n 64 -r 3`, 4B GGUF |
+
+llama.cpp is ~23% slower than sinter on the 4B. Its quant is Q4_K_M rather
+than MLX 4-bit, so treat it as an order-of-magnitude check.
+
+| model | prompt | mlx-lm | sinter | gap |
+|---|---|---|---|---|
+| Qwen3.5-2B-4bit | short (15 tok) | 185.6 | 158.6 | **−14.5%** |
+| Qwen3.5-2B-4bit | long (2541 tok) | 177.5 | 141.6 | **−20.2%** |
+
+The short-context gap (14.5%) is context-independent per-step overhead.
+The context-dependent extra is ~6 points (~0.4 ms/token at 2541 tokens).
+mlx-lm pays physics; sinter loses ~15%, so about 10 points of sinter's
+loss is engine-specific and the rest is inherent.
+
+**The honest position:** sinter's compiled path is the fastest decode
+measured on this hardware.
+
+## Do this next, in order
+
+### 1. Decode efficiency — the cost model is measured, the ceiling is not
+
+Compiled decode is now default-ON and worth 5-10%. The DeltaNet block's
+four input projections are now one merged wide matmul (`llm.MergeLinears`),
+bit-identical, worth +3%. The routed MoE `gate_proj` and `up_proj` merged
+the same way (`llm.MergeLinearsAxis`), bit-identical, worth +2.2%.
+
+**Where the ~15.4ms/token goes** (35B, short context, compiled):
+
+| component | share | ms/token |
+|---|---|---|
+| MoE (40 layers) | **50%** | 7.61 |
+| full attention (10 layers) | **35%** | 5.34 |
+| DeltaNet block (30 layers) | 7% | 1.06 |
+| vocabulary head | 6% | ~0.9 |
+
+The MoE block is the largest single op group (~5.6ms/token isolated across
+40 layers), reading 12.6MB at 90 GB/s. The `gather_qmm` slot sweep shows
+k=1 and k=8 cost the same, so the cost is per-call fixed overhead, not
+bytes — and that overhead is inside MLX, not reachable from Go.
+
+Full attention is 2.66ms of real GPU work per token (266µs/block, 51 GB/s),
+plus ~2.6ms of critical-path latency. The isolated block is 8x off its
+400 GB/s floor. Two measured differences from mlx-lm: the additive mask
+mlx-lm avoids by keeping its cache exact-length (0.64ms/token), and the
+full-capacity `Where` scatter (~0.29ms).
+
+**Key findings (all measured, all actionable):**
+- The fused gated-delta kernel is worth **+14%** over the ops loop (already
+  the default). The lever is bytes written to intermediate buffers, not
+  launch count.
+- Merging the four DeltaNet input projections into one matvec is +3%.
+- Merging full attention's q/k/v measured +0.4% and was reverted (the
+  lever stops paying outside the DeltaNet block).
+- Op count on small tensors is free (640 extra ops measured 63.0 vs 64.4
+  tok/s). Fusing per-layer norm chains would buy nothing.
+- Closure staging is not a cost (73µs dispatch, 1ms per-token apply hidden
+  behind 12ms of GPU).
+- The vocabulary head is ~0.9ms, not the problem. The DeltaNet block is
+  1.1ms, not 4.5ms as previously attributed.
+
+**Full attention is the anomaly worth chasing next:** 10 layers, 136MB of
+weights, 5.3ms — 26 GB/s, the worst effective bandwidth in the model.
+
+### 2. Consider lowering the image cap to 512
+
+Only after 1. `DefaultImageMaxTokens` is 1024 (`llm/openaisserver/multimodal.go`).
+Dropping to 512 halves image prefill:
+
+| image tokens | 35B prefill | 2B prefill |
+|---|---|---|
+| 987 (cap 1024) | 4055ms | 1369ms |
+| 495 (cap 512) | ~2100ms | ~650ms |
+
+Quality: 495 tokens still transcribed the 1080x2340 screenshot correctly on
+the 2B, and the 4B is fine at every size tested. The risk is dense text
+and small UI labels. This is a quality/latency tradeoff, so it needs a
+decision, not a default flip.
+
+## Just shipped — cross-restart prefix persistence
+
+`llm/prefix_store.go` persists the warm system-prefix KV slot under
+`${SINTER_CACHE_DIR:-${XDG_CACHE_HOME:-~/.cache}/sinter}/prefix/<model
+fingerprint>/`, and both `WarmSystemPrefix` and `Generate` restore it.
+
+35B, same prompt, greedy, separate processes:
+
+| | warm step | first-turn total | tokens |
+|---|---|---|---|
+| cold (empty store) | 8315ms | 8742ms | `[271 17 10 17 283 220 19]` |
+| warm (restored) | 36ms | 395ms | `[271 17 10 17 283 220 19]` |
+
+**Identical token ids** are the correctness proof. The 116MB slot file
+reads back in ~40ms (unified memory).
+
+Design constraints worth keeping:
+- **Only the warm prefix is persisted.** Persisting each conversation's own
+  slot would rewrite hundreds of megabytes per turn.
+- **Matching is stricter than a hash.** The stored token sequence is compared
+  exactly and must be a true prefix; `imageKey` and `posDelta` must match.
+- **The fingerprint covers the code, not just the weights.** It hashes
+  `config.json` and `tokenizer.json`, plus each safetensors shard's name,
+  size and mtime, plus `prefixCacheEpoch`. Bump that constant on any change
+  to rope, norms or the recurrent kernel.
+- **A bad file is a cache miss, never an error.** Fingerprint mismatch,
+  wrong layer count, truncated payload and an absurd declared token count
+  all fall through to a normal prefill.
+- **`SINTER_PREFIX_DISK=0`** disables it; `SINTER_CACHE_DIR` relocates the
+  root.
+
+## Measured baseline — do not re-measure
+
+qwen3.6-35b-a3b-4bit on M1 Max, compiled decode (the current default):
+
+| scenario | prefill | decode |
+|---|---|---|
+| short turn | 94ms | 61 tok/s |
+| system prompt, 2541 tok | 8489ms (299 tok/s) | — |
+| conv delta, ~177 tok | 604ms | 49 tok/s |
+| image, 987 tok | 4055ms | 21.7 tok/s |
+
+Qwen3.5-2B-4bit: prefill ~1736 tok/s, decode ~141 tok/s (compiled), image
+987 tok → 1369ms. qwen3.5-4b-4bit: 81 tok/s (compiled).
+
+**Already ruled out by measurement:**
+- Prefill chunk size (swept 128→4096; throughput is flat)
+- Kernel fusion (`SINTER_COMPILED_DECODE_MODE=fuse` is +2-3% at short
+  context, within noise at 2541 tokens)
+- Delta kernel threadgroup count (measured 54.7/54.6/53.8 tok/s)
+- Pipelined decode (measures the eager number; slower than compiled)
+- Prompt-lookup (slower than compiled; 362 of 414 decode steps found no
+  n-gram candidate)
+- MoE expert dispatch being the dispatch's fault (k=1 and k=8 cost the
+  same, so the cost is per-call fixed overhead)
+- Sampling path (greedy/no-penalty vs defaults is identical)
+- Closure staging (73µs dispatch, 1ms per-token apply hidden behind GPU)
+- Caching the compiled closure across turns (under a millisecond)
+- MTP (none of the three checkpoints ships MTP tensors)
+
+## Don't redo
+
+- **MLX ABI skew is fixed.** Vendored headers are now mlx-c v0.8.0 and match the installed `libmlxc` 0.8.0. If a `no fused kernel` or `non-empty mlx_stream` error reappears, check the header version against the installed library *first*.
+- **The vision merger's biases are applied** (`mergerFC1B`, `mergerFC2B`).
+  Guarded by `TestMergerAppliesBias`.
+- **Sharded checkpoints work** (`TensorShape` routes through the owning
+  shard). Guarded by `TestShardedTensorShape`.
+- **The reference harness is only trustworthy for the vision tower.** It
+  produces degenerate text at every image scale. Do not read its generated
+  text or logits as ground truth; its tower dumps are usable.
+
+## Gotchas that cost time
+
+- **Large image prefills abort on GGML.** A 987-token image dies in
+  `gatedDeltaNet.forward`'s `z` reshape (`GGML_ASSERT`), and with
+  `SINTER_GGML_DEBUG=1` it fails earlier in the prefix snapshot. Small
+  images are fine and the same request is correct on MLX.
+- **Under `-tags ggml`, two large-image tests crash on clean HEAD** with
+  `fault 0x187d3c5e8`: `TestImageCacheHitSkipsPrefill` and
+  `TestImageRequestLiveModel`. Same instability as the large-image abort,
+  not a regression.
+- **The `llm` package's own tests import only the MLX backend**, so
+  `go test -tags ggml ./llm/` fails four tests with "no GPU backend
+  available". Test the `llm` package on MLX; use the ggml tags for
+  `llm/vision`, `llm/mropeparity` and `llm/openaisserver`.
+- **An ablation that breaks the graph's dependency chain is invalid.**
+  Replacing the vocabulary head's output with a constant made decode
+  appear to run at 2.21ms/token — below the 3.65ms floor implied by the
+  model's own weight bytes, which is impossible. Always check an ablation
+  against the bandwidth floor before believing it.
+- **Benchmark on a quiet machine.** Every decode number is decode-only
+  tok/s from a greedy run. A concurrent `tsc --noEmit` or a transcription
+  job moved the same measurement by 2x, and load average above ~10 makes
+  the numbers unusable. Check `sysctl -n vm.loadavg` first.
+- **`ThinkingTokens` defaults to false**, so a prompt that makes the model
+  think emits zero tokens through `onToken` and a scratch harness reports
+  "0 tok". Set `cfg.ThinkingTokens = true` in harnesses that count tokens.

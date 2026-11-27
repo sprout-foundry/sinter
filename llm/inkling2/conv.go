@@ -15,7 +15,20 @@ import (
 // state is the previous call's trailing input rows ([B, kernel-1, C]) and is
 // nil on the first call. The returned array is the new state, owned by the
 // caller.
-func (m *Model) shortConv(x, weight, state tensor.Array, seqLen int) (tensor.Array, tensor.Array, error) {
+func (m *Model) shortConv(x, weight, state tensor.Array, seqLen int, outShape []int) (tensor.Array, tensor.Array, error) {
+	if seqLen == 1 {
+		// One token: the window is the state plus x, so one kernel does the
+		// conv, the residual, the scale and the state shift.
+		if out, next, err := m.convStep(x, weight, state, nil, weight.Shape()[1], outShape); err == nil {
+			return out, next, nil
+		}
+	}
+	return m.shortConvOps(x, weight, state, seqLen)
+}
+
+// shortConvOps is shortConv as separate ops, for prefill lengths and as the
+// fallback where the kernel cannot run.
+func (m *Model) shortConvOps(x, weight, state tensor.Array, seqLen int) (tensor.Array, tensor.Array, error) {
 	out, next, err := m.causalConv1D(x, weight, state, seqLen)
 	if err != nil {
 		return nil, nil, err

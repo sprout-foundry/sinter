@@ -20,7 +20,17 @@ import (
 // The softmax runs over the block axis, so each position independently mixes
 // the snapshots. That is why this is not an SDPA call: the "keys" are the
 // snapshots themselves, not a per-position cache.
+//
+// One Metal kernel does the whole thing where the backend allows; the
+// multi-op expansion below is the fallback and the parity reference.
 func (m *Model) blockAttention(query, blocks, h tensor.Array) (tensor.Array, error) {
+	if out, err := m.fusedBlockAttention(query, blocks, h); err == nil {
+		return out, nil
+	}
+	return m.blockAttentionOps(query, blocks, h)
+}
+
+func (m *Model) blockAttentionOps(query, blocks, h tensor.Array) (tensor.Array, error) {
 	shape := h.Shape()
 	seqLen := shape[1]
 	hidden := shape[len(shape)-1]
@@ -128,6 +138,20 @@ func (m *Model) applyMessageGate(gate *messageGateWeights, x, messages tensor.Ar
 		return m.b.RetainArray(msg), nil
 	}
 
+	if shape[0] == 1 && shape[1] == 1 {
+		// One token of one batch: the message kernels write fixed [1,1,*]
+		// outputs, so anything else takes the op-by-op path below.
+		// One token: one kernel normalizes x and the message into the
+		// down projection's input, and one applies the gate mix after the
+		// up projection.
+		cat, kerr := m.messageNorm(x, msg, float32(m.cfg.RMSNormEPS))
+		if kerr == nil {
+			out, gerr := m.messageGateForward(gate, cat, x, msg)
+			cat.Free()
+			return out, gerr
+		}
+	}
+
 	// Both inputs are normalized over their own hidden axis, so stacking
 	// them as [B, L, 2, H] lets one norm serve both; the result is already
 	// the down projection's [B, L, 2H] input once flattened.
@@ -147,7 +171,7 @@ func (m *Model) applyMessageGate(gate *messageGateWeights, x, messages tensor.Ar
 		return nil, fmt.Errorf("gate stack: %w", err)
 	}
 	defer stacked.Free()
-	normed, err := o.unweightedRMSNorm(stacked, float32(m.cfg.RMSNormEPS))
+	normed, err := o.unweightedRMSNorm(stacked, float32(m.cfg.RMSNormEPS), nil)
 	if err != nil {
 		return nil, fmt.Errorf("gate norm: %w", err)
 	}
@@ -235,7 +259,7 @@ func (m *Model) messageInput(prevBlocks, prevH tensor.Array, loopIdx int) (tenso
 	defer q.Free()
 
 	// The bank's hidden state is normalized; the block snapshots already are.
-	normH, err := m.o.unweightedRMSNorm(prevH, float32(m.cfg.RMSNormEPS))
+	normH, err := m.o.unweightedRMSNorm(prevH, float32(m.cfg.RMSNormEPS), nil)
 	if err != nil {
 		return nil, fmt.Errorf("message norm: %w", err)
 	}
@@ -253,7 +277,6 @@ func (m *Model) messageInput(prevBlocks, prevH tensor.Array, loopIdx int) (tenso
 // moe runs the sparse mixture-of-experts block.
 func (m *Model) moe(mw *moeWeights, x tensor.Array) (tensor.Array, error) {
 	cfg := m.cfg
-	o := m.o
 	shape := x.Shape()
 	seqLen := shape[1]
 	hidden := shape[len(shape)-1]
@@ -264,72 +287,28 @@ func (m *Model) moe(mw *moeWeights, x tensor.Array) (tensor.Array, error) {
 	}
 	defer flat.Free()
 
-	// Router logits: [L, numExperts].
-	logits, err := mw.gate.Forward(flat, m.b, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("moe gate: %w", err)
+	// Router logits: [L, numExperts]. One kernel for the single-token step.
+	var logits tensor.Array
+	if w := mw.gate.W(); w != nil && flat.Dtype() == tensor.Float32 && flat.Size() == flat.Shape()[len(flat.Shape())-1] {
+		logits = m.fusedMatVec(w, flat, []int{flat.Shape()[0], w.Shape()[0]})
+	}
+	if logits == nil {
+		var err error
+		logits, err = mw.gate.Forward(flat, m.b, m.s)
+		if err != nil {
+			return nil, fmt.Errorf("moe gate: %w", err)
+		}
 	}
 	defer logits.Free()
 
 	// scores = sigmoid(logits); selection uses scores + correction bias.
-	scores, err := m.b.Sigmoid(logits, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("moe scores: %w", err)
-	}
-	defer scores.Free()
-
-	biased, err := m.b.Add(scores, mw.gateBias, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("moe bias: %w", err)
-	}
-	defer biased.Free()
-
-	// Top-k experts per token. The reference partitions -biased at k-1 and
-	// takes the first k, which is the same as partitioning biased at
-	// numExperts-k and taking the last k, but the argpartition tie-breaking
-	// differs, so follow the reference form exactly.
+	// One kernel where the backend allows, else the op-by-op form.
 	k := cfg.NumExpertsPerTok
-	neg, err := m.b.Negative(biased, m.s)
+	idx, normed, err := m.routeExperts(logits, mw.gateBias, k, float32(cfg.RouteScale))
 	if err != nil {
-		return nil, fmt.Errorf("moe negate: %w", err)
-	}
-	defer neg.Free()
-
-	partitioned, err := m.b.ArgPartitionAxis(neg, k-1, -1, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("moe topk: %w", err)
-	}
-	defer partitioned.Free()
-
-	idx, err := m.b.Slice(partitioned, []int{0, 0}, []int{seqLen, k}, []int{1, 1}, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("moe topk slice: %w", err)
+		return nil, err
 	}
 	defer idx.Free()
-
-	// Weights: gather the selected scores, normalize, scale by route_scale.
-	weights, err := m.b.TakeAlongAxis(scores, idx, 1, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("moe weight gather: %w", err)
-	}
-	defer weights.Free()
-
-	wsum, err := m.b.Sum(weights, []int{-1}, true, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("moe weight sum: %w", err)
-	}
-	defer wsum.Free()
-
-	normed, err := m.b.Divide(weights, wsum, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("moe weight norm: %w", err)
-	}
-	defer normed.Free()
-
-	normed, err = m.b.Multiply(normed, o.scalar(float32(cfg.RouteScale)), m.s)
-	if err != nil {
-		return nil, fmt.Errorf("moe weight scale: %w", err)
-	}
 	defer normed.Free()
 
 	if seqLen*k >= sortedMoEMinPairs {
@@ -369,6 +348,78 @@ func (m *Model) moe(mw *moeWeights, x tensor.Array) (tensor.Array, error) {
 	defer summed.Free()
 
 	return m.b.Reshape(summed, []int{shape[0], seqLen, hidden}, m.s)
+}
+
+// routeExperts selects each token's experts and routing weights: the
+// sigmoid scores, the selection bias, top-k, then normalization and the
+// route scale. It returns the [L, k] expert ids and their weights.
+func (m *Model) routeExperts(logits, gateBias tensor.Array, k int, routeScale float32) (tensor.Array, tensor.Array, error) {
+	idx, weights, err := m.fusedExpertRouting(logits, gateBias, k, routeScale)
+	if err == nil {
+		return idx, weights, nil
+	}
+	return m.routeOps(logits, gateBias, k, routeScale)
+}
+
+// routeOps is the router as separate ops, the parity reference for the
+// fused kernel and the path on backends without it.
+func (m *Model) routeOps(logits, gateBias tensor.Array, k int, routeScale float32) (tensor.Array, tensor.Array, error) {
+	scores, err := m.b.Sigmoid(logits, m.s)
+	if err != nil {
+		return nil, nil, fmt.Errorf("moe scores: %w", err)
+	}
+	defer scores.Free()
+
+	biased, err := m.b.Add(scores, gateBias, m.s)
+	if err != nil {
+		return nil, nil, fmt.Errorf("moe bias: %w", err)
+	}
+	defer biased.Free()
+
+	// The reference partitions -biased at k-1 and takes the first k. Its
+	// tie-breaking is part of the routing, so keep the exact form.
+	neg, err := m.b.Negative(biased, m.s)
+	if err != nil {
+		return nil, nil, fmt.Errorf("moe negate: %w", err)
+	}
+	defer neg.Free()
+
+	partitioned, err := m.b.ArgPartitionAxis(neg, k-1, -1, m.s)
+	if err != nil {
+		return nil, nil, fmt.Errorf("moe topk: %w", err)
+	}
+	defer partitioned.Free()
+
+	shape := logits.Shape()
+	idx, err := m.b.Slice(partitioned, []int{0, 0}, []int{shape[0], k}, []int{1, 1}, m.s)
+	if err != nil {
+		return nil, nil, fmt.Errorf("moe topk slice: %w", err)
+	}
+	defer idx.Free()
+
+	weights, err := m.b.TakeAlongAxis(scores, idx, 1, m.s)
+	if err != nil {
+		return nil, nil, fmt.Errorf("moe weight gather: %w", err)
+	}
+	defer weights.Free()
+
+	wsum, err := m.b.Sum(weights, []int{-1}, true, m.s)
+	if err != nil {
+		return nil, nil, fmt.Errorf("moe weight sum: %w", err)
+	}
+	defer wsum.Free()
+
+	normed, err := m.b.Divide(weights, wsum, m.s)
+	if err != nil {
+		return nil, nil, fmt.Errorf("moe weight norm: %w", err)
+	}
+	defer normed.Free()
+
+	normed, err = m.b.Multiply(normed, m.o.scalar(routeScale), m.s)
+	if err != nil {
+		return nil, nil, fmt.Errorf("moe weight scale: %w", err)
+	}
+	return m.b.RetainArray(idx), normed, nil
 }
 
 // sortedMoEMinPairs is the (token, expert) pair count from which the experts
@@ -511,9 +562,40 @@ func (m *Model) expertMLP(mw *moeWeights, x, idx tensor.Array, sorted bool) (ten
 	}
 	defer gateUp.Free()
 
-	// The checkpoint interleaves gate and up along the output axis: even
-	// columns are gate, odd are up. Split by reshaping to [..., inter, 2].
+	// The kernel takes the interleaved gate_up output directly. It returns
+	// [..., inter]; the op path returns [..., inter, 1], which the reshape
+	// below drops, so flatten both to [..., inter] here.
 	inter := m.cfg.IntermediateSize
+	var act tensor.Array
+	if act, err = m.fusedSwiglu(gateUp, float32(m.cfg.MLPGateSoftcap), float32(m.cfg.MLPUpSoftcap)); err != nil {
+		act, err = m.expertMLPOps(gateUp, inter)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("moe swiglu: %w", err)
+	}
+	defer act.Free()
+
+	// Drop the length-1 axis the split left behind: [..., inter, 1] -> [..., inter].
+	actShape := act.Shape()
+	if n := len(actShape); actShape[n-1] == 1 && n >= 2 && actShape[n-2] == inter {
+		act2, err := m.b.Reshape(act, actShape[:n-1], m.s)
+		if err != nil {
+			return nil, fmt.Errorf("moe act reshape: %w", err)
+		}
+		act.Free()
+		act = act2
+	}
+
+	down, err := m.gatherExpert(act, mw.down, idx, sorted)
+	if err != nil {
+		return nil, fmt.Errorf("moe down: %w", err)
+	}
+	return down, nil
+}
+
+// expertMLPOps is the SwiGLU as separate ops: split the interleaved gate_up
+// output into gate and up, then softcap each. Returns [..., inter, 1].
+func (m *Model) expertMLPOps(gateUp tensor.Array, inter int) (tensor.Array, error) {
 	guShape := gateUp.Shape()
 	reshaped, err := m.b.Reshape(gateUp, append(append([]int{}, guShape[:len(guShape)-1]...), inter, 2), m.s)
 	if err != nil {
@@ -530,25 +612,7 @@ func (m *Model) expertMLP(mw *moeWeights, x, idx tensor.Array, sorted bool) (ten
 	defer gatePart.Free()
 	defer upPart.Free()
 
-	act, err := m.softcappedSwiGLU(gatePart, upPart)
-	if err != nil {
-		return nil, fmt.Errorf("moe swiglu: %w", err)
-	}
-	defer act.Free()
-
-	// Drop the length-1 axis the split left behind: [..., inter, 1] -> [..., inter].
-	actShape := act.Shape()
-	act, err = m.b.Reshape(act, actShape[:len(actShape)-1], m.s)
-	if err != nil {
-		return nil, fmt.Errorf("moe act reshape: %w", err)
-	}
-	defer act.Free()
-
-	down, err := m.gatherExpert(act, mw.down, idx, sorted)
-	if err != nil {
-		return nil, fmt.Errorf("moe down: %w", err)
-	}
-	return down, nil
+	return m.softcappedSwiGLU(gatePart, upPart)
 }
 
 // gatherExpert dispatches each token to its selected experts.

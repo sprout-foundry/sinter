@@ -7,8 +7,9 @@ running Qwen and Gemma-class models fully on-device on Apple Silicon
 Extracted from sprout and auto-term so both (and future projects) share
 one engine instead of parallel forks. Auto-term's qwen2 architecture and
 its GGML portability fixes are merged in; sprout's newer archs (qwen3,
-qwen3.5 dense + MoE, gemma4, lfm2), MTP, prefix-cache, and delta-prefill
-work live here now.
+qwen3.5 dense + MoE, gemma4, lfm2, inkling2), MTP, prefix-cache, and
+delta-prefill work live here now. Inkling 2 Mini is MLX-only: its routed
+experts are NVFP4, which only the MLX backend dequantizes inside gather_qmm.
 
 ## Usage
 
@@ -44,7 +45,7 @@ Model catalog with RAM tiers and auto-selection lives in `llm/catalog`
 | `SINTER_GGML_CPU` | Force GGML to CPU device (testing on any platform) |
 | `SINTER_ALLOW_OVERWEIGHT` | Skip the RAM gate for power users |
 | `SINTER_PREFIX_CACHE_MAX` | Override prefix-cache slot sizing |
-| `SINTER_PIPELINE_DECODE` | Pipelined decode: default ON (GGML fixed; MLX parity bug still open). `=0` opts out |
+| `SINTER_PIPELINE_DECODE` | Pipelined decode: default ON (GGML fixed; MLX parity verified with mlx-c 0.8.0+). `=0` opts out |
 | `SINTER_LOCAL_DEBUG` / `SINTER_GEN_MEM` | Engine + generation memory debug logging |
 | `SINTER_COMPILED_DECODE`, `SINTER_MTP_*` | Experimental decode-path opt-ins (parity-tested, MLX only) |
 | `SINTER_GGML_BATCH=0` | Disable GGML batched eval (on by default; restores eager per-op eval) |

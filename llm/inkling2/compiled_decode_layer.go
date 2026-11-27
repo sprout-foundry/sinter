@@ -19,7 +19,7 @@ func (m *Model) compiledRunLayer(st *compiledState, lw *layerWeights, h, blocks,
 
 	blockResidual := h
 
-	normedResidual, err := o.unweightedRMSNorm(blockResidual, float32(cfg.RMSNormEPS))
+	normedResidual, err := o.unweightedRMSNorm(blockResidual, float32(cfg.RMSNormEPS), nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("block residual norm: %w", err)
 	}
@@ -72,31 +72,31 @@ func (m *Model) compiledRunLayer(st *compiledState, lw *layerWeights, h, blocks,
 		defer freeArr(vOwned)
 	}
 
-	attnOut, err := m.compiledAttention(st, lw, qIn, kIn, vIn, slot)
+	attnRes := blockResidual
+	if cfg.isBlockBoundary(lw.index) {
+		attnRes = nil
+	}
+	attnOut, err := m.compiledAttention(st, lw, qIn, kIn, vIn, attnRes, slot)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer attnOut.Free()
 
-	convOut := attnOut
-
-	residual := convOut
+	// The attention conv folds the residual add on non-boundary layers. A
+	// block boundary leaves the running residual alone and appends its
+	// pre-attention state as a snapshot instead, so there the attention
+	// output alone is the residual. Either way attnOut is the residual the
+	// MLP and the post-MLP conv add to.
+	residual := attnOut
 	var newBlocks tensor.Array
 	if cfg.isBlockBoundary(lw.index) {
 		if newBlocks, err = m.appendBlock(blocks, normedResidual); err != nil {
 			return nil, nil, err
 		}
 		blocks = newBlocks
-	} else {
-		sum, serr := m.b.Add(blockResidual, convOut, m.s)
-		if serr != nil {
-			return nil, nil, fmt.Errorf("residual add: %w", serr)
-		}
-		residual = sum
-		defer sum.Free()
 	}
 
-	mlpNorm, err := o.unweightedRMSNorm(residual, float32(cfg.RMSNormEPS))
+	mlpNorm, err := o.unweightedRMSNorm(residual, float32(cfg.RMSNormEPS), nil)
 	if err != nil {
 		return nil, nil, fmt.Errorf("mlp input norm: %w", err)
 	}
@@ -129,21 +129,27 @@ func (m *Model) compiledRunLayer(st *compiledState, lw *layerWeights, h, blocks,
 	}
 	defer mlpOut.Free()
 
-	// Post-MLP conv, then the residual add.
+	// The post-MLP conv adds the residual and emits the layer's output dtype.
 	mlpWindow := st.convs[slot][3]
-	mlpConv, newPostMLP, err := m.shortConv(mlpOut, lw.postMLPConv, mlpWindow, 1)
+	mlpConv, newPostMLP, err := m.convStepOut(mlpOut, lw.postMLPConv, mlpWindow, residual, lw.postMLPConv.Shape()[1], m.dtype, nil)
+	if err != nil {
+		if mlpConv, newPostMLP, err = m.shortConv(mlpOut, lw.postMLPConv, mlpWindow, 1, nil); err == nil {
+			var sum tensor.Array
+			if sum, err = m.b.Add(residual, mlpConv, m.s); err == nil {
+				mlpConv.Free()
+				mlpConv = sum
+			}
+		}
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("post_mlp_convolution: %w", err)
 	}
-	defer mlpConv.Free()
 	st.convs[slot][3] = newPostMLP
 
-	out, err := m.b.Add(residual, mlpConv, m.s)
-	if err != nil {
-		return nil, nil, fmt.Errorf("mlp residual add: %w", err)
-	}
-
-	if m.dtype != tensor.Float32 && out.Dtype() != m.dtype {
+	// mlpConv is the layer output unless it needed a cast; the cast frees
+	// it, otherwise the caller owns it.
+	out := mlpConv
+	if out.Dtype() != m.dtype {
 		cast, cerr := m.b.AsType(out, m.dtype, m.s)
 		out.Free()
 		if cerr != nil {
@@ -160,7 +166,7 @@ func (m *Model) compiledRunLayer(st *compiledState, lw *layerWeights, h, blocks,
 // the new row is scattered in with Where(arange(cap) == pos), attention runs
 // over the padded buffer under an additive mask, and the whole buffer is
 // returned as the updated state.
-func (m *Model) compiledAttention(st *compiledState, lw *layerWeights, qIn, kIn, vIn tensor.Array, slot int) (tensor.Array, error) {
+func (m *Model) compiledAttention(st *compiledState, lw *layerWeights, qIn, kIn, vIn, res tensor.Array, slot int) (tensor.Array, error) {
 	cfg := m.cfg
 	o := m.o
 	a := lw.attn
@@ -173,63 +179,76 @@ func (m *Model) compiledAttention(st *compiledState, lw *layerWeights, qIn, kIn,
 	q, k, v := in.q, in.k, in.v
 	kNormed, vNormed := in.kNormed, in.vNormed
 
-	q, err = m.scaleQ(q, a, lw, st.pos, 1)
+	var tau tensor.Array
+	if !lw.isLocal {
+		tau = st.tau
+	}
+	q, err = m.scaleQ(q, a, lw, st.pos, tau, 1, []int{1, a.numHeads, 1, a.headDim})
 	if err != nil {
 		return nil, err
 	}
 	defer q.Free()
 
 	w := &st.convs[slot]
-	k, newKVK, err := m.keyValueConv(k, a.kConv, kNormed, w[0], lw, 1)
+	k, newKVK, err := m.keyValueConv(k, a.kConv, kNormed, w[0], lw, 1, nil)
 	if err != nil {
 		return nil, fmt.Errorf("k_sconv: %w", err)
 	}
 	defer k.Free()
 	w[0] = newKVK
-	v, newKVV, err := m.keyValueConv(v, a.vConv, vNormed, w[1], lw, 1)
+	v, newKVV, err := m.keyValueConv(v, a.vConv, vNormed, w[1], lw, 1, nil)
 	if err != nil {
 		return nil, fmt.Errorf("v_sconv: %w", err)
 	}
 	defer v.Free()
 	w[1] = newKVV
 
-	q, err = toHeads(q, a.numHeads, a.headDim, m)
+	// The conv and clip kernels return the projections already split into
+	// heads in memory order: K is [1, 1, heads, headDim] L2-clipped per head
+	// into [1, heads, 1, headDim], V RMS-normalized the same way, and q
+	// comes back from scaleQ as [1, heads, 1, headDim].
+	kRows, err := flatToRows(k, a.numKVHeads, a.headDim, m)
 	if err != nil {
-		return nil, fmt.Errorf("q heads: %w", err)
+		return nil, fmt.Errorf("k rows: %w", err)
 	}
-	defer q.Free()
-	k, err = toHeads(k, a.numKVHeads, a.headDim, m)
+	defer kRows.Free()
+	vRows, err := flatToRows(v, a.numKVHeads, a.headDim, m)
 	if err != nil {
-		return nil, fmt.Errorf("k heads: %w", err)
+		return nil, fmt.Errorf("v rows: %w", err)
 	}
-	defer k.Free()
-	vHeads, err := toHeads(v, a.numKVHeads, a.headDim, m)
-	if err != nil {
-		return nil, fmt.Errorf("v heads: %w", err)
-	}
-	defer vHeads.Free()
-
-	k, err = o.l2Clip(k, float32(cfg.QKL2ClipThreshold))
+	defer vRows.Free()
+	kFlat, err := o.l2Clip(kRows, float32(cfg.QKL2ClipThreshold), nil)
 	if err != nil {
 		return nil, fmt.Errorf("k l2 clip: %w", err)
 	}
-	defer k.Free()
-	vNormed2, err := o.unweightedRMSNorm(vHeads, float32(cfg.RMSNormEPS))
+	defer kFlat.Free()
+	vFlat, err := o.unweightedRMSNorm(vRows, float32(cfg.RMSNormEPS), nil)
 	if err != nil {
 		return nil, fmt.Errorf("v norm: %w", err)
 	}
-	defer vNormed2.Free()
+	defer vFlat.Free()
+	kH, err := flatToHeads(kFlat, a.numKVHeads, a.headDim, m)
+	if err != nil {
+		return nil, fmt.Errorf("k heads: %w", err)
+	}
+	defer kH.Free()
+	vH, err := flatToHeads(vFlat, a.numKVHeads, a.headDim, m)
+	if err != nil {
+		return nil, fmt.Errorf("v heads: %w", err)
+	}
+	defer vH.Free()
+	k, v = kH, vH
 
 	// Scatter the new row into the fixed-capacity buffers.
-	at, band := st.writeAt, st.fullBand
+	at := st.writeAt
 	if lw.isLocal {
-		at, band = st.ringWriteAt, st.ringBand
+		at = st.ringWriteAt
 	}
 	kBuf, err := m.writeRow(st.kBufs[slot], k, at)
 	if err != nil {
 		return nil, fmt.Errorf("k scatter: %w", err)
 	}
-	vBuf, err := m.writeRow(st.vBufs[slot], vNormed2, at)
+	vBuf, err := m.writeRow(st.vBufs[slot], v, at)
 	if err != nil {
 		kBuf.Free()
 		return nil, fmt.Errorf("v scatter: %w", err)
@@ -237,49 +256,44 @@ func (m *Model) compiledAttention(st *compiledState, lw *layerWeights, qIn, kIn,
 	st.kBufs[slot] = kBuf
 	st.vBufs[slot] = vBuf
 
-	// Attention over the padded buffer under the causal + window mask.
-	bias, err := m.relativeBiasTensorPos(st, a, lw, in.rel)
+	// Attention over the padded buffer under the causal + window mask. The
+	// bias is returned with the band mask already added.
+	mask, err := m.relativeBiasTensorPos(st, a, lw, in.rel)
 	if err != nil {
 		kBuf.Free()
 		vBuf.Free()
 		return nil, fmt.Errorf("relative bias: %w", err)
 	}
-	defer bias.Free()
+	defer mask.Free()
 
+	// [1, 1, H] sinks and [1, H, 1, 1] are the same memory.
 	sinks, err := m.reshapeSinks(in.sink, a.numHeads, 1)
 	if err != nil {
 		return nil, err
 	}
 	defer sinks.Free()
-
-	mask, err := m.b.Add(bias, band, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("attention mask: %w", err)
-	}
-	defer mask.Free()
 	ctx, err := m.attend(q, kBuf, vBuf, mask, sinks)
 	if err != nil {
 		return nil, fmt.Errorf("attend: %w", err)
 	}
 	defer ctx.Free()
 
-	merged, err := m.b.TransposeAxes(ctx, []int{0, 2, 1, 3}, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("attn transpose: %w", err)
-	}
-	defer merged.Free()
-	merged, err = m.b.Reshape(merged, []int{1, 1, a.numHeads * a.headDim}, m.s)
+	// [1, H, 1, D] -> [1, 1, H*D] without a transpose: same memory.
+	merged, err := m.b.Reshape(ctx, []int{1, 1, a.numHeads * a.headDim}, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("attn reshape: %w", err)
 	}
 	defer merged.Free()
 
-	gate, err := m.b.Sigmoid(in.gate, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("gate sigmoid: %w", err)
+	// The gate uses the backend's own sigmoid so the result rounds exactly
+	// like the eager path's; a fused fp32 sigmoid drifted enough from it to
+	// flip near-tied tokens.
+	sigm, serr := m.b.Sigmoid(in.gate, m.s)
+	if serr != nil {
+		return nil, fmt.Errorf("gate sigmoid: %w", serr)
 	}
-	defer gate.Free()
-	gated, err := m.b.Multiply(merged, gate, m.s)
+	defer sigm.Free()
+	gated, err := m.b.Multiply(merged, sigm, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("gate multiply: %w", err)
 	}
@@ -291,7 +305,18 @@ func (m *Model) compiledAttention(st *compiledState, lw *layerWeights, qIn, kIn,
 	}
 	defer out.Free()
 
-	postAttn, postAttnState, err := m.shortConv(out, lw.postAttnConv, w[2], 1)
+	// With a residual the conv output already carries the layer's residual
+	// add; without one (a block boundary) it is the plain conv.
+	postAttn, postAttnState, err := m.convStep(out, lw.postAttnConv, w[2], res, lw.postAttnConv.Shape()[1], nil)
+	if err != nil {
+		if postAttn, postAttnState, err = m.shortConv(out, lw.postAttnConv, w[2], 1, nil); err == nil && res != nil {
+			var sum tensor.Array
+			if sum, err = m.b.Add(res, postAttn, m.s); err == nil {
+				postAttn.Free()
+				postAttn = sum
+			}
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("post_attention_convolution: %w", err)
 	}
@@ -354,25 +379,15 @@ func (m *Model) relativeBiasTensorPos(st *compiledState, a *attnWeights, lw *lay
 	}
 	defer rel.Free()
 
-	rel, err = m.b.Multiply(rel, a.relScale, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("rel scale: %w", err)
+	if lw.isLocal {
+		rel, err = o.l2ClipScaled(rel, a.relScale, float32(cfg.RelL2ClipThreshold), nil)
+	} else {
+		rel, err = o.l2ClipScaledTau(rel, a.relScale, st.tau, float32(cfg.RelL2ClipThreshold), nil)
 	}
-	defer rel.Free()
-
-	rel, err = o.l2Clip(rel, float32(cfg.RelL2ClipThreshold))
 	if err != nil {
 		return nil, fmt.Errorf("rel l2 clip: %w", err)
 	}
 	defer rel.Free()
-
-	if !lw.isLocal {
-		rel, err = o.logScale(rel, st.pos, cfg.LogScalingAlpha, cfg.LogScalingNFloor)
-		if err != nil {
-			return nil, fmt.Errorf("rel log scale: %w", err)
-		}
-		defer rel.Free()
-	}
 
 	logits, err := m.b.MatMul(rel, a.relProj, m.s)
 	if err != nil {
@@ -380,27 +395,57 @@ func (m *Model) relativeBiasTensorPos(st *compiledState, a *attnWeights, lw *lay
 	}
 	defer logits.Free()
 
-	logits, err = m.b.TransposeAxes(logits, []int{0, 2, 1, 3}, m.s)
+	// [1, 1, H, R] and [1, H, 1, R] are the same memory, so this is a
+	// reshape rather than a transpose.
+	logits, err = m.b.Reshape(logits, []int{1, a.numHeads, 1, logits.Shape()[len(logits.Shape())-1]}, m.s)
 	if err != nil {
-		return nil, fmt.Errorf("rel transpose: %w", err)
+		return nil, fmt.Errorf("rel reshape: %w", err)
 	}
 	defer logits.Free()
 
 	// A ring slot's distance is always inside the bias bank; a full slot's
-	// may not be, and those keys get no bias.
+	// may not be, and those keys get no bias. The returned mask is the bias
+	// with the band mask added: the gather kernel folds it in, the op form
+	// adds it after.
+	band := st.fullBand
+	idx, inRange := st.distIdx, st.distMask
 	if lw.isLocal {
-		return m.b.TakeAlongAxis(logits, st.ringDistIdx, 3, m.s)
+		band = st.ringBand
+		idx, inRange = st.ringDistIdx, st.ringOnes
 	}
-	gathered, err := m.b.TakeAlongAxis(logits, st.distIdx, 3, m.s)
+	if mask, err := m.biasGather(logits, idx, inRange, band); err == nil {
+		return mask, nil
+	}
+	gathered, err := m.b.TakeAlongAxis(logits, idx, 3, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("distance gather: %w", err)
 	}
 	defer gathered.Free()
-	return m.b.Multiply(gathered, st.distMask, m.s)
+	if !lw.isLocal {
+		zeroed, zerr := m.b.Multiply(gathered, inRange, m.s)
+		if zerr != nil {
+			return nil, zerr
+		}
+		gathered.Free()
+		gathered = zeroed
+	}
+	return m.b.Add(gathered, band, m.s)
 }
 
 // writeRow writes a [1, heads, 1, dim] row into a K/V buffer at the sequence
 // offset held in at. Only the row is written; the buffer is not rewritten.
 func (m *Model) writeRow(buf, row, at tensor.Array) (tensor.Array, error) {
 	return mlx.SliceUpdateDynamic(buf.(*mlx.Array), row.(*mlx.Array), at.(*mlx.Array), []int{2}, m.s.(*mlx.Stream))
+}
+
+// flatToHeads reshapes a [1, 1, heads*headDim] projection to
+// [1, heads, 1, headDim], which is the same memory order.
+func flatToHeads(x tensor.Array, heads, headDim int, m *Model) (tensor.Array, error) {
+	return m.b.Reshape(x, []int{1, heads, 1, headDim}, m.s)
+}
+
+// flatToRows reshapes a [1, 1, heads*headDim] projection to
+// [1, 1, heads, headDim], so a row kernel sees one head per row.
+func flatToRows(x tensor.Array, heads, headDim int, m *Model) (tensor.Array, error) {
+	return m.b.Reshape(x, []int{1, 1, heads, headDim}, m.s)
 }

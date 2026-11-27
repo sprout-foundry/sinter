@@ -69,6 +69,10 @@ type textConfig struct {
 	UseGateBias      bool    `json:"use_gate_bias"`
 
 	LoopConfig loopConfig `json:"loop_config"`
+
+	// Vision is the tower's slice of the config; nil on text-only
+	// checkpoints.
+	Vision *visionConfig
 }
 
 // loopConfig describes the repeated core: layers [core_start, core_end) run
@@ -98,6 +102,28 @@ type hfConfig struct {
 	EOSTokenID    json.RawMessage `json:"eos_token_id"`
 	Quantization  *quantConfig    `json:"quantization"`
 	TextConfig    *textConfig     `json:"text_config"`
+	VisionConfig  *visionConfig   `json:"vision_config"`
+}
+
+// visionConfig is the vision tower's slice of config.json (the reference's
+// VisionArgs).
+type visionConfig struct {
+	// ImageTokenID is the placeholder token the processor writes for each
+	// image token; the checkpoint's config omits it, so it defaults to the
+	// reference's 200054.
+	ImageTokenID        int     `json:"image_token_id"`
+	HiddenSize          int     `json:"hidden_size"`
+	NumLayers           int     `json:"num_hidden_layers"`
+	NumHeads            int     `json:"num_attention_heads"`
+	NumChannels         int     `json:"num_channels"`
+	PatchSize           int     `json:"native_patch_size"`
+	MergeSize           int     `json:"adapter_merge_size"`
+	PosembGridSize      int     `json:"posemb_grid_size"`
+	ProjectionHiddenDim int     `json:"projection_hidden_dim"`
+	ProjectorBias       bool    `json:"projector_bias"`
+	MLPRatio            float64 `json:"mlp_ratio"`
+	LayerNormEps        float64 `json:"layer_norm_eps"`
+	RopeTheta           float64 `json:"rope_theta"`
 }
 
 // Config is the resolved configuration the forward pass reads.
@@ -145,6 +171,16 @@ func LoadConfig(path string) (*Config, error) {
 		Quantization: raw.Quantization,
 		EOSTokenID:   eosTokenID(raw.EOSTokenID),
 		WeightPrefix: "model.language_model.",
+	}
+
+	cfg.Vision = raw.VisionConfig
+	if cfg.Vision != nil {
+		if cfg.Vision.ImageTokenID == 0 {
+			cfg.Vision.ImageTokenID = 200054
+		}
+		if cfg.Vision.NumChannels == 0 {
+			cfg.Vision.NumChannels = 3
+		}
 	}
 
 	if cfg.HeadDim == 0 {

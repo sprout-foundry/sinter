@@ -13,10 +13,10 @@ import (
 func TestFilterTokenZeroCollidesWithPad(t *testing.T) {
 	tok := &Tokenizer{
 		specialTokens: map[string]int{
-			"<pad>":    0,
-			"<eos>":    1,
-			"<bos>":    2,
-			"<turn|>":  3,
+			"<pad>":     0,
+			"<eos>":     1,
+			"<bos>":     2,
+			"<turn|>":   3,
 			"<|think|>": 98,
 		},
 	}

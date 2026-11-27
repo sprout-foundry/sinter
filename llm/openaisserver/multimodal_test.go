@@ -48,8 +48,8 @@ func TestMessageContentStringAndParts(t *testing.T) {
 	if len(multi.Content.Images) != 1 {
 		t.Fatalf("expected 1 image, got %d", len(multi.Content.Images))
 	}
-	got := multi.Content.renderText()
-	want := "before " + imageMarker + " after"
+	got := multi.Content.renderText("<|vision_start|><|image_pad|><|vision_end|>")
+	want := "before " + qwenImageMarker + " after"
 	if got != want {
 		t.Errorf("rendered %q, want %q", got, want)
 	}
@@ -69,7 +69,7 @@ func TestMessageContentRejectsUnknownPart(t *testing.T) {
 // TestDecodeDataURLRejectsNonDataURL checks that remote URLs are refused: the
 // server must not become a proxy for arbitrary network fetches.
 func TestDecodeDataURLRejectsNonDataURL(t *testing.T) {
-	if _, err := decodeDataURL("https://example.com/cat.png", vision.DefaultConfig()); err == nil {
+	if _, err := decodeDataURL("https://example.com/cat.png", vision.DefaultConfig(), qwenPreprocess); err == nil {
 		t.Fatal("expected an error for an http URL")
 	}
 }
@@ -78,7 +78,7 @@ func TestDecodeDataURLRejectsNonDataURL(t *testing.T) {
 // the image is decoded, and that the error mentions the limit.
 func TestDecodeDataURLEnforcesSizeLimit(t *testing.T) {
 	oversized := "data:image/png;base64," + strings.Repeat("A", MaxImageBytes*4/3+16)
-	_, err := decodeDataURL(oversized, vision.DefaultConfig())
+	_, err := decodeDataURL(oversized, vision.DefaultConfig(), qwenPreprocess)
 	if err == nil {
 		t.Fatal("expected an error for an oversized image")
 	}
@@ -91,7 +91,7 @@ func TestDecodeDataURLEnforcesSizeLimit(t *testing.T) {
 // preprocessed with a sane patch grid.
 func TestDecodeDataURLRoundTrip(t *testing.T) {
 	url := pngDataURL(t, 96, 96)
-	px, err := decodeDataURL(url, vision.DefaultConfig())
+	px, err := decodeDataURL(url, vision.DefaultConfig(), qwenPreprocess)
 	if err != nil {
 		t.Fatalf("decodeDataURL: %v", err)
 	}
@@ -165,4 +165,10 @@ func TestDecodeRequestImagesNoneIsNil(t *testing.T) {
 	if got != nil {
 		t.Fatalf("expected nil images, got %d", len(got))
 	}
+}
+
+// qwenPreprocess is the test's default preprocessing pipeline for
+// decodeDataURL: the Qwen one with no token cap.
+func qwenPreprocess(img *vision.Image, _ int) (*vision.Pixels, error) {
+	return vision.Preprocess(img, vision.DefaultConfig())
 }

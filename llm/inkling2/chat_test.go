@@ -19,8 +19,11 @@ func TestChatFormat(t *testing.T) {
 		t.Fatalf("LoadTokenizer: %v", err)
 	}
 
+	// The reference template prepends the thinking-effort system message
+	// (default 0.9) before the first non-system turn.
 	got := tok.FormatChat([]llm.ChatMessage{{Role: "user", Content: "Hi"}})
-	want := "<|message_user|><|content_text|>Hi<|end_message|>" +
+	want := "<|message_system|><|content_text|>Thinking effort level: 0.9<|end_message|>" +
+		"<|message_user|><|content_text|>Hi<|end_message|>" +
 		"<|message_model|><|content_thinking|>"
 	if got != want {
 		t.Errorf("FormatChat = %q, want %q", got, want)
@@ -36,7 +39,8 @@ func TestChatFormat(t *testing.T) {
 	for _, frag := range []string{
 		"<|message_system|><|content_text|>terse<|end_message|>",
 		"<|message_user|><|content_text|>Hi<|end_message|>",
-		"<|message_model|><|content_text|>Hello<|end_message|>",
+		"<|message_model|><|content_text|>Hello<|end_message|>" +
+			"<|content_model_end_sampling|>",
 	} {
 		if !strings.Contains(got, frag) {
 			t.Errorf("FormatChat missing %q in %q", frag, got)
