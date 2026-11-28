@@ -68,6 +68,17 @@ type Model struct {
 	// only for the duration of ForwardPrefillImages.
 	imgFeatures tensor.Array
 	imgSpans    []llm.ImageInput
+
+	// dspark is the bundled DSpark speculative drafter, when the
+	// checkpoint directory carries mtp.safetensors. Nil otherwise.
+	dspark *dsparkHead
+	// tap, when non-nil, records hidden states at the DSpark tap visits
+	// during a decoder pass. Set only for the duration of a speculative
+	// forward.
+	tap *dsparkTapState
+	// dsparkSeed holds the prompt token ids so the drafter context can be
+	// seeded on the first speculative round.
+	dsparkSeed []int
 }
 
 // New builds the architecture from the engine's model config. Inkling's
@@ -176,6 +187,9 @@ func (m *Model) Config() llm.ModelConfig {
 func (m *Model) SetStream(s tensor.Stream) {
 	m.s = s
 	m.o.s = s
+	if m.dspark != nil {
+		m.dspark.setStream(s)
+	}
 }
 
 // LastHidden returns the [1,1,H] hidden state recorded at the last
@@ -273,10 +287,27 @@ func (m *Model) InitWeights(path string, s tensor.Stream) error {
 		}
 		m.vision = v
 	}
+
+	// The bundled DSpark drafter is optional; its absence is not an error.
+	if d, err := loadDSparkHead(path, m.b, s, func(x tensor.Array) (tensor.Array, error) {
+		return m.logitsW.Logits(x, m.b, s)
+	}); err != nil {
+		return err
+	} else if d != nil {
+		d.cap = float32(m.cfg.FinalLogitSoftcapping)
+		if m.dspark != nil {
+			m.dspark.free()
+		}
+		m.dspark = d
+	}
 	return nil
 }
 
 func (m *Model) FreeWeights() {
+	if m.dspark != nil {
+		m.dspark.free()
+		m.dspark = nil
+	}
 	if m.w != nil {
 		m.w.free()
 		m.w = nil

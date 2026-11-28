@@ -110,6 +110,16 @@ type PipelinedGreedyArchitecture interface {
 	ForwardDecodeArgmaxArray(tokenArr tensor.Array, pos int, cache *KVCache) (tensor.Array, error)
 }
 
+// SpecPromptArchitecture is an optional hook for architectures whose
+// speculative drafter must see the prompt (Inkling 2's DSpark head attends
+// to the target's hidden states over committed tokens, so its context has
+// to be seeded from the prompt before the first speculative round).
+// Generate calls it once with the prompt ids the cache holds, before
+// decode starts.
+type SpecPromptArchitecture interface {
+	SetSpecPrompt(ids []int)
+}
+
 // MTPArchitecture is an optional refinement implemented by architectures
 // with a multi-token prediction head (e.g. raw Qwen3.5 HF exports carry
 // mtp.* tensors; mlx-community conversions strip them). It enables

@@ -971,6 +971,11 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 	imagePrompt := m.posDelta != 0
 	mtpArch, mtpOK := m.arch.(MTPArchitecture)
 	useMTP := !imagePrompt && useGPUArgmax && mtpOK && mtpArch.MTPAvailable() && genCfg.MaxMTPDrafts > 0 && genCfg.MaxTokens > 1
+	if useMTP {
+		if sp, ok := m.arch.(SpecPromptArchitecture); ok {
+			sp.SetSpecPrompt(tokenIDs)
+		}
+	}
 	// Pipelined single-token decode (see PipelinedGreedyArchitecture) takes
 	// priority over prompt-lookup: both are decode-loop-level throughput
 	// strategies, and combining them would mean materializing tokens

@@ -198,6 +198,7 @@ func (m *Model) runDecoder(h, blocks, pos tensor.Array, seqLen, startPos int, ca
 
 	// Pre-loop layers.
 	for i := 0; i < cfg.CoreStart; i++ {
+		m.recordTap(i, h)
 		next, nb, lerr := m.runLayer(m.w.layers[i], h, blocks, nil, pos, seqLen, startPos, cache, i)
 		if lerr != nil {
 			return nil, nil, fmt.Errorf("inkling2: layer %d: %w", i, lerr)
@@ -250,6 +251,7 @@ func (m *Model) runDecoder(h, blocks, pos tensor.Array, seqLen, startPos int, ca
 				}
 			}
 			slot := cfg.CoreStart + pass*coreLen + k
+			m.recordTap(slot, h)
 			next, newBlocks, lerr := m.runLayer(m.w.layers[layer], h, blocks, messages, pos, seqLen, startPos, cache, slot)
 			freeArr(messages)
 			if lerr != nil {
@@ -289,6 +291,7 @@ func (m *Model) runDecoder(h, blocks, pos tensor.Array, seqLen, startPos int, ca
 	postBase := cfg.CoreStart + cfg.NumPasses*(cfg.CoreEnd-cfg.CoreStart)
 	for i := cfg.CoreEnd; i < cfg.NumHiddenLayers; i++ {
 		slot := postBase + i - cfg.CoreEnd
+		m.recordTap(slot, h)
 		next, nb, lerr := m.runLayer(m.w.layers[i], h, blocks, nil, pos, seqLen, startPos, cache, slot)
 		if lerr != nil {
 			return nil, nil, fmt.Errorf("inkling2: layer %d: %w", i, lerr)
