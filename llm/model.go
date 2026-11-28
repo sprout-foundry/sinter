@@ -649,6 +649,23 @@ func (m *Model) generateLocked(ctx context.Context, prompt string, genCfg Genera
 	return m.generateLockedParts(ctx, prompt, nil, genCfg, onToken)
 }
 
+// scalarTokenReader is implemented by backends that can read a size-1 int64
+// array without queuing a reshape op. On a pending array that reshape lands in
+// a fresh command buffer, so the read then waits behind every buffer committed
+// since — including the next decode step's.
+type scalarTokenReader interface {
+	Int64Scalar() (int64, error)
+}
+
+// readToken reads a single-token array, preferring the reshape-free path.
+func readToken(a tensor.Array) ([]int64, error) {
+	if r, ok := a.(scalarTokenReader); ok {
+		v, err := r.Int64Scalar()
+		return []int64{v}, err
+	}
+	return a.Int64Data()
+}
+
 func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []ImagePart, genCfg GenerateConfig, onToken func(tokenID int)) error {
 	tokenIDs := m.tokenizer.Encode(prompt)
 	if len(tokenIDs) == 0 {
@@ -1149,7 +1166,7 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 				pos++
 			}
 
-			data, err := pending.Int64Data()
+			data, err := readToken(pending)
 			pending.Free()
 			if err != nil {
 				if next != nil {
@@ -1233,7 +1250,7 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 			buildElapsed := time.Since(stepStart)
 
 			readStart := time.Now()
-			data, err := pending.Int64Data()
+			data, err := readToken(pending)
 			readElapsed := time.Since(readStart)
 			pending.Free()
 			if os.Getenv("SINTER_LOCAL_DEBUG") == "1" {

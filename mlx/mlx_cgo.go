@@ -48,6 +48,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"os"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -86,6 +87,22 @@ func mlxGoErrorHandler(msg *C.char, data unsafe.Pointer) {
 
 func init() {
 	C.mlx_set_error_handler((C.mlx_error_handler_func)(C.mlx_go_error_handler_shim), nil, nil)
+	setDefaultBufferLimits()
+}
+
+// setDefaultBufferLimits widens MLX's command-buffer flush thresholds unless
+// the caller set them. The stock per-arch defaults (40-50 ops / 40-50 MB) flush
+// a decode step's 340 MB expert bank into ~130 command buffers, each paying a
+// ~33 µs GPU idle gap; 400 ops / unbounded MB gives 8 per step. MLX reads the
+// variables once, when the Metal device is first created, so this must run
+// before any GPU work.
+func setDefaultBufferLimits() {
+	if os.Getenv("MLX_MAX_OPS_PER_BUFFER") == "" {
+		os.Setenv("MLX_MAX_OPS_PER_BUFFER", "400")
+	}
+	if os.Getenv("MLX_MAX_MB_PER_BUFFER") == "" {
+		os.Setenv("MLX_MAX_MB_PER_BUFFER", "100000")
+	}
 }
 
 func lastMLXError() string {
@@ -537,6 +554,27 @@ func (a *Array) Int64Data() ([]int64, error) {
 	backed := unsafe.Slice((*int64)(unsafe.Pointer(ptr)), n)
 	copy(out, backed)
 	return out, nil
+}
+
+// Int64Scalar returns the single element of a size-1 int64 array. Unlike
+// Int64Data it queues nothing: on a pending array it waits only for that
+// array's own event, whereas Int64Data's reshape lands in a fresh command
+// buffer that executes after everything already committed to the stream.
+func (a *Array) Int64Scalar() (int64, error) {
+	if got := a.Dtype(); got != Int64 {
+		return 0, fmt.Errorf("mlx: Int64Scalar on %v array", got)
+	}
+	if n := a.Size(); n != 1 {
+		return 0, fmt.Errorf("mlx: Int64Scalar on array of size %d", n)
+	}
+	if err := a.Eval(); err != nil {
+		return 0, err
+	}
+	ptr := C.mlx_array_data_int64(a.cHandle())
+	if ptr == nil {
+		return 0, errors.New("mlx: data pointer is null (eval failed?)")
+	}
+	return int64(*ptr), nil
 }
 
 // Uint32Data returns the array's data as a uint32 slice, evaluating first.

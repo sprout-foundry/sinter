@@ -78,6 +78,9 @@ func (a *Array) RawBytes() ([]byte, error) { return nil, errUnavailable }
 // Int64Data always returns errUnavailable on stub builds.
 func (a *Array) Int64Data() ([]int64, error) { return nil, errUnavailable }
 
+// Int64Scalar always returns errUnavailable on stub builds.
+func (a *Array) Int64Scalar() (int64, error) { return 0, errUnavailable }
+
 // Size returns 0 on stub builds.
 func (a *Array) Size() int { return 0 }
 
