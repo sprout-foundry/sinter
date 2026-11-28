@@ -449,6 +449,14 @@ mlx_stream mlx_stream_new_device(mlx_device dev) {
   if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return (mlx_stream){0}; }
   return mlx_dispatch.mlx_stream_new_device(dev);
 }
+const char* mlx_string_data(mlx_string str) {
+  if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return NULL; }
+  return mlx_dispatch.mlx_string_data(str);
+}
+int mlx_string_free(mlx_string str) {
+  if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return 1; }
+  return mlx_dispatch.mlx_string_free(str);
+}
 int mlx_subtract(mlx_array* res, const mlx_array a, const mlx_array b, const mlx_stream s) {
   if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return 1; }
   return mlx_dispatch.mlx_subtract(res, a, b, s);
@@ -516,6 +524,10 @@ mlx_vector_string mlx_vector_string_new(void) {
 mlx_vector_string mlx_vector_string_new_data(const char** data, size_t size) {
   if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return (mlx_vector_string){0}; }
   return mlx_dispatch.mlx_vector_string_new_data(data, size);
+}
+int mlx_version(mlx_string* str_) {
+  if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return 1; }
+  return mlx_dispatch.mlx_version(str_);
 }
 int mlx_where(mlx_array* res, const mlx_array condition, const mlx_array x, const mlx_array y, const mlx_stream s) {
   if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return 1; }

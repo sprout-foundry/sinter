@@ -51,6 +51,9 @@ const (
 // Always false in this stub (non-cgo or non-Apple build).
 func Available() bool { return false }
 
+// Version returns "" on stub builds.
+func Version() string { return "" }
+
 // Array is a non-functional placeholder on platforms without MLX.
 type Array struct{}
 

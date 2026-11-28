@@ -231,6 +231,10 @@ int mlx_shim_resolve_dispatch(void* handle, mlx_shim_dispatch_t* d) {
   if (!p) return 0; d->mlx_stream_get_device = (int (*)(mlx_device* dev, mlx_stream stream))p;
   p = dlsym(handle, "mlx_stream_new_device");
   if (!p) return 0; d->mlx_stream_new_device = (mlx_stream (*)(mlx_device dev))p;
+  p = dlsym(handle, "mlx_string_data");
+  if (!p) return 0; d->mlx_string_data = (const char* (*)(mlx_string str))p;
+  p = dlsym(handle, "mlx_string_free");
+  if (!p) return 0; d->mlx_string_free = (int (*)(mlx_string str))p;
   p = dlsym(handle, "mlx_subtract");
   if (!p) return 0; d->mlx_subtract = (int (*)(mlx_array* res, const mlx_array a, const mlx_array b, const mlx_stream s))p;
   p = dlsym(handle, "mlx_sum_axes");
@@ -265,6 +269,8 @@ int mlx_shim_resolve_dispatch(void* handle, mlx_shim_dispatch_t* d) {
   if (!p) return 0; d->mlx_vector_string_new = (mlx_vector_string (*)(void))p;
   p = dlsym(handle, "mlx_vector_string_new_data");
   if (!p) return 0; d->mlx_vector_string_new_data = (mlx_vector_string (*)(const char** data, size_t size))p;
+  p = dlsym(handle, "mlx_version");
+  if (!p) return 0; d->mlx_version = (int (*)(mlx_string* str_))p;
   p = dlsym(handle, "mlx_where");
   if (!p) return 0; d->mlx_where = (int (*)(mlx_array* res, const mlx_array condition, const mlx_array x, const mlx_array y, const mlx_stream s))p;
   p = dlsym(handle, "mlx_zeros");

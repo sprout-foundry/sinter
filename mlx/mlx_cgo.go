@@ -37,11 +37,16 @@ package mlx
 #include <mlx/c/error.h>
 #include <mlx/c/ops.h>
 #include <mlx/c/stream.h>
+#include <mlx/c/string.h>
 #include <mlx/c/transforms.h>
 #include <mlx/c/vector.h>
+#include <mlx/c/version.h>
 
 // Defined in mlx_error_shim.c; forwards to the exported Go error handler.
 void mlx_go_error_handler_shim(const char* msg, void* data);
+
+// Defined in mlx_shim.c; true once the MLX library is loaded.
+int mlx_shim_ready(void);
 */
 import "C"
 
@@ -176,6 +181,21 @@ func probeGPU() bool {
 // Available reports whether an Apple Silicon GPU is present and usable.
 // False on non-Apple/non-cgo builds (the stub) and on Macs with no GPU.
 func Available() bool { return gpuAvailable }
+
+// Version returns the version string of the loaded MLX library, or "" when
+// the library is not loaded.
+func Version() string {
+	if C.mlx_shim_ready() == 0 {
+		return ""
+	}
+	var str C.mlx_string
+	if C.mlx_version(&str) != 0 || str.ctx == nil {
+		return ""
+	}
+	v := C.GoString(C.mlx_string_data(str))
+	C.mlx_string_free(str)
+	return v
+}
 
 // Array wraps an mlx_array handle. MLX arrays are lazy: op functions build a
 // graph and return immediately, and evaluation happens on the next eval or
