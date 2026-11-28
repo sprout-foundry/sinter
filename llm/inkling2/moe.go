@@ -615,14 +615,52 @@ func (m *Model) expertMLPOps(gateUp tensor.Array, inter int) (tensor.Array, erro
 	return m.softcappedSwiGLU(gatePart, upPart)
 }
 
-// gatherExpert dispatches each token to its selected experts.
+// gatherExpert dispatches each token to its selected experts. One token's
+// NVFP4 matvec goes through the fused kernel, which is faster than MLX's
+// gather_qmv at these shapes; everything else is MLX.
 func (m *Model) gatherExpert(x tensor.Array, e *expertWeight, idx tensor.Array, sorted bool) (tensor.Array, error) {
+	if out := m.fusedGatherExpert(x, e, idx); out != nil {
+		return out, nil
+	}
 	out, err := m.b.GatherQuantizedMatMul(x, e.packed, e.scales, nil, e.globalSc, nil, idx,
 		true, e.groupSize, e.bits, e.mode, sorted, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("gather_qmm: %w", err)
 	}
 	return out, nil
+}
+
+// fusedGatherExpert is the one-token NVFP4 path of gatherExpert, or nil
+// when the inputs do not fit it. x is flattened to [xrows, K] with one row
+// per pair or one row for all pairs, idx to [P].
+func (m *Model) fusedGatherExpert(x tensor.Array, e *expertWeight, idx tensor.Array) tensor.Array {
+	if noFusedExpert || e.mode != "nvfp4" || e.bits != 4 || e.groupSize != 16 || e.globalSc == nil {
+		return nil
+	}
+	K := e.packed.Shape()[2] * 8
+	xs, is := x.Shape(), idx.Shape()
+	if xs[len(xs)-1] != K || len(is) != 2 || is[0] != 1 {
+		return nil
+	}
+	P := is[1]
+	xrows := 1
+	for _, d := range xs[:len(xs)-1] {
+		xrows *= d
+	}
+	if xrows != 1 && xrows != P {
+		return nil
+	}
+	xf, err := m.b.Reshape(x, []int{xrows, K}, m.s)
+	if err != nil {
+		return nil
+	}
+	defer xf.Free()
+	pairs, err := m.b.Reshape(idx, []int{P}, m.s)
+	if err != nil {
+		return nil
+	}
+	defer pairs.Free()
+	return m.fusedNvfp4GatherMatVec(xf, e.packed, e.scales, e.globalSc, pairs, e.groupSize, e.bits, e.mode)
 }
 
 // softcappedSwiGLU computes softcap(gate)*sigmoid(gate)*softcap(up), where
