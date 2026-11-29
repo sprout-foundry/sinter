@@ -222,7 +222,9 @@ func (m *Model) scaleQ(q tensor.Array, a *attnWeights, lw *layerWeights, pos, ta
 	// with outShape the flat q goes in as is; the op-by-op eager path needs
 	// the per-head view.
 	qIn := q
-	if outShape == nil {
+	if outShape == nil || seqLen > 1 {
+		// The op form needs the per-head view; the kernel's heads-major
+		// output for several rows is derived from it too.
 		qh, rerr := m.b.Reshape(q, []int{shape[0], shape[1], heads, headDim}, m.s)
 		if rerr != nil {
 			return nil, fmt.Errorf("q reshape: %w", rerr)
@@ -276,6 +278,31 @@ func (m *Model) keyValueConv(x tensor.Array, c *shortConvWeights, dynamicIn, sta
 		return m.shortConv(x, c.static, state, seqLen, outShape)
 	}
 	return m.dynamicConv(x, c, dynamicIn, state, lw, seqLen, outShape)
+}
+
+// keyValueConvRows is keyValueConv for the compiled step's few query rows
+// (see shortConvRows).
+func (m *Model) keyValueConvRows(x tensor.Array, c *shortConvWeights, dynamicIn, state tensor.Array, lw *layerWeights, rows int, outShape []int) (tensor.Array, tensor.Array, error) {
+	if rows == 1 {
+		return m.keyValueConv(x, c, dynamicIn, state, lw, 1, outShape)
+	}
+	if c.dynamicProj == nil {
+		return m.shortConvRows(x, c.static, state, rows, outShape)
+	}
+	if rows >= 1 && rows <= 8 {
+		var dyn tensor.Array
+		var err error
+		dyn, err = c.dynamicProj.Forward(dynamicIn, m.b, m.s)
+		if err != nil {
+			return nil, nil, fmt.Errorf("dynamic conv proj: %w", err)
+		}
+		defer dyn.Free()
+		numHeads := lw.attn.numKVHeads
+		if out, next, kerr := m.dynConvStep(x, c.static, dyn, state, c.static.Shape()[0], numHeads, outShape); kerr == nil {
+			return out, next, nil
+		}
+	}
+	return m.dynamicConv(x, c, dynamicIn, state, lw, rows, outShape)
 }
 
 // depthwiseConv applies a [channels, kernel, 1] causal depthwise conv and
@@ -798,6 +825,25 @@ func (m *Model) projectInputs(lw *layerWeights, qIn, kIn, vIn tensor.Array) (*at
 			return nil, fmt.Errorf("input projection split: %w", err)
 		}
 		lo = a.inSplit[i]
+	}
+	// The fused kernels index their inputs as packed rows. One row is
+	// packed wherever the slice starts; several rows of a column slice are
+	// strided, so the pieces that feed a kernel are copied. Gate and sink
+	// only meet backend ops, which honour strides.
+	if shape[1] > 1 {
+		kernelFed := []int{0, 2}
+		if shared {
+			kernelFed = append(kernelFed, 4, 5)
+		}
+		for _, i := range kernelFed {
+			cp, cerr := m.o.packed(*outs[i])
+			if cerr != nil {
+				p.free()
+				return nil, fmt.Errorf("input projection copy: %w", cerr)
+			}
+			(*outs[i]).Free()
+			*outs[i] = cp
+		}
 	}
 	if shared {
 		p.kNormed = m.b.RetainArray(qNormed)

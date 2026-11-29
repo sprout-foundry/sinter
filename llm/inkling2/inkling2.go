@@ -52,6 +52,7 @@ type Model struct {
 	// cd is the compiled decode closure, live only for the duration of a
 	// generation. Nil outside compiled decode.
 	cd *compiledDecode
+	cv *compiledVerify
 
 	// lastHidden is the [1,1,H] hidden state at the last processed
 	// position, after the final block attention and before the final norm:

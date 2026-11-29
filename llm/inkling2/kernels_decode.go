@@ -20,28 +20,41 @@ import (
 // window row j: tap 0 is the oldest state and tap K-1 the token. (The
 // dynamic conv below numbers its taps the other way round.)
 //
-// x [C] dtype T, state [K-1, C] float32, weight [C, K] dtype W (the [C, K, 1]
-// tensor flattened), res [C] float32, denom [1];
-// out [C] dtype OutT, nextState [K-1, C] float32.
+// x [rows, C] dtype T, state [K-1, C] float32, weight [C, K] dtype W (the
+// [C, K, 1] tensor flattened), resIn [rows, C] float32, denom [1];
+// out [rows, C] dtype OutT, or with HM [C, rows] (channel-major, the
+// [heads, rows, D] layout attention reads), nextState [K-1, C] float32.
+// Row r's window is the last K-1 rows of (state; x) before and including r.
 //
 // With RES, out also carries the block residual: the layer adds it right
 // after, so folding it here saves the add. OutT lets the post-MLP conv emit
 // the layer's output dtype directly.
 const convStepSource = `
-    uint c = thread_position_in_grid.x;
-    if (c >= C) {
+    size_t i = thread_position_in_grid.x;
+    if (i >= ROWS * C) {
         return;
     }
-    float xv = float(x[c]);
+    size_t c = i % C;
+    size_t r = i / C;
+    float xv = float(x[i]);
     float acc = 0.0f;
     for (int j = 0; j < K; j++) {
-        float tap = j == K - 1 ? xv : state[j * C + c];
+        int v = r + j - (K - 1);
+        float tap = v >= 0 ? float(x[v * C + c]) : state[(r + j) * C + c];
         acc += float(weight[c * K + j]) * tap;
     }
-    float r = RES ? res[c] : 0.0f;
-    out[c] = OutT((acc + xv) * denom[0] + r);
-    for (int j = 0; j < K - 1; j++) {
-        nextState[j * C + c] = j + 1 < K - 1 ? state[(j + 1) * C + c] : xv;
+    float res = RES ? float(resIn[i]) : 0.0f;
+    float o = (acc + xv) * denom[0] + res;
+    if (HM) {
+        out[c * ROWS + r] = OutT(o);
+    } else {
+        out[i] = OutT(o);
+    }
+    if (r == 0) {
+        for (int j = 0; j < K - 1; j++) {
+            int v = ROWS + j - (K - 1);
+            nextState[j * C + c] = v >= 0 ? float(x[v * C + c]) : state[(ROWS + j) * C + c];
+        }
     }
 `
 
@@ -49,24 +62,36 @@ const convStepSource = `
 // are a static per-channel bank plus per-token, per-head weights, and the
 // result carries the residual and the 1/sqrt(2K+1) scale.
 //
-// x [C] dtype T, state [K-1, C] float32, stat [K, C] dtype W, dyn [H, K]
-// float32, denom [1]; out [C] float32, nextState [K-1, C] float32.
-// C is a multiple of H.
+// x [rows, C] dtype T, state [K-1, C] float32, stat [K, C] dtype W,
+// dyn [rows, H, K] float32 (per-row taps), denom [1]; out [rows, C] float32,
+// or with HM [C, rows] channel-major, nextState [K-1, C] float32.
+// C is a multiple of H. Tap j of row r reads the input j rows back.
 const dynConvStepSource = `
-    uint c = thread_position_in_grid.x;
-    if (c >= C) {
+    size_t i = thread_position_in_grid.x;
+    if (i >= ROWS * C) {
         return;
     }
+    size_t c = i % C;
+    size_t r = i / C;
     uint h = c / (C / H);
-    float xv = float(x[c]);
+    float xv = float(x[i]);
     float acc = 0.0f;
     for (int j = 0; j < K; j++) {
-        float tap = j == 0 ? xv : state[(K - 1 - j) * C + c];
-        acc += (float(stat[j * C + c]) + dyn[h * K + j]) * tap;
+        int v = r - j;
+        float tap = v >= 0 ? float(x[v * C + c]) : state[(K - 1 - j + r) * C + c];
+        acc += (float(stat[j * C + c]) + dyn[r * H * K + h * K + j]) * tap;
     }
-    out[c] = (acc + xv) * denom[0];
-    for (int j = 0; j < K - 1; j++) {
-        nextState[j * C + c] = j + 1 < K - 1 ? state[(j + 1) * C + c] : xv;
+    float o = (acc + xv) * denom[0];
+    if (HM) {
+        out[c * ROWS + r] = o;
+    } else {
+        out[i] = o;
+    }
+    if (r == 0) {
+        for (int j = 0; j < K - 1; j++) {
+            int v = ROWS + j - (K - 1);
+            nextState[j * C + c] = v >= 0 ? float(x[v * C + c]) : state[(ROWS + j) * C + c];
+        }
     }
 `
 
@@ -139,20 +164,23 @@ const messageGateSource = `
 // out [H, N] float32.
 const biasGatherSource = `
     size_t i = thread_position_in_grid.x;
-    if (i >= N * H) {
+    if (i >= ROWS * N * H) {
         return;
     }
     size_t n = i % N;
-    size_t h = i / N;
-    out[i] = bank[h * R + idx[n]] * inRange[n] + band[n];
+    size_t q = (i / N) % ROWS;
+    size_t h = i / (N * ROWS);
+    out[i] = bank[(q * H + h) * R + idx[q * N + n]] * inRange[q * N + n] + band[q * N + n];
 `
 
 var (
-	convStepKernel *mlx.MetalKernel
-	dynConvKernel  *mlx.MetalKernel
-	msgNormKernel  *mlx.MetalKernel
-	msgGateKernel  *mlx.MetalKernel
-	biasGatherKern *mlx.MetalKernel
+	convStepKernel     *mlx.MetalKernel
+	dynConvKernel      *mlx.MetalKernel
+	msgNormKernel      *mlx.MetalKernel
+	msgGateKernel      *mlx.MetalKernel
+	msgGateDownKernel  *mlx.MetalKernel
+	msgGateUpMixKernel *mlx.MetalKernel
+	biasGatherKern     *mlx.MetalKernel
 )
 
 // convStep runs the static short conv for one token. x is [1, 1, C]; state
@@ -163,20 +191,34 @@ func (m *Model) convStep(x, weight, state, res tensor.Array, kernel int, outShap
 	return m.convStepOut(x, weight, state, res, kernel, tensor.Float32, outShape)
 }
 
-// convStepOut is convStep with the output cast to dtype dt; outShape, when
-// given, declares the output's shape (same size as x's).
+// convStepOut is convStep with the output cast to dtype dt. x is [1, rows, C]
+// with rows >= 1; state is [1, K-1, C] or nil; res, when given, is
+// [1, rows, C]. With headsMajor the output is [1, heads, rows, D] (heads =
+// C/D rows of the channel-major layout) instead of [1, rows, C]; outShape,
+// when given, declares the output shape for one row.
 func (m *Model) convStepOut(x, weight, state, res tensor.Array, kernel int, dt tensor.Dtype, outShape []int) (tensor.Array, tensor.Array, error) {
+	return m.convStepRows(x, weight, state, res, kernel, dt, outShape, 0)
+}
+
+// convStepRows is convStepOut for several rows, optionally emitting the
+// heads-major layout: headDim > 0 makes the output [1, C/headDim, rows,
+// headDim] from the [rows, C] input.
+func (m *Model) convStepRows(x, weight, state, res tensor.Array, kernel int, dt tensor.Dtype, outShape []int, headDim int) (tensor.Array, tensor.Array, error) {
 	shape := x.Shape()
-	if len(shape) != 3 || shape[1] != 1 {
-		return nil, nil, fmt.Errorf("inkling2: conv step needs [1,1,C], got %v", shape)
+	if len(shape) != 3 || shape[0] != 1 || shape[1] < 1 {
+		return nil, nil, fmt.Errorf("inkling2: conv step needs [1,rows,C], got %v", shape)
 	}
 	c := shape[2]
+	rows := shape[1]
+	if headDim > 0 && c%headDim != 0 {
+		return nil, nil, fmt.Errorf("inkling2: conv step: %d channels do not split into head dim %d", c, headDim)
+	}
 	_, s, err := m.kernelBackend()
 	if err != nil {
 		return nil, nil, err
 	}
 	k, err := m.rowKernel(&convStepKernel, "conv_step",
-		[]string{"x", "state", "weight", "res", "denom"}, []string{"out", "nextState"}, convStepSource)
+		[]string{"x", "state", "weight", "resIn", "denom"}, []string{"out", "nextState"}, convStepSource)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -197,26 +239,37 @@ func (m *Model) convStepOut(x, weight, state, res tensor.Array, kernel int, dt t
 		return nil, nil, fmt.Errorf("inkling2: conv step state %v does not fit kernel %d x %d", stShape, kernel, c)
 	}
 	if res == nil {
-		if res, err = m.zeroVec(c); err != nil {
+		if res, err = m.b.Zeros([]int{1, rows, c}, tensor.Float32, m.s); err != nil {
 			return nil, nil, err
 		}
+		owned = append(owned, res)
+	} else if rs := res.Shape(); len(rs) != 3 || rs[1] != rows || rs[2] != c {
+		return nil, nil, fmt.Errorf("inkling2: conv step residual %v does not fit %d rows x %d", rs, rows, c)
 	}
 
 	denom := float32(1.0 / math.Sqrt(float64(kernel+1)))
-	if outShape == nil {
-		outShape = []int{1, 1, c}
-	} else if shapeProd(outShape) != c {
-		return nil, nil, fmt.Errorf("inkling2: conv step out shape %v does not fit %d channels", outShape, c)
+	hm := headDim > 0
+	outS := []int{1, rows, c}
+	if outShape != nil {
+		if shapeProd(outShape) != rows*c {
+			return nil, nil, fmt.Errorf("inkling2: conv step out shape %v does not fit %d rows x %d channels", outShape, rows, c)
+		}
+		if rows == 1 {
+			outS = outShape
+		}
+	}
+	if hm {
+		outS = []int{1, c / headDim, rows, headDim}
 	}
 	cfg := mlx.NewMetalKernelConfig()
 	defer cfg.Free()
-	if err := cfg.AddOutputArg(outShape, mlx.Dtype(dt)); err != nil {
+	if err := cfg.AddOutputArg(outS, mlx.Dtype(dt)); err != nil {
 		return nil, nil, err
 	}
 	if err := cfg.AddOutputArg([]int{1, kernel - 1, c}, mlx.Float32); err != nil {
 		return nil, nil, err
 	}
-	if err := cfg.SetGrid(c, 1, 1); err != nil {
+	if err := cfg.SetGrid(rows*c, 1, 1); err != nil {
 		return nil, nil, err
 	}
 	if err := cfg.SetThreadGroup(256, 1, 1); err != nil {
@@ -225,12 +278,15 @@ func (m *Model) convStepOut(x, weight, state, res tensor.Array, kernel int, dt t
 	for _, ta := range []struct {
 		n string
 		v int
-	}{{"C", c}, {"K", kernel}} {
+	}{{"C", c}, {"K", kernel}, {"ROWS", rows}} {
 		if err := cfg.AddTemplateArgInt(ta.n, ta.v); err != nil {
 			return nil, nil, err
 		}
 	}
 	if err := cfg.AddTemplateArgBool("RES", res != nil); err != nil {
+		return nil, nil, err
+	}
+	if err := cfg.AddTemplateArgBool("HM", hm); err != nil {
 		return nil, nil, err
 	}
 	if err := cfg.AddTemplateArgDtype("T", mlx.Dtype(x.Dtype())); err != nil {
@@ -250,16 +306,27 @@ func (m *Model) convStepOut(x, weight, state, res tensor.Array, kernel int, dt t
 	return outs[0], outs[1], nil
 }
 
-// dynConvStep runs the dynamic short conv for one token. x is [1, 1, C];
-// stat is [K, C]; dyn is [1, 1, H*K] (per-token taps); state is [1, K-1, C].
+// dynConvStep runs the dynamic short conv. x is [1, rows, C]; stat is
+// [K, C]; dyn is [1, rows, H*K] (per-row taps); state is [1, K-1, C]. With
+// headDim > 0 the output is [1, H, rows, headDim] (heads-major) instead of
+// [1, rows, C]; outShape, when given, declares the one-row output shape.
 func (m *Model) dynConvStep(x, stat, dyn, state tensor.Array, kernel, heads int, outShape []int) (tensor.Array, tensor.Array, error) {
+	return m.dynConvStepRows(x, stat, dyn, state, kernel, heads, outShape, 0)
+}
+
+// dynConvStepRows is dynConvStep with an optional heads-major output.
+func (m *Model) dynConvStepRows(x, stat, dyn, state tensor.Array, kernel, heads int, outShape []int, headDim int) (tensor.Array, tensor.Array, error) {
 	shape := x.Shape()
-	if len(shape) != 3 || shape[1] != 1 {
-		return nil, nil, fmt.Errorf("inkling2: dyn conv step needs [1,1,C], got %v", shape)
+	if len(shape) != 3 || shape[0] != 1 || shape[1] < 1 {
+		return nil, nil, fmt.Errorf("inkling2: dyn conv step needs [1,rows,C], got %v", shape)
 	}
 	c := shape[2]
-	if c%heads != 0 || dyn.Size() != heads*kernel {
+	rows := shape[1]
+	if c%heads != 0 || dyn.Size() != rows*heads*kernel {
 		return nil, nil, fmt.Errorf("inkling2: dyn conv step: %d channels, %d heads, taps %v", c, heads, dyn.Shape())
+	}
+	if headDim > 0 && c%headDim != 0 {
+		return nil, nil, fmt.Errorf("inkling2: dyn conv step: %d channels do not split into head dim %d", c, headDim)
 	}
 	_, s, err := m.kernelBackend()
 	if err != nil {
@@ -284,20 +351,25 @@ func (m *Model) dynConvStep(x, stat, dyn, state tensor.Array, kernel, heads int,
 	}
 
 	denom := float32(1.0 / math.Sqrt(float64(2*kernel+1)))
-	if outShape == nil {
-		outShape = []int{1, 1, c}
-	} else if shapeProd(outShape) != c {
-		return nil, nil, fmt.Errorf("inkling2: dyn conv step out shape %v does not fit %d channels", outShape, c)
+	hm := headDim > 0
+	outS := []int{1, rows, c}
+	if outShape != nil && rows == 1 {
+		outS = outShape
+	} else if outShape != nil && shapeProd(outShape) != rows*c {
+		return nil, nil, fmt.Errorf("inkling2: dyn conv step out shape %v does not fit %d rows x %d channels", outShape, rows, c)
+	}
+	if hm {
+		outS = []int{1, c / headDim, rows, headDim}
 	}
 	cfg := mlx.NewMetalKernelConfig()
 	defer cfg.Free()
-	if err := cfg.AddOutputArg(outShape, mlx.Float32); err != nil {
+	if err := cfg.AddOutputArg(outS, mlx.Float32); err != nil {
 		return nil, nil, err
 	}
 	if err := cfg.AddOutputArg([]int{1, kernel - 1, c}, mlx.Float32); err != nil {
 		return nil, nil, err
 	}
-	if err := cfg.SetGrid(c, 1, 1); err != nil {
+	if err := cfg.SetGrid(rows*c, 1, 1); err != nil {
 		return nil, nil, err
 	}
 	if err := cfg.SetThreadGroup(256, 1, 1); err != nil {
@@ -306,10 +378,13 @@ func (m *Model) dynConvStep(x, stat, dyn, state tensor.Array, kernel, heads int,
 	for _, ta := range []struct {
 		n string
 		v int
-	}{{"C", c}, {"K", kernel}, {"H", heads}} {
+	}{{"C", c}, {"K", kernel}, {"H", heads}, {"ROWS", rows}} {
 		if err := cfg.AddTemplateArgInt(ta.n, ta.v); err != nil {
 			return nil, nil, err
 		}
+	}
+	if err := cfg.AddTemplateArgBool("HM", hm); err != nil {
+		return nil, nil, err
 	}
 	if err := cfg.AddTemplateArgDtype("T", mlx.Dtype(x.Dtype())); err != nil {
 		return nil, nil, err
@@ -329,8 +404,8 @@ func (m *Model) dynConvStep(x, stat, dyn, state tensor.Array, kernel, heads int,
 // of the message, concatenated. Both are [1, 1, H]; out is [1, 1, 2H] fp32.
 func (m *Model) messageNorm(x, msg tensor.Array, eps float32) (tensor.Array, error) {
 	shape := x.Shape()
-	if len(shape) != 3 || shape[1] != 1 {
-		return nil, fmt.Errorf("inkling2: message norm needs [1,1,H], got %v", shape)
+	if len(shape) != 3 || shape[0] != 1 || shape[1] < 1 {
+		return nil, fmt.Errorf("inkling2: message norm needs [1,rows,H], got %v", shape)
 	}
 	_, s, err := m.kernelBackend()
 	if err != nil {
@@ -346,7 +421,7 @@ func (m *Model) messageNorm(x, msg tensor.Array, eps float32) (tensor.Array, err
 	rows := shape[0] * shape[1]
 	cfg := mlx.NewMetalKernelConfig()
 	defer cfg.Free()
-	if err := cfg.AddOutputArg([]int{1, 1, 2 * h}, mlx.Float32); err != nil {
+	if err := cfg.AddOutputArg([]int{1, rows, 2 * h}, mlx.Float32); err != nil {
 		return nil, err
 	}
 	if err := cfg.SetGrid(rows*tg, 1, 1); err != nil {
@@ -390,7 +465,7 @@ func (m *Model) messageGate(both, x, msg tensor.Array) (tensor.Array, error) {
 	}
 	cfg := mlx.NewMetalKernelConfig()
 	defer cfg.Free()
-	if err := cfg.AddOutputArg([]int{1, 1, h}, mlx.Float32); err != nil {
+	if err := cfg.AddOutputArg([]int{1, x.Shape()[1], h}, mlx.Float32); err != nil {
 		return nil, err
 	}
 	if err := cfg.SetGrid(n, 1, 1); err != nil {
@@ -428,15 +503,18 @@ func (m *Model) messageGateForward(g *messageGateWeights, cat, x, msg tensor.Arr
 	return m.messageGate(both, x, msg)
 }
 
-// biasGather builds one query's additive mask: bank is [H, R] (the mixed
-// relative logits), idx [N] int32 selects each key's column, inRange [N]
-// zeroes keys outside the bank, band [N] is the causal/window mask. Returns
-// [1, H, 1, N].
+// biasGather builds the additive mask for rows query rows: bank is
+// [1, rows, H, R] (the mixed relative logits per row), idx [1, 1, rows, N]
+// int32 selects each key's column, inRange [1, 1, rows, N] zeroes keys
+// outside the bank, band [1, 1, rows, N] is the causal/window mask. Returns
+// [1, H, rows, N].
 func (m *Model) biasGather(bank, idx, inRange, band tensor.Array) (tensor.Array, error) {
-	h := bank.Shape()[1]
-	r := bank.Shape()[3]
-	n := idx.Size()
-	if inRange.Size() != n || band.Size() != n {
+	bs, is := bank.Shape(), idx.Shape()
+	if len(bs) != 4 || len(is) != 4 || is[0] != 1 || is[1] != 1 || is[2] != bs[1] {
+		return nil, fmt.Errorf("inkling2: bias gather: bank %v with idx %v", bs, is)
+	}
+	rows, h, r, n := bs[1], bs[2], bs[3], is[3]
+	if inRange.Size() != rows*n || band.Size() != rows*n {
 		return nil, fmt.Errorf("inkling2: bias gather: mask sizes %v/%v for %d keys", inRange.Shape(), band.Shape(), n)
 	}
 	_, s, err := m.kernelBackend()
@@ -450,10 +528,10 @@ func (m *Model) biasGather(bank, idx, inRange, band tensor.Array) (tensor.Array,
 	}
 	cfg := mlx.NewMetalKernelConfig()
 	defer cfg.Free()
-	if err := cfg.AddOutputArg([]int{1, h, 1, n}, mlx.Float32); err != nil {
+	if err := cfg.AddOutputArg([]int{1, h, rows, n}, mlx.Float32); err != nil {
 		return nil, err
 	}
-	if err := cfg.SetGrid(h*n, 1, 1); err != nil {
+	if err := cfg.SetGrid(rows*h*n, 1, 1); err != nil {
 		return nil, err
 	}
 	if err := cfg.SetThreadGroup(256, 1, 1); err != nil {
@@ -462,7 +540,7 @@ func (m *Model) biasGather(bank, idx, inRange, band tensor.Array) (tensor.Array,
 	for _, ta := range []struct {
 		n string
 		v int
-	}{{"H", h}, {"R", r}, {"N", n}} {
+	}{{"H", h}, {"R", r}, {"N", n}, {"ROWS", rows}} {
 		if err := cfg.AddTemplateArgInt(ta.n, ta.v); err != nil {
 			return nil, err
 		}

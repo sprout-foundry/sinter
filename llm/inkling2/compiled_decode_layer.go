@@ -38,7 +38,7 @@ func (m *Model) compiledRunLayer(st *compiledState, lw *layerWeights, h, blocks,
 		if lw.isLocal {
 			qSrc, kSrc, vSrc = attnIn, attnIn, attnIn
 		} else {
-			qSrc, kSrc, vSrc, err = m.splitQueries(attnIn, 1)
+			qSrc, kSrc, vSrc, err = m.splitQueries(attnIn, st.rows)
 			if err != nil {
 				freeArr(attnInOwned)
 				return nil, nil, err
@@ -46,6 +46,18 @@ func (m *Model) compiledRunLayer(st *compiledState, lw *layerWeights, h, blocks,
 			defer qSrc.Free()
 			defer kSrc.Free()
 			defer vSrc.Free()
+			if st.rows > 1 && messages != nil {
+				// The message kernels read packed rows; a column slice of
+				// several rows is strided.
+				for _, src := range []*tensor.Array{&qSrc, &kSrc, &vSrc} {
+					cp, cerr := m.o.packed(*src)
+					if cerr != nil {
+						return nil, nil, cerr
+					}
+					(*src).Free()
+					*src = cp
+				}
+			}
 		}
 	} else {
 		qSrc, kSrc, vSrc = attnIn, attnIn, attnIn
@@ -128,12 +140,18 @@ func (m *Model) compiledRunLayer(st *compiledState, lw *layerWeights, h, blocks,
 		return nil, nil, err
 	}
 	defer mlpOut.Free()
+	if scratchBarrier != nil {
+		scratchBarrier("mlp", mlpOut)
+	}
 
 	// The post-MLP conv adds the residual and emits the layer's output dtype.
 	mlpWindow := st.convs[slot][3]
+	if st.rows > 1 {
+		st.recordConvIn(slot, 3, mlpOut, m)
+	}
 	mlpConv, newPostMLP, err := m.convStepOut(mlpOut, lw.postMLPConv, mlpWindow, residual, lw.postMLPConv.Shape()[1], m.dtype, nil)
 	if err != nil {
-		if mlpConv, newPostMLP, err = m.shortConv(mlpOut, lw.postMLPConv, mlpWindow, 1, nil); err == nil {
+		if mlpConv, newPostMLP, err = m.shortConv(mlpOut, lw.postMLPConv, mlpWindow, st.rows, nil); err == nil {
 			var sum tensor.Array
 			if sum, err = m.b.Add(residual, mlpConv, m.s); err == nil {
 				mlpConv.Free()
@@ -183,72 +201,93 @@ func (m *Model) compiledAttention(st *compiledState, lw *layerWeights, qIn, kIn,
 	if !lw.isLocal {
 		tau = st.tau
 	}
-	q, err = m.scaleQ(q, a, lw, st.pos, tau, 1, []int{1, a.numHeads, 1, a.headDim})
+	// The clip kernel writes [1, heads, rows, D] directly from the flat
+	// [1, rows, heads*D] projection.
+	q, err = m.scaleQ(q, a, lw, st.pos, tau, st.rows, []int{1, a.numHeads, st.rows, a.headDim})
 	if err != nil {
 		return nil, err
 	}
 	defer q.Free()
+	if scratchBarrier != nil {
+		scratchBarrier("proj", q, k, v, in.gate, in.rel, in.sink)
+	}
 
 	w := &st.convs[slot]
-	k, newKVK, err := m.keyValueConv(k, a.kConv, kNormed, w[0], lw, 1, nil)
+	if st.rows > 1 {
+		st.recordConvIn(slot, 0, k, m)
+		st.recordConvIn(slot, 1, v, m)
+	}
+	k, newKVK, err := m.keyValueConvRows(k, a.kConv, kNormed, w[0], lw, st.rows, nil)
 	if err != nil {
 		return nil, fmt.Errorf("k_sconv: %w", err)
 	}
 	defer k.Free()
 	w[0] = newKVK
-	v, newKVV, err := m.keyValueConv(v, a.vConv, vNormed, w[1], lw, 1, nil)
+	v, newKVV, err := m.keyValueConvRows(v, a.vConv, vNormed, w[1], lw, st.rows, nil)
 	if err != nil {
 		return nil, fmt.Errorf("v_sconv: %w", err)
 	}
 	defer v.Free()
 	w[1] = newKVV
 
-	// The conv and clip kernels return the projections already split into
-	// heads in memory order: K is [1, 1, heads, headDim] L2-clipped per head
-	// into [1, heads, 1, headDim], V RMS-normalized the same way, and q
-	// comes back from scaleQ as [1, heads, 1, headDim].
-	kRows, err := flatToRows(k, a.numKVHeads, a.headDim, m)
+	// The conv kernels return the projections as [1, rows, heads*headDim];
+	// the clip and norm kernels read them row by row and write K L2-clipped
+	// per head and V RMS-normalized as [1, heads, rows, headDim], the
+	// layout attention and the ring writes use.
+	kRows, err := flatToRows(k, a.numKVHeads, a.headDim, st.rows, m)
 	if err != nil {
 		return nil, fmt.Errorf("k rows: %w", err)
 	}
 	defer kRows.Free()
-	vRows, err := flatToRows(v, a.numKVHeads, a.headDim, m)
+	vRows, err := flatToRows(v, a.numKVHeads, a.headDim, st.rows, m)
 	if err != nil {
 		return nil, fmt.Errorf("v rows: %w", err)
 	}
 	defer vRows.Free()
-	kFlat, err := o.l2Clip(kRows, float32(cfg.QKL2ClipThreshold), nil)
+	hmShape := []int{1, a.numKVHeads, st.rows, a.headDim}
+	kFlat, err := o.l2Clip(kRows, float32(cfg.QKL2ClipThreshold), hmShape)
 	if err != nil {
 		return nil, fmt.Errorf("k l2 clip: %w", err)
 	}
 	defer kFlat.Free()
-	vFlat, err := o.unweightedRMSNorm(vRows, float32(cfg.RMSNormEPS), nil)
+	if scratchKVHook != nil {
+		scratchKVHook(k, kRows, kFlat, v, in.kNormed)
+	}
+	if scratchBarrier != nil {
+		scratchBarrier("conv", kFlat, v)
+	}
+	vFlat, err := o.unweightedRMSNorm(vRows, float32(cfg.RMSNormEPS), hmShape)
 	if err != nil {
 		return nil, fmt.Errorf("v norm: %w", err)
 	}
 	defer vFlat.Free()
-	kH, err := flatToHeads(kFlat, a.numKVHeads, a.headDim, m)
-	if err != nil {
-		return nil, fmt.Errorf("k heads: %w", err)
-	}
-	defer kH.Free()
-	vH, err := flatToHeads(vFlat, a.numKVHeads, a.headDim, m)
-	if err != nil {
-		return nil, fmt.Errorf("v heads: %w", err)
-	}
-	defer vH.Free()
-	k, v = kH, vH
+	k, v = kFlat, vFlat
 
-	// Scatter the new row into the fixed-capacity buffers.
-	at := st.writeAt
+	// Scatter the new row(s) into the fixed-capacity buffers. A full slot
+	// takes the rows contiguously at pos0. A ring slot writes one row at a
+	// time at its own residue, since consecutive rows may wrap the ring.
+	var kBuf, vBuf tensor.Array
 	if lw.isLocal {
-		at = st.ringWriteAt
+		if st.rows == 1 {
+			kBuf, err = m.writeRow(st.kBufs[slot], k, st.ringWriteAt)
+		} else {
+			kBuf, err = m.writeRingRows(st.kBufs[slot], k, st.ringWriteAt, st.rows)
+		}
+	} else {
+		kBuf, err = m.writeRow(st.kBufs[slot], k, st.writeAt)
 	}
-	kBuf, err := m.writeRow(st.kBufs[slot], k, at)
 	if err != nil {
 		return nil, fmt.Errorf("k scatter: %w", err)
 	}
-	vBuf, err := m.writeRow(st.vBufs[slot], v, at)
+	if lw.isLocal {
+		if st.rows == 1 {
+			vBuf, err = m.writeRow(st.vBufs[slot], v, st.ringWriteAt)
+		} else {
+			vBuf, err = m.writeRingRows(st.vBufs[slot], v, st.ringWriteAt, st.rows)
+		}
+	} else {
+		vBuf, err = m.writeRow(st.vBufs[slot], v, st.writeAt)
+	}
 	if err != nil {
 		kBuf.Free()
 		return nil, fmt.Errorf("v scatter: %w", err)
@@ -266,20 +305,40 @@ func (m *Model) compiledAttention(st *compiledState, lw *layerWeights, qIn, kIn,
 	}
 	defer mask.Free()
 
-	// [1, 1, H] sinks and [1, H, 1, 1] are the same memory.
-	sinks, err := m.reshapeSinks(in.sink, a.numHeads, 1)
-	if err != nil {
-		return nil, err
+	var ctx tensor.Array
+	if st.rows == 1 {
+		// [1, 1, H] sinks and [1, H, 1, 1] are the same memory.
+		sinks, err := m.reshapeSinks(in.sink, a.numHeads, 1)
+		if err != nil {
+			return nil, err
+		}
+		defer sinks.Free()
+		ctx, err = m.attend(q, kBuf, vBuf, mask, sinks)
+	} else {
+		ctx, err = m.attendRows(q, kBuf, vBuf, mask, in.sink, a.numHeads)
 	}
-	defer sinks.Free()
-	ctx, err := m.attend(q, kBuf, vBuf, mask, sinks)
 	if err != nil {
 		return nil, fmt.Errorf("attend: %w", err)
 	}
 	defer ctx.Free()
+	if scratchAttnHook != nil {
+		scratchAttnHook(q, kBuf, vBuf, mask, ctx, in.gate)
+	}
+	if scratchBarrier != nil {
+		scratchBarrier("attn", ctx)
+	}
 
-	// [1, H, 1, D] -> [1, 1, H*D] without a transpose: same memory.
-	merged, err := m.b.Reshape(ctx, []int{1, 1, a.numHeads * a.headDim}, m.s)
+	// [1, H, 1, D] -> [1, 1, H*D] without a transpose: same memory. With
+	// several rows the heads axis must move behind the rows first.
+	ctxRows := ctx
+	if st.rows > 1 {
+		ctxRows, err = m.b.TransposeAxes(ctx, []int{0, 2, 1, 3}, m.s)
+		if err != nil {
+			return nil, fmt.Errorf("attn transpose: %w", err)
+		}
+		defer ctxRows.Free()
+	}
+	merged, err := m.b.Reshape(ctxRows, []int{1, st.rows, a.numHeads * a.headDim}, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("attn reshape: %w", err)
 	}
@@ -307,9 +366,12 @@ func (m *Model) compiledAttention(st *compiledState, lw *layerWeights, qIn, kIn,
 
 	// With a residual the conv output already carries the layer's residual
 	// add; without one (a block boundary) it is the plain conv.
+	if st.rows > 1 {
+		st.recordConvIn(slot, 2, out, m)
+	}
 	postAttn, postAttnState, err := m.convStep(out, lw.postAttnConv, w[2], res, lw.postAttnConv.Shape()[1], nil)
 	if err != nil {
-		if postAttn, postAttnState, err = m.shortConv(out, lw.postAttnConv, w[2], 1, nil); err == nil && res != nil {
+		if postAttn, postAttnState, err = m.shortConv(out, lw.postAttnConv, w[2], st.rows, nil); err == nil && res != nil {
 			var sum tensor.Array
 			if sum, err = m.b.Add(res, postAttn, m.s); err == nil {
 				postAttn.Free()
@@ -324,31 +386,33 @@ func (m *Model) compiledAttention(st *compiledState, lw *layerWeights, qIn, kIn,
 	return postAttn, nil
 }
 
-// causalBand builds the additive [1,1,1,kvLen] mask that excludes buffer
-// positions after pos.
+// causalBand builds the additive [1,1,rows,kvLen] mask that excludes buffer
+// positions after each query row's position. pos is the step's [rows]
+// positions.
 func (m *Model) causalBand(kvLen int, pos tensor.Array) (tensor.Array, error) {
 	rg, err := m.b.Arange(0, float64(kvLen), 1, tensor.Int32, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("causal arange: %w", err)
 	}
 	defer rg.Free()
-	posFlat, err := m.b.Reshape(pos, []int{1}, m.s)
+	rows := pos.Size()
+	posCol, err := m.b.Reshape(pos, []int{rows, 1}, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("causal pos reshape: %w", err)
 	}
-	defer posFlat.Free()
-	live, err := mlx.LessEqual(rg.(*mlx.Array), posFlat.(*mlx.Array), m.s.(*mlx.Stream))
+	defer posCol.Free()
+	live, err := mlx.LessEqual(rg.(*mlx.Array), posCol.(*mlx.Array), m.s.(*mlx.Stream))
 	if err != nil {
 		return nil, fmt.Errorf("causal less-equal: %w", err)
 	}
 	defer live.Free()
-	return m.additiveMask(live, kvLen)
+	return m.additiveMaskRows(live, kvLen, rows)
 }
 
-// additiveMask turns an [n] liveness mask into a [1,1,1,n] additive one:
-// 0 where live, -1e9 elsewhere.
-func (m *Model) additiveMask(live tensor.Array, n int) (tensor.Array, error) {
-	zero, err := m.b.Zeros([]int{1, 1, 1, n}, tensor.Float32, m.s)
+// additiveMaskRows turns a [rows, n] liveness mask into a [1,1,rows,n]
+// additive one: 0 where live, -1e9 elsewhere.
+func (m *Model) additiveMaskRows(live tensor.Array, n, rows int) (tensor.Array, error) {
+	zero, err := m.b.Zeros([]int{1, 1, rows, n}, tensor.Float32, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("mask zeros: %w", err)
 	}
@@ -358,12 +422,18 @@ func (m *Model) additiveMask(live tensor.Array, n int) (tensor.Array, error) {
 		return nil, fmt.Errorf("mask neg: %w", err)
 	}
 	defer neg.Free()
-	live4, err := m.b.Reshape(live, []int{1, 1, 1, n}, m.s)
+	live4, err := m.b.Reshape(live, []int{1, 1, rows, n}, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("mask reshape: %w", err)
 	}
 	defer live4.Free()
 	return m.b.Where(live4, zero, neg, m.s)
+}
+
+// additiveMask turns an [n] liveness mask into a [1,1,1,n] additive one:
+// 0 where live, -1e9 elsewhere.
+func (m *Model) additiveMask(live tensor.Array, n int) (tensor.Array, error) {
+	return m.additiveMaskRows(live, n, 1)
 }
 
 // relativeBiasTensorPos is relativeBias for the compiled path, where the
@@ -373,7 +443,7 @@ func (m *Model) relativeBiasTensorPos(st *compiledState, a *attnWeights, lw *lay
 	cfg := m.cfg
 	o := m.o
 
-	rel, err := m.b.Reshape(relIn, []int{1, 1, a.numHeads, cfg.DRel}, m.s)
+	rel, err := m.b.Reshape(relIn, []int{1, st.rows, a.numHeads, cfg.DRel}, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("rel reshape: %w", err)
 	}
@@ -395,18 +465,8 @@ func (m *Model) relativeBiasTensorPos(st *compiledState, a *attnWeights, lw *lay
 	}
 	defer logits.Free()
 
-	// [1, 1, H, R] and [1, H, 1, R] are the same memory, so this is a
-	// reshape rather than a transpose.
-	logits, err = m.b.Reshape(logits, []int{1, a.numHeads, 1, logits.Shape()[len(logits.Shape())-1]}, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("rel reshape: %w", err)
-	}
-	defer logits.Free()
-
-	// A ring slot's distance is always inside the bias bank; a full slot's
-	// may not be, and those keys get no bias. The returned mask is the bias
-	// with the band mask added: the gather kernel folds it in, the op form
-	// adds it after.
+	// The gather kernel reads the bank row-major, [1, rows, H, R], and
+	// writes [1, H, rows, N].
 	band := st.fullBand
 	idx, inRange := st.distIdx, st.distMask
 	if lw.isLocal {
@@ -416,6 +476,21 @@ func (m *Model) relativeBiasTensorPos(st *compiledState, a *attnWeights, lw *lay
 	if mask, err := m.biasGather(logits, idx, inRange, band); err == nil {
 		return mask, nil
 	}
+	// Op form: gather per key column with the bank as [1, H, rows, R].
+	if st.rows == 1 {
+		logits, err = m.b.Reshape(logits, []int{1, a.numHeads, 1, logits.Shape()[len(logits.Shape())-1]}, m.s)
+	} else {
+		logits, err = m.b.TransposeAxes(logits, []int{0, 2, 1, 3}, m.s)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("rel reshape: %w", err)
+	}
+	defer logits.Free()
+
+	// A ring slot's distance is always inside the bias bank; a full slot's
+	// may not be, and those keys get no bias. The returned mask is the bias
+	// with the band mask added: the gather kernel folds it in, the op form
+	// adds it after.
 	gathered, err := m.b.TakeAlongAxis(logits, idx, 3, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("distance gather: %w", err)
@@ -438,14 +513,140 @@ func (m *Model) writeRow(buf, row, at tensor.Array) (tensor.Array, error) {
 	return mlx.SliceUpdateDynamic(buf.(*mlx.Array), row.(*mlx.Array), at.(*mlx.Array), []int{2}, m.s.(*mlx.Stream))
 }
 
+// writeRingRows writes rows [1, H, rows, D] one at a time into a ring buffer
+// at residues [rows], since consecutive residues may wrap the ring and a
+// single contiguous update cannot express that.
+func (m *Model) writeRingRows(buf, rows, residues tensor.Array, n int) (tensor.Array, error) {
+	cur := buf
+	for j := 0; j < n; j++ {
+		rs := rows.Shape()
+		row, err := m.b.Slice(rows, []int{0, 0, j, 0}, []int{1, rs[1], j + 1, rs[3]}, []int{1, 1, 1, 1}, m.s)
+		if err != nil {
+			if cur != buf {
+				cur.Free()
+			}
+			return nil, err
+		}
+		at, err := m.b.Slice(residues, []int{j}, []int{j + 1}, []int{1}, m.s)
+		if err != nil {
+			row.Free()
+			if cur != buf {
+				cur.Free()
+			}
+			return nil, err
+		}
+		next, err := m.writeRow(cur, row, at)
+		row.Free()
+		at.Free()
+		if err != nil {
+			if cur != buf {
+				cur.Free()
+			}
+			return nil, err
+		}
+		if cur != buf {
+			cur.Free()
+		}
+		cur = next
+	}
+	return cur, nil
+}
+
 // flatToHeads reshapes a [1, 1, heads*headDim] projection to
 // [1, heads, 1, headDim], which is the same memory order.
-func flatToHeads(x tensor.Array, heads, headDim int, m *Model) (tensor.Array, error) {
-	return m.b.Reshape(x, []int{1, heads, 1, headDim}, m.s)
+func flatToHeads(x tensor.Array, heads, headDim, rows int, m *Model) (tensor.Array, error) {
+	if rows == 1 {
+		return m.b.Reshape(x, []int{1, heads, 1, headDim}, m.s)
+	}
+	// [1, rows, heads, D] -> [1, heads, rows, D]: a transpose, not a reshape.
+	byHead, err := m.b.Reshape(x, []int{1, rows, heads, headDim}, m.s)
+	if err != nil {
+		return nil, err
+	}
+	defer byHead.Free()
+	return m.b.TransposeAxes(byHead, []int{0, 2, 1, 3}, m.s)
 }
 
 // flatToRows reshapes a [1, 1, heads*headDim] projection to
 // [1, 1, heads, headDim], so a row kernel sees one head per row.
-func flatToRows(x tensor.Array, heads, headDim int, m *Model) (tensor.Array, error) {
-	return m.b.Reshape(x, []int{1, 1, heads, headDim}, m.s)
+func flatToRows(x tensor.Array, heads, headDim, rows int, m *Model) (tensor.Array, error) {
+	return m.b.Reshape(x, []int{1, rows, heads, headDim}, m.s)
 }
+
+// recordConvIn keeps x as the rows the slot's conv window w saw, for the
+// verify path's rollback. The first recording allocates the slot's table.
+func (st *compiledState) recordConvIn(slot, w int, x tensor.Array, m *Model) {
+	if st.convIn == nil {
+		st.convIn = make([]convWindows, len(st.kBufs))
+	}
+	// The layer frees x after its conv; the table keeps its own ref.
+	st.convIn[slot][w] = m.b.RetainArray(x)
+}
+
+// attendRows is attend for several query rows: one sdpa per row over the
+// same K/V buffers, each with that row's sink, like the one-row decode.
+// The sink varies per row, so the per-head sinks argument fits only one row
+// at a time; the alternative, an extra zero key carrying the sink in the
+// mask, copies both K/V buffers once per layer visit.
+// q [1,H,rows,D], k/v [1,H,L,D], mask [1,H,rows,L], sink [1,1,H].
+func (m *Model) attendRows(q, k, v, mask, sink tensor.Array, heads int) (tensor.Array, error) {
+	b, s := m.b, m.s
+	rows := q.Shape()[2]
+	qs, ms := q.Shape(), mask.Shape()
+	ctxs := make([]tensor.Array, 0, rows)
+	for j := 0; j < rows; j++ {
+		qj, err := b.Slice(q, []int{0, 0, j, 0}, []int{qs[0], qs[1], j + 1, qs[3]}, []int{1, 1, 1, 1}, s)
+		if err != nil {
+			freeArrs(ctxs)
+			return nil, fmt.Errorf("attend q row: %w", err)
+		}
+		mj, err := b.Slice(mask, []int{0, 0, j, 0}, []int{ms[0], ms[1], j + 1, ms[3]}, []int{1, 1, 1, 1}, s)
+		if err != nil {
+			qj.Free()
+			freeArrs(ctxs)
+			return nil, fmt.Errorf("attend mask row: %w", err)
+		}
+		sj, err := b.Slice(sink, []int{0, j, 0}, []int{1, j + 1, heads}, []int{1, 1, 1}, s)
+		if err != nil {
+			qj.Free()
+			mj.Free()
+			freeArrs(ctxs)
+			return nil, fmt.Errorf("attend sink row: %w", err)
+		}
+		ctx, err := m.attend(qj, k, v, mj, sj)
+		qj.Free()
+		mj.Free()
+		sj.Free()
+		if err != nil {
+			freeArrs(ctxs)
+			return nil, err
+		}
+		ctxs = append(ctxs, ctx)
+	}
+	out, err := b.ConcatenateAxis(ctxs, 2, s)
+	freeArrs(ctxs)
+	if err != nil {
+		return nil, fmt.Errorf("attend rows concat: %w", err)
+	}
+	return out, nil
+}
+
+func freeArrs(as []tensor.Array) {
+	for _, a := range as {
+		freeArr(a)
+	}
+}
+
+// routeHook, when set, observes each MoE visit's expert ids (tests).
+var routeHook func(idx tensor.Array)
+
+// scratchVisitLimit bounds the visits scratchVisitHook observes (tests).
+// clip (tests). Called inside the trace: retain only, read afterwards.
+var scratchKVHook func(k, kRows, kFlat, v, kNormed tensor.Array)
+
+// scratchAttnHook, when set, observes attention inputs and output (tests).
+var scratchAttnHook func(q, kBuf, vBuf, mask, ctx, gate tensor.Array)
+
+// scratchBarrier, when set, is told when a layer segment is complete with
+// its outputs, so a test can evaluate them and time the segment (tests).
+var scratchBarrier func(name string, arrs ...tensor.Array)

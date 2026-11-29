@@ -26,6 +26,18 @@ func (m *Model) shortConv(x, weight, state tensor.Array, seqLen int, outShape []
 	return m.shortConvOps(x, weight, state, seqLen)
 }
 
+// shortConvRows is shortConv for the compiled step's few query rows, whose
+// inputs are packed rows: one kernel does every row. Longer sequences and
+// strided inputs fall back to the op form.
+func (m *Model) shortConvRows(x, weight, state tensor.Array, rows int, outShape []int) (tensor.Array, tensor.Array, error) {
+	if rows >= 1 && rows <= 8 {
+		if out, next, err := m.convStep(x, weight, state, nil, weight.Shape()[1], outShape); err == nil {
+			return out, next, nil
+		}
+	}
+	return m.shortConvOps(x, weight, state, rows)
+}
+
 // shortConvOps is shortConv as separate ops, for prefill lengths and as the
 // fallback where the kernel cannot run.
 func (m *Model) shortConvOps(x, weight, state tensor.Array, seqLen int) (tensor.Array, tensor.Array, error) {

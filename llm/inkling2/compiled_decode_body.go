@@ -19,15 +19,39 @@ import (
 // fixed by the config, which keeps the appends shape-static. The loop passes
 // are unrolled, so each visit has its own slot.
 func (m *Model) compiledDecodeBody(in []*mlx.Array) ([]*mlx.Array, error) {
+	return m.compiledBody(in, 1, false)
+}
+
+// compiledBody is the step over all layer visits for rows query rows. With
+// withConvIn it also returns each slot's conv-input rows (see compiledVerify).
+func (m *Model) compiledBody(in []*mlx.Array, rows int, withConvIn bool) ([]*mlx.Array, error) {
 	cfg := m.cfg
 	slots := m.CacheSlots()
 	if want := compiledLeadIO + slotIO*slots; len(in) != want {
 		return nil, fmt.Errorf("inkling2: compiled body: got %d inputs, want %d", len(in), want)
 	}
 
+	pos, ringPos := tensor.Array(in[1]), tensor.Array(in[2])
+	if rows > 1 {
+		// The verify lead inputs are [rows]; the layer code (logScale)
+		// wants [1, rows] like the decode's [1, 1].
+		p2, err := m.b.Reshape(in[1], []int{1, rows}, m.s)
+		if err != nil {
+			return nil, err
+		}
+		defer p2.Free()
+		pos = p2
+		r2, err := m.b.Reshape(in[2], []int{1, rows}, m.s)
+		if err != nil {
+			return nil, err
+		}
+		defer r2.Free()
+		ringPos = r2
+	}
 	st := &compiledState{
-		pos:     tensor.Array(in[1]),
-		ringPos: tensor.Array(in[2]),
+		pos:     pos,
+		ringPos: ringPos,
+		rows:    rows,
 		kBufs:   make([]tensor.Array, slots),
 		vBufs:   make([]tensor.Array, slots),
 		convs:   make([]convWindows, slots),
@@ -51,7 +75,7 @@ func (m *Model) compiledDecodeBody(in []*mlx.Array) ([]*mlx.Array, error) {
 		return nil, fmt.Errorf("inkling2: compiled embed: %w", err)
 	}
 	defer h.Free()
-	h, err = m.b.Reshape(h, []int{1, 1, cfg.HiddenSize}, m.s)
+	h, err = m.b.Reshape(h, []int{1, st.rows, cfg.HiddenSize}, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("inkling2: compiled embed reshape: %w", err)
 	}
@@ -61,17 +85,22 @@ func (m *Model) compiledDecodeBody(in []*mlx.Array) ([]*mlx.Array, error) {
 		return nil, fmt.Errorf("inkling2: compiled embed norm: %w", err)
 	}
 
-	blocks, err := m.b.Zeros([]int{0, 1, 1, cfg.HiddenSize}, tensor.Float32, m.s)
+	blocks, err := m.b.Zeros([]int{0, 1, st.rows, cfg.HiddenSize}, tensor.Float32, m.s)
 	if err != nil {
 		h.Free()
 		return nil, fmt.Errorf("inkling2: compiled block init: %w", err)
 	}
 
+	visit := 0
 	run := func(layer int, messages tensor.Array, slot int) error {
 		next, nb, err := m.compiledRunLayer(st, m.w.layers[layer], h, blocks, messages, slot)
 		if err != nil {
 			return err
 		}
+		if scratchVisitHook != nil && visit < scratchVisitLimit {
+			scratchVisitHook(visit, st.rows, h, next, st.kBufs[slot], st.vBufs[slot], st.convs[slot])
+		}
+		visit++
 		h.Free()
 		h = next
 		if nb != nil {
@@ -148,7 +177,12 @@ func (m *Model) compiledDecodeBody(in []*mlx.Array) ([]*mlx.Array, error) {
 		}
 	}
 
-	logits, err := m.logitsFromHidden(h, blocks, 1, nil)
+	var logits tensor.Array
+	if st.rows == 1 {
+		logits, err = m.logitsFromHidden(h, blocks, 1, nil)
+	} else {
+		logits, err = m.logitsFromHiddenRows(h, blocks, st.rows)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -173,8 +207,18 @@ func (m *Model) compiledDecodeBody(in []*mlx.Array) ([]*mlx.Array, error) {
 		}
 	}
 	outs = append(outs, retain(capped))
+	if withConvIn {
+		for slot := 0; slot < slots; slot++ {
+			for _, w := range st.convIn[slot] {
+				outs = append(outs, retain(w))
+			}
+		}
+	}
 	return outs, nil
 }
+
+// scratchVisitHook, when set, observes the first visits' outputs (tests).
+var scratchVisitHook func(visit, rows int, pre, post, k, v tensor.Array, convs convWindows)
 
 // compiledState is the per-slot cache state during one body run. Every slot
 // is replaced as its layer visit runs.
@@ -185,6 +229,13 @@ type compiledState struct {
 	pos     tensor.Array
 	ringPos tensor.Array // pos mod the local slots' ring length
 
+	// rows is the number of query rows the step advances: 1 for decode, k
+	// for a speculative verify. pos and ringPos are [rows], the step's
+	// positions pos0 .. pos0+rows-1 and their ring residues. convIn, when
+	// rows > 1, records each slot's conv-input rows for rollback.
+	rows   int
+	convIn []convWindows
+
 	stepTables
 }
 
@@ -192,21 +243,21 @@ type compiledState struct {
 // depend on nothing but pos and the buffer sizes, so they are built once per
 // step instead of once per visit. The full tables serve the full-attention
 // slots, indexed by position; the ring tables serve the local slots, indexed
-// by position mod ring length.
+// by position mod ring length. With rows query rows the tables are
+// [1,1,rows,*], one per row.
 type stepTables struct {
-	writeAt  tensor.Array // [1] int32, pos
-	fullBand tensor.Array // [1,1,1,cap] additive causal mask
-	distIdx  tensor.Array // [1,1,1,cap] int32 relative-bias column per key
-	distMask tensor.Array // [1,1,1,cap] 1 where the distance is in range
+	writeAt  tensor.Array // [1] int32, pos0 (the rows land at pos0 .. pos0+rows-1)
+	fullBand tensor.Array // [1,1,rows,cap] additive causal mask
+	distIdx  tensor.Array // [1,1,rows,cap] int32 relative-bias column per key
+	distMask tensor.Array // [1,1,rows,cap] 1 where the distance is in range
 
-	ringWriteAt tensor.Array // [1] int32, pos mod ring
-	ringBand    tensor.Array // [1,1,1,ring] additive mask for unwritten slots
-	ringDistIdx tensor.Array // [1,1,1,ring] int32 distance of each slot's key
-	ringOnes    tensor.Array // [1,1,1,ring] all ones: every ring distance is in the bank
+	ringWriteAt tensor.Array // [rows] int32, ring residue of each row
+	ringBand    tensor.Array // [1,1,rows,ring] additive mask for unwritten slots
+	ringDistIdx tensor.Array // [1,1,rows,ring] int32 distance of each slot's key
+	ringOnes    tensor.Array // [1,1,rows,ring] all ones: every ring distance is in the bank
 
-	// tau is the full-attention layers' log-scale factor at this step's
-	// position, 1 + alpha*log(max((pos+1)/floor, 1)), as a [1] array. One
-	// computation per step serves every q and rel clip that needs it.
+	// tau is the full-attention layers' log-scale factor at each row's
+	// position, 1 + alpha*log(max((pos+1)/floor, 1)), as a [rows] array.
 	tau tensor.Array
 }
 
@@ -251,14 +302,18 @@ func (m *Model) buildTau(posFlat tensor.Array) (tensor.Array, error) {
 
 func (m *Model) buildStepTables(st *compiledState) error {
 	b, s := m.b, m.s
-	posFlat, err := b.Reshape(st.pos, []int{1}, s)
+	rows := st.rows
+	posFlat, err := b.Reshape(st.pos, []int{rows}, s)
 	if err != nil {
 		return err
 	}
 	defer posFlat.Free()
 
 	capacity := m.cd.capacity
-	st.writeAt = b.RetainArray(posFlat)
+	st.writeAt, err = b.Slice(posFlat, []int{0}, []int{1}, []int{1}, s)
+	if err != nil {
+		return err
+	}
 	if st.fullBand, err = m.causalBand(capacity, st.pos); err != nil {
 		return err
 	}
@@ -271,7 +326,12 @@ func (m *Model) buildStepTables(st *compiledState) error {
 	}
 	defer rg.Free()
 	extent := m.w.layers[0].attn.relProj.Shape()[1]
-	dist, err := b.Subtract(posFlat, rg, s)
+	posCol, err := b.Reshape(posFlat, []int{rows, 1}, s)
+	if err != nil {
+		return err
+	}
+	defer posCol.Free()
+	dist, err := b.Subtract(posCol, rg, s)
 	if err != nil {
 		return err
 	}
@@ -305,7 +365,7 @@ func (m *Model) buildStepTables(st *compiledState) error {
 	if err != nil {
 		return err
 	}
-	st.distIdx, err = b.Reshape(idx, []int{1, 1, 1, capacity}, s)
+	st.distIdx, err = b.Reshape(idx, []int{1, 1, rows, capacity}, s)
 	idx.Free()
 	if err != nil {
 		return err
@@ -314,7 +374,7 @@ func (m *Model) buildStepTables(st *compiledState) error {
 	if err != nil {
 		return err
 	}
-	st.distMask, err = b.Reshape(maskF, []int{1, 1, 1, capacity}, s)
+	st.distMask, err = b.Reshape(maskF, []int{1, 1, rows, capacity}, s)
 	maskF.Free()
 	if err != nil {
 		return err
@@ -331,7 +391,8 @@ func (m *Model) buildStepTables(st *compiledState) error {
 // than the window, so every written slot is inside it.
 func (m *Model) buildRingTables(st *compiledState, ring int, posFlat tensor.Array) error {
 	b, s := m.b, m.s
-	ringFlat, err := b.Reshape(st.ringPos, []int{1}, s)
+	rows := st.rows
+	ringFlat, err := b.Reshape(st.ringPos, []int{rows}, s)
 	if err != nil {
 		return err
 	}
@@ -343,7 +404,12 @@ func (m *Model) buildRingTables(st *compiledState, ring int, posFlat tensor.Arra
 		return err
 	}
 	defer rg.Free()
-	raw, err := b.Subtract(ringFlat, rg, s)
+	ringCol, err := b.Reshape(ringFlat, []int{rows, 1}, s)
+	if err != nil {
+		return err
+	}
+	defer ringCol.Free()
+	raw, err := b.Subtract(ringCol, rg, s)
 	if err != nil {
 		return err
 	}
@@ -373,19 +439,24 @@ func (m *Model) buildRingTables(st *compiledState, ring int, posFlat tensor.Arra
 		return err
 	}
 	defer dist.Free()
-	if st.ringDistIdx, err = b.Reshape(dist, []int{1, 1, 1, ring}, s); err != nil {
+	if st.ringDistIdx, err = b.Reshape(dist, []int{1, 1, rows, ring}, s); err != nil {
 		return err
 	}
 
-	written, err := mlx.LessEqual(dist.(*mlx.Array), posFlat.(*mlx.Array), s.(*mlx.Stream))
+	posCol, err := b.Reshape(posFlat, []int{rows, 1}, s)
+	if err != nil {
+		return err
+	}
+	defer posCol.Free()
+	written, err := mlx.LessEqual(dist.(*mlx.Array), posCol.(*mlx.Array), s.(*mlx.Stream))
 	if err != nil {
 		return err
 	}
 	defer written.Free()
-	if st.ringBand, err = m.additiveMask(written, ring); err != nil {
+	if st.ringBand, err = m.additiveMaskRows(written, ring, rows); err != nil {
 		return err
 	}
-	if st.ringOnes, err = m.b.Zeros([]int{1, 1, 1, ring}, tensor.Float32, s); err != nil {
+	if st.ringOnes, err = b.Zeros([]int{1, 1, rows, ring}, tensor.Float32, s); err != nil {
 		return err
 	}
 	ones, err := m.b.Add(st.ringOnes, m.o.scalar(1), s)
@@ -396,3 +467,30 @@ func (m *Model) buildRingTables(st *compiledState, ring int, posFlat tensor.Arra
 	st.ringOnes = ones
 	return nil
 }
+
+// logitsFromHiddenRows is logitsFromHidden for a multi-row step: the final
+// norm, block-residual attention and vocabulary head run on every row and
+// the result is [1, rows, V], one logits row per query row.
+func (m *Model) logitsFromHiddenRows(h, blocks tensor.Array, rows int) (tensor.Array, error) {
+	cfg := m.cfg
+	o := m.o
+	finalNormed, err := o.unweightedRMSNorm(h, float32(cfg.RMSNormEPS), nil)
+	if err != nil {
+		return nil, fmt.Errorf("inkling2: final_input norm: %w", err)
+	}
+	defer finalNormed.Free()
+	h, err = m.blockAttention(m.w.finalInputQuery, blocks, finalNormed)
+	if err != nil {
+		return nil, fmt.Errorf("inkling2: final_input: %w", err)
+	}
+	defer h.Free()
+	h, err = o.rmsNorm(h, m.w.finalNorm, float32(cfg.RMSNormEPS))
+	if err != nil {
+		return nil, fmt.Errorf("inkling2: final norm: %w", err)
+	}
+	defer h.Free()
+	return m.logitsW.Logits(h, m.b, m.s)
+}
+
+// scratchVisitLimit bounds the visits scratchVisitHook observes (tests).
+var scratchVisitLimit = 3

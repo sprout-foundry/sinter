@@ -137,13 +137,21 @@ func (m *Model) applyMessageGate(gate *messageGateWeights, x, messages tensor.Ar
 	if gate == nil {
 		return m.b.RetainArray(msg), nil
 	}
+	if shape[1] > 1 {
+		// A slot of several rows is strided; the kernels read packed rows.
+		packed, perr := m.o.packed(msg)
+		if perr != nil {
+			return nil, perr
+		}
+		msg.Free()
+		msg = packed
+	}
 
-	if shape[0] == 1 && shape[1] == 1 {
-		// One token of one batch: the message kernels write fixed [1,1,*]
-		// outputs, so anything else takes the op-by-op path below.
-		// One token: one kernel normalizes x and the message into the
-		// down projection's input, and one applies the gate mix after the
-		// up projection.
+	if shape[0] == 1 && shape[1] >= 1 && shape[1] <= 8 && x.Dtype() == msg.Dtype() {
+		// Up to a few packed rows: one kernel normalizes x and the message
+		// into the down projection's input, and one applies the gate mix
+		// after the up projection. Longer or strided sequences take the
+		// op-by-op path below.
 		cat, kerr := m.messageNorm(x, msg, float32(m.cfg.RMSNormEPS))
 		if kerr == nil {
 			out, gerr := m.messageGateForward(gate, cat, x, msg)
@@ -315,6 +323,10 @@ func (m *Model) moe(mw *moeWeights, x tensor.Array) (tensor.Array, error) {
 		return m.moeSorted(mw, flat, idx, normed, shape)
 	}
 
+	if seqLen > 1 && m.fusedExpertFits(mw.gateUp) && m.fusedExpertFits(mw.down) {
+		return m.moePairs(mw, flat, idx, normed, shape, k)
+	}
+
 	// Expert matmuls via gather_qmm: [L, 1, 1, H] x [E, out, in].
 	x3, err := m.b.Reshape(flat, []int{seqLen, 1, 1, hidden}, m.s)
 	if err != nil {
@@ -336,6 +348,81 @@ func (m *Model) moe(mw *moeWeights, x tensor.Array) (tensor.Array, error) {
 	defer w4.Free()
 
 	weighted, err := m.b.Multiply(down, w4, m.s)
+	if err != nil {
+		return nil, fmt.Errorf("moe weight apply: %w", err)
+	}
+	defer weighted.Free()
+
+	summed, err := m.b.Sum(weighted, []int{1, 2}, false, m.s)
+	if err != nil {
+		return nil, fmt.Errorf("moe sum: %w", err)
+	}
+	defer summed.Free()
+
+	return m.b.Reshape(summed, []int{shape[0], seqLen, hidden}, m.s)
+}
+
+// fusedExpertFits reports whether gatherExpert would run the expert
+// through the fused NVFP4 matvec, given the expert's weights alone.
+func (m *Model) fusedExpertFits(e *expertWeight) bool {
+	return !noFusedExpert && e.mode == "nvfp4" && e.bits == 4 && e.groupSize == 16 && e.globalSc != nil
+}
+
+// moePairs is the experts half of moe for a few tokens with fused-kernel
+// experts: every (token, expert) pair becomes its own row, the token's
+// hidden state repeated, in the token-major order of idx, so the one-token
+// matvec runs all pairs in one launch. x is flat [L, H], idx and normed
+// are [L, k].
+func (m *Model) moePairs(mw *moeWeights, flat, idx, normed tensor.Array, shape []int, k int) (tensor.Array, error) {
+	seqLen := shape[1]
+	hidden := shape[len(shape)-1]
+
+	// Each token's row repeats k times through a broadcast add.
+	xr, err := m.b.Reshape(flat, []int{seqLen, 1, 1, 1, hidden}, m.s)
+	if err != nil {
+		return nil, fmt.Errorf("moe x repeat reshape: %w", err)
+	}
+	defer xr.Free()
+	reps, err := m.b.Zeros([]int{seqLen, k, 1, 1, hidden}, flat.Dtype(), m.s)
+	if err != nil {
+		return nil, fmt.Errorf("moe x repeat: %w", err)
+	}
+	defer reps.Free()
+	xp, err := m.b.Add(xr, reps, m.s)
+	if err != nil {
+		return nil, fmt.Errorf("moe x repeat add: %w", err)
+	}
+	defer xp.Free()
+	x3, err := m.b.Reshape(xp, []int{seqLen * k, 1, 1, hidden}, m.s)
+	if err != nil {
+		return nil, fmt.Errorf("moe x pairs reshape: %w", err)
+	}
+	defer x3.Free()
+	idxP, err := m.b.Reshape(idx, []int{1, seqLen * k}, m.s)
+	if err != nil {
+		return nil, fmt.Errorf("moe idx pairs reshape: %w", err)
+	}
+	defer idxP.Free()
+
+	down, err := m.expertMLP(mw, x3, idxP, false)
+	if err != nil {
+		return nil, err
+	}
+	defer down.Free()
+
+	// down is [L*k, 1, 1, H]; weight by the router scores and sum over k.
+	d5, err := m.b.Reshape(down, []int{seqLen, k, 1, 1, hidden}, m.s)
+	if err != nil {
+		return nil, fmt.Errorf("moe down reshape: %w", err)
+	}
+	defer d5.Free()
+	w4, err := m.b.Reshape(normed, []int{seqLen, k, 1, 1, 1}, m.s)
+	if err != nil {
+		return nil, fmt.Errorf("moe weight reshape: %w", err)
+	}
+	defer w4.Free()
+
+	weighted, err := m.b.Multiply(d5, w4, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("moe weight apply: %w", err)
 	}

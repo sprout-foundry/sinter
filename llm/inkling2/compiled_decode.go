@@ -349,6 +349,7 @@ func (m *Model) ForwardDecodeCompiled(tokenArr tensor.Array, pos int) (tensor.Ar
 
 // ReleaseCompiledDecode frees the compiled closure and all owned state.
 func (m *Model) ReleaseCompiledDecode() {
+	m.ReleaseCompiledVerify()
 	if m.cd == nil {
 		return
 	}

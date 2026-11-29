@@ -22,6 +22,7 @@ type ops struct {
 	// runs 48 visits per token, so allocating them inline would churn
 	// hundreds of one-element arrays per decode step.
 	scalars map[float32]tensor.Array
+	ones    map[tensor.Dtype]tensor.Array
 
 	// onesRows caches the all-ones rows the clip kernel uses as a neutral
 	// scale, by row width. zeroVecs holds the neutral residuals for the conv
@@ -31,6 +32,34 @@ type ops struct {
 }
 
 // scalar returns a cached one-element array holding v.
+// one returns the scalar 1 in dtype dt, so a multiply by it copies an array
+// into a packed, contiguous result without changing its dtype.
+func (o *ops) one(dt tensor.Dtype) tensor.Array {
+	if o.ones == nil {
+		o.ones = map[tensor.Dtype]tensor.Array{}
+	}
+	if a, ok := o.ones[dt]; ok {
+		return a
+	}
+	a := o.scalar(1)
+	if dt != tensor.Float32 {
+		c, err := o.b.AsType(a, dt, o.s)
+		if err != nil {
+			panic(fmt.Sprintf("inkling2: one %v: %v", dt, err))
+		}
+		a = c
+	}
+	o.ones[dt] = a
+	return a
+}
+
+// packed returns x as a packed, contiguous copy: the fused kernels index
+// their inputs as consecutive rows, which a column slice of a wider array
+// is not once it has more than one row.
+func (o *ops) packed(x tensor.Array) (tensor.Array, error) {
+	return o.b.Multiply(x, o.one(x.Dtype()), o.s)
+}
+
 func (o *ops) scalar(v float32) tensor.Array {
 	if a, ok := o.scalars[v]; ok {
 		return a
@@ -91,6 +120,9 @@ func (o *ops) unweightedRMSNorm(x tensor.Array, eps float32, outShape []int) (te
 	if err != nil {
 		return nil, fmt.Errorf("unweighted rms norm: %w", err)
 	}
+	if isHeadsMajor(outShape) {
+		return o.headsMajorFallback(out, nil, outShape)
+	}
 	return out, nil
 }
 
@@ -108,14 +140,40 @@ func (o *ops) l2ClipScaled(x, scale tensor.Array, threshold float32, outShape []
 	if out, err := o.m.fusedL2Clip(x, scale, threshold, 1, outShape); err == nil {
 		return out, nil
 	}
-	return o.l2ClipOps(x, scale, threshold)
+	out, err := o.l2ClipOps(x, scale, threshold)
+	return o.headsMajorFallback(out, err, outShape)
+}
+
+// headsMajorFallback finishes an op-form result for a heads-major outShape
+// ([1, heads, rows, D]): the op form works in x's [rows, heads, D] layout,
+// so the result is transposed. Other outShapes pass through.
+func (o *ops) headsMajorFallback(out tensor.Array, err error, outShape []int) (tensor.Array, error) {
+	if err != nil {
+		return nil, err
+	}
+	if !isHeadsMajor(outShape) {
+		return out, nil
+	}
+	tr, terr := o.b.TransposeAxes(out, []int{0, 2, 1, 3}, o.s)
+	out.Free()
+	if terr != nil {
+		return nil, terr
+	}
+	return tr, nil
+}
+
+// isHeadsMajor reports whether outShape is a [1, heads, rows, D] layout.
+func isHeadsMajor(outShape []int) bool {
+	return len(outShape) == 4 && outShape[0] == 1 && outShape[2] > 1
 }
 
 // l2ClipScaledTau is l2ClipScaled followed by a factor applied after the
 // clip (the full layers' log scale), in one kernel.
 func (o *ops) l2ClipScaledTau(x, scale, tau tensor.Array, threshold float32, outShape []int) (tensor.Array, error) {
-	if tau != nil && tau.Size() == 1 && tau.Dtype() == tensor.Float32 {
-		if out, err := o.m.fusedL2ClipTau(x, scale, tau, threshold, outShape); err == nil {
+	// The kernel reads tau per query row, so a [rows] tau is fine too.
+	if tau != nil && tau.Dtype() == tensor.Float32 {
+		out, err := o.m.fusedL2ClipTau(x, scale, tau, threshold, outShape)
+		if err == nil {
 			return out, nil
 		}
 	}
@@ -131,6 +189,14 @@ func (o *ops) l2ClipScaledTau(x, scale, tau tensor.Array, threshold float32, out
 	factorShape := make([]int, rank)
 	for i := range factorShape {
 		factorShape[i] = 1
+	}
+	// x is [1, heads, rows, D] (q) or [1, rows, heads, D] (rel): the tau
+	// axis is the one whose length matches it.
+	switch {
+	case rank == 4 && out.Shape()[2] == tau.Size():
+		factorShape[2] = tau.Size()
+	case rank == 4 && out.Shape()[1] == tau.Size():
+		factorShape[1] = tau.Size()
 	}
 	f4, err := o.b.Reshape(tau, factorShape, o.s)
 	if err != nil {

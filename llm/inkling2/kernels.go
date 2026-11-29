@@ -203,6 +203,11 @@ func (m *Model) fusedBlockAttention(query, blocks, h tensor.Array) (tensor.Array
 	if query.Dtype() != tensor.Float32 || h.Dtype() != tensor.Float32 {
 		return nil, fmt.Errorf("inkling2: depth attention needs float32 inputs")
 	}
+	// MLX elides a kernel fed a zero-size input, so an empty block stack
+	// must take the op-by-op path.
+	if blocks.Size() == 0 {
+		return nil, fmt.Errorf("inkling2: depth attention has no blocks")
+	}
 	b, s, err := m.kernelBackend()
 	if err != nil {
 		return nil, err
@@ -392,7 +397,7 @@ const l2ClipSource = `
     size_t row = thread_position_in_grid.x / 32;
     uint lane = thread_index_in_simdgroup;
     const device T* xp = x + row * D;
-    const device ST* sc = scale + (H > 1 ? (row - (row / H) * H) * D : 0);
+    const device ST* sc = scale + (SCALED && H > 1 ? (row - (row / H) * H) * D : 0);
     float v[PER];
     float ss = 0.0f;
     for (int i = 0; i < PER; i++) {
@@ -401,8 +406,15 @@ const l2ClipSource = `
         ss += v[i] * v[i];
     }
     float norm = metal::sqrt(simd_sum(ss));
-    float r = min(thresh[0] / (norm + 1e-6f), 1.0f) * tau[0];
-    device T* op = out + row * D;
+    // The heads of one query row are consecutive, so row / H is the query
+    // row; TAU_PER_ROW selects a per-row tau.
+    float r = min(thresh[0] / (norm + 1e-6f), 1.0f) * tau[TAU_PER_ROW ? row / H : 0];
+    // HM lays the output out heads-major: [heads, rows, D] from [rows, heads, D].
+    size_t orow = row;
+    if (HM) {
+        orow = (row % H) * ROWS + (row / H);
+    }
+    device T* op = out + orow * D;
     for (int i = 0; i < PER; i++) {
         int d = lane + 32 * i;
         if (d < D) {
@@ -429,7 +441,8 @@ const rmsNormRowSource = `
         ss += v[i] * v[i];
     }
     float inv = metal::rsqrt(simd_sum(ss) / D + eps[0]);
-    device OutT* op = out + row * D;
+    size_t orow = HM ? (row - (row / H) * H) * ROWS + row / H : row;
+    device OutT* op = out + orow * D;
     for (int i = 0; i < PER; i++) {
         int d = lane + 32 * i;
         if (d < D) {
@@ -504,13 +517,15 @@ func (m *Model) fusedL2ClipTau(x, scale, tau tensor.Array, threshold float32, ou
 	}
 	// The kernel addresses rows in memory order, so x's own shape does not
 	// matter; the per-head scale is indexed by row modulo the head count.
+	scaled := scale != nil
 	heads := 1
-	if scale != nil {
+	if scaled {
 		if scale.Size()%d != 0 {
 			return nil, fmt.Errorf("inkling2: l2 clip scale %v does not match rows of %d", scale.Shape(), d)
 		}
 		heads = scale.Size() / d
 	}
+	tauPerRow := tau.Size() > 1
 	_, s, err := m.kernelBackend()
 	if err != nil {
 		return nil, err
@@ -520,7 +535,7 @@ func (m *Model) fusedL2ClipTau(x, scale, tau tensor.Array, threshold float32, ou
 	if err != nil {
 		return nil, err
 	}
-	if scale == nil {
+	if !scaled {
 		if scale, err = m.onesRow(d); err != nil {
 			return nil, err
 		}
@@ -545,7 +560,33 @@ func (m *Model) fusedL2ClipTau(x, scale, tau tensor.Array, threshold float32, ou
 	if err := cfg.AddTemplateArgInt("D", d); err != nil {
 		return nil, err
 	}
+	qrows := 1
+	if tauPerRow {
+		qrows = tau.Size()
+	}
+	// A heads-major outShape [1, heads, rows, D] fixes both counts.
+	hm := false
+	if isHeadsMajor(outShape) && len(shape) == 4 && shape[2] == outShape[1] {
+		hm = true
+		heads, qrows = outShape[1], outShape[2]
+	}
 	if err := cfg.AddTemplateArgInt("H", heads); err != nil {
+		return nil, err
+	}
+	if err := cfg.AddTemplateArgInt("ROWS", qrows); err != nil {
+		return nil, err
+	}
+	hmInt := 0
+	if hm {
+		hmInt = 1
+	}
+	if err := cfg.AddTemplateArgInt("HM", hmInt); err != nil {
+		return nil, err
+	}
+	if err := cfg.AddTemplateArgBool("TAU_PER_ROW", tauPerRow && qrows > 1); err != nil {
+		return nil, err
+	}
+	if err := cfg.AddTemplateArgBool("SCALED", scaled); err != nil {
 		return nil, err
 	}
 	if err := cfg.AddTemplateArgDtype("T", mlx.Dtype(x.Dtype())); err != nil {
@@ -600,6 +641,22 @@ func (m *Model) fusedRMSRows(x tensor.Array, eps float32, dt tensor.Dtype, outSh
 		return nil, err
 	}
 	if err := cfg.AddTemplateArgInt("D", d); err != nil {
+		return nil, err
+	}
+	// headsMajor: outShape [1, heads, rows, D] with rows > 1 from an x of
+	// [rows, heads, D] rows.
+	hm, heads := false, 1
+	// x must itself be [.., rows, heads, D] for the transpose to be right.
+	if os := outShape; isHeadsMajor(os) && len(shape) == 4 && shape[2] == os[1] {
+		hm, heads = true, os[1]
+	}
+	if err := cfg.AddTemplateArgInt("H", heads); err != nil {
+		return nil, err
+	}
+	if err := cfg.AddTemplateArgInt("ROWS", rows/heads); err != nil {
+		return nil, err
+	}
+	if err := cfg.AddTemplateArgBool("HM", hm); err != nil {
 		return nil, err
 	}
 	if err := cfg.AddTemplateArgDtype("T", mlx.Dtype(x.Dtype())); err != nil {
