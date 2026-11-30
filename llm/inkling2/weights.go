@@ -448,8 +448,8 @@ func loadExpertWeight(sf *llm.SafetensorsFile, base string, b tensor.Backend, s 
 func loadMessageGate(sf *llm.SafetensorsFile, p string, b tensor.Backend, s tensor.Stream) (*messageGateWeights, error) {
 	g := &messageGateWeights{}
 	var err error
-	// The gate projections are stored in fp32 and are small; load them full
-	// precision regardless of the checkpoint's quantization.
+	// The gate projections are small and not quantized; the checkpoint
+	// stores down_proj in bf16 and the two up projections in fp32.
 	if g.down, err = llm.LoadLinear(sf, p+".down_proj.weight", b, s, nil); err != nil {
 		return nil, fmt.Errorf("%s down_proj: %w", p, err)
 	}
