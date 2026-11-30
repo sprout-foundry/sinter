@@ -102,7 +102,7 @@ var ModelCatalog = []CatalogModel{
 		MinRAMSelect:    0,
 		MinRAMSuggested: 1,
 		Adapter: &AdapterSource{
-			HFRepo: "sprout-foundry/lfm3-sprout-adapters",
+			HFRepo: "SproutFoundry/lfm3-sprout-adapters",
 			File:   "lfm3-vl-2b/lora_sprout.safetensors",
 			SHA256: "35ebd135897b3a9d096b3ca262e472cea428e964d54d2a987871c8d9653f3794",
 		},

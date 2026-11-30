@@ -323,6 +323,39 @@ engineering is a dead end for this model; the levers that remain are
 model choice, decoding, or harness guardrails (turn caps, off-task
 detection). The lite prompt stays as it is.
 
+### The sprout adapter fixes the scope failure
+
+Prompting was a dead end, so the fix is a LoRA. Trained on sprout agent
+sessions rendered in the LFM3 chat template (tool-call format included)
+and gated on held-out sessions — pipeline, gate and proof in
+`sprout-training-data/docs/LFM3_SFT_PROOF.md`. Through the same sprout
+battery:
+
+| | agentic | quality | the `cmd_fail_recover` trajectory |
+|---|---|---|---|
+| base | 8/9 | 7/10 | `shell_command,read_file,edit_file,write_file,…,search,list_dir` — repairs, never answers |
+| **adapter** | **9/9** | **9/10** | `shell_command,read_file` → states the cause, stops |
+
+Held up across the full battery, a held-out scope test, the vision path
+and latency (no decode-speed cost). Vision, the 30K-context recall and
+the quant-flatness results above are all *base-model* numbers; the
+adapter doesn't change them.
+
+**Shipping it.** `CatalogModel.Adapter` names a LoRA in a sprout-owned
+HF repo (`SproutFoundry/lfm3-sprout-adapters`), pinned by sha256.
+sprout's `EnsureModel` fetches it into the model dir under its bare name
+after the base download, and — the part that matters — **also on an
+install that predates it**: `NeedsDownload()` is true when the weights
+are present but the adapter isn't, so the boot path fetches a 5 MB file
+instead of re-downloading 1.5 GB. That fetch is best-effort on an
+installed model (offline must not stop a model that ran yesterday), and
+a file that fails the pin is removed before any fetch so the loader can
+never merge an unverified adapter. The repo is the first under the
+`SproutFoundry` HF org; `scripts/publish_lfm3_adapter.sh` in
+`sprout-training-data` creates, uploads and verifies against the catalog
+pin. It is private until the org owner makes it public — anonymous
+downloads (every end user) 404 until then.
+
 ### LFM3 compiled decode
 
 LFM3 was the only MLX architecture without a compiled decode closure, so
