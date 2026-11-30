@@ -83,13 +83,40 @@ func (m *Model) decode(tokenID, pos int, cache *llm.KVCache) (tensor.Array, erro
 		return nil, err
 	}
 	defer ids.Free()
-	logits, err := m.forward(ids, 1, pos+m.posDelta, cache)
+	logits, err := m.forward(ids, 1, pos, cache)
 	if err != nil {
 		return nil, err
 	}
 	// forward returns the last position's logits; a single-token call is
 	// already that, so the extra slice forward applies is a no-op view.
 	return logits, nil
+}
+
+// ForwardDecodeArgmaxArray is the array-in/array-out form of
+// ForwardDecodeArgmax. It reads the token back rather than chaining
+// lazily; the engine's compiled-decode loop takes over after the first
+// step, so this only has to satisfy the interface contract.
+func (m *Model) ForwardDecodeArgmaxArray(tokenArr tensor.Array, pos int, cache *llm.KVCache) (tensor.Array, error) {
+	data, err := tokenArr.Int64Data()
+	if err != nil {
+		return nil, fmt.Errorf("lfm3: read token array: %w", err)
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("lfm3: empty token array")
+	}
+	next, err := m.ForwardDecodeArgmax(int(data[0]), pos, cache)
+	if err != nil {
+		return nil, err
+	}
+	arr, err := m.backend.NewArrayFromInt64([]int64{int64(next)}, []int{1, 1})
+	if err != nil {
+		return nil, err
+	}
+	if err := arr.AsyncEval(); err != nil {
+		arr.Free()
+		return nil, err
+	}
+	return arr, nil
 }
 
 // forward runs the embedding lookup and every layer, returning logits for

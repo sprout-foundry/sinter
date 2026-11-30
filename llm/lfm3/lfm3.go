@@ -42,7 +42,10 @@ type Model struct {
 	// the embedding lookup during ForwardPrefillImages.
 	imgFeatures tensor.Array
 	imgSpans    []llm.ImageInput
-	posDelta    int
+
+	// cd is the compiled decode closure state; nil unless a generation is
+	// between PrepareCompiledDecode and ReleaseCompiledDecode.
+	cd *compiledDecode
 }
 
 // CacheSlots is the number of KV/state slots the model needs: one per layer.
@@ -258,6 +261,7 @@ func (m *Model) ropeTable(theta float64, partial float32, s tensor.Stream) (tens
 }
 
 func (m *Model) FreeWeights() {
+	m.ReleaseCompiledDecode()
 	if m.w == nil {
 		return
 	}

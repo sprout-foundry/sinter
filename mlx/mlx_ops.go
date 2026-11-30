@@ -314,12 +314,20 @@ func RandomNormal(shape []int, dtype Dtype, loc, scale float32, key *Array, s *S
 
 // SliceUpdate writes update into src at the region [start, stop) and returns
 // a new array sharing src's buffer. For the KV cache this performs an
-// in-place-style write of one token into a preallocated buffer.
+// in-place-style write of one token into a preallocated buffer. The strides
+// are unit and must match start/stop in length, since MLX requires one index
+// per dimension.
 func SliceUpdate(src, update *Array, start, stop []int, s *Stream) (*Array, error) {
+	if len(start) != len(stop) || len(start) != src.Ndim() {
+		return nil, fmt.Errorf("slice_update: got %d start and %d stop indices for a %d-d array", len(start), len(stop), src.Ndim())
+	}
 	out := newOutput()
 	startPtr, _ := cIntPtrs(start)
 	stopPtr, _ := cIntPtrs(stop)
-	strides := []int{1, 1, 1, 1}
+	strides := make([]int, len(start))
+	for i := range strides {
+		strides[i] = 1
+	}
 	stridesPtr, _ := cIntPtrs(strides)
 	rc := C.mlx_slice_update(&out, src.cHandle(), update.cHandle(),
 		startPtr, C.size_t(len(start)), stopPtr, C.size_t(len(stop)), stridesPtr, C.size_t(len(strides)), s.cHandle())

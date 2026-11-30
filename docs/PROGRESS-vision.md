@@ -9,9 +9,10 @@ established so they are not repeated.
 
 ## Where things stand
 
-- **sinter v0.9.1** is tagged and pushed: v0.9.0's LFM3 / LFM3-VL
-  architecture plus the LFM3-VL-2B catalog entry and the doubled-BOS fix.
-- **sprout** is on `sinter v0.9.1` with LFM3 registered, LFM3 tool
+- **sinter v0.9.3** is tagged and pushed: v0.9.0's LFM3 / LFM3-VL
+  architecture, the LFM3-VL-2B catalog entry (5-bit default since v0.9.2),
+  the doubled-BOS fix, and LFM3 compiled decode (+20-40% greedy decode).
+- **sprout** is on a sinter release with LFM3 registered, LFM3 tool
   declarations in the template's own format, and a vision path in the
   local provider gated on the loaded model.
 - MLX is the product path (M1 Max, 64GB, 400 GB/s). GGML is secondary and
@@ -226,6 +227,55 @@ write-then-verify, vision→color tool, vision→OCR tool). Harness:
   name the tool and action plainly work on all variants. 4bit also
   *claims* it called the tool without emitting a call.
 - **5bit is the pick**: bf16-equivalent behavior at 1.5 GB.
+
+### LFM3 compiled decode
+
+LFM3 was the only MLX architecture without a compiled decode closure, so
+every greedy step re-walked the graph from Go. On a 2B model that per-step
+dispatch overhead is a large share of each step, which is why the win is
+bigger here than on the large models:
+
+| prompt | eager | compiled | |
+|---|---|---|---|
+| ~20 tok | 137 tok/s | 164-196 tok/s | +20-40% |
+| ~330 tok | 138 tok/s | 192 tok/s | +39% |
+
+`llm/lfm3/compiled_decode_{mlx,body_mlx}.go`, modeled on qwen2's. Two
+things qwen2 does not have, both handled in-graph so every trace shape is
+constant:
+
+- **Conv layers** carry a `[1, kernel-1, hidden]` window. The closure
+  input is the window, the conv sees `[window ‖ u]`, and the output window
+  is `[window[1:] ‖ u]` — a fixed-shape shift, no host write.
+- **Sliding-attention layers** attend over the whole padded buffer behind
+  a band mask (`pos-window+1 <= idx <= pos`) instead of slicing K/V per
+  step. The band is the sum of two `-inf`/`0` masks, since the mlx binding
+  exposes no logical AND.
+
+Parity follows the engine standard (`llm.TestCompiledDecodeParityLiveModel`):
+compiled must run, be deterministic, and be coherent; token identity with
+eager is asserted on a short prompt (300/300 through the window boundary)
+and reported, not asserted, on a long one. The long prompt agrees for ~130
+tokens and then flips a close argmax — eager attends over a sliced window,
+compiled over a masked fixed-capacity buffer, and the Steel kernel
+accumulates bf16 partial sums in a shape-dependent order. Measured on one
+step: logits maxDiff 0.0625, meanDiff 0.0087 (below the quantization noise
+floor), argmax equal.
+
+Gotchas found on the way:
+
+- `cache.CachedLen()` reports 0 right after a Store-prefill; the engine's
+  `promptLen` argument is the authoritative count. The eager buffers are
+  also over-allocated past the real tokens, so copy the first `promptLen`
+  rows only.
+- `mlx.SliceUpdate` hardcoded 4 unit strides, so it rejected the 3-D conv
+  window. It now derives strides from `len(start)` and asserts the index
+  count matches the array's rank. Behavior-preserving for every existing
+  4-D caller (qwen2/qwen35 parity tests pass).
+- The compiled and GPU-argmax paths both require `Temperature == 0 &&
+  RepetitionPenalty == 0`. `DefaultGenerateConfig` is 0.6 / 1.1, so any
+  caller using defaults gets neither — sprout's local provider already
+  forces both to zero.
 
 ## Measured baseline — do not re-measure
 
