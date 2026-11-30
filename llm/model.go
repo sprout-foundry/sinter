@@ -1561,14 +1561,20 @@ func (m *Model) FormatChatForModel(messages []ChatMessage) string {
 // FormatChatThinking renders messages like FormatChatForModel but lets the
 // caller choose the thinking mode for models whose reference template
 // supports it (Qwen3.8 family: open <think>\n cue = thinking on, closed
-// empty block = off; the trace arrives via GenerateConfig.ReasoningFn).
-// Families whose template has no thinking toggle (Qwen3.5, MiniCPM5, LFM2 —
-// always the closed empty block; Gemma — none) ignore enableThinking and
-// behave exactly like FormatChatForModel. This keeps "thinking off" as the
-// universal default: a caller that never asks about thinking gets today's
-// behavior on every model.
+// empty block = off; LFM3: open <think> cue likewise; the trace arrives
+// via GenerateConfig.ReasoningFn). Families whose template has no thinking
+// toggle (Qwen3.5, MiniCPM5, LFM2 — always the closed empty block; Gemma —
+// none) ignore enableThinking and behave exactly like FormatChatForModel.
+// This keeps "thinking off" as the universal default: a caller that never
+// asks about thinking gets today's behavior on every model.
 func (m *Model) FormatChatThinking(messages []ChatMessage, enableThinking bool) string {
-	if m.tokenizer != nil && m.tokenizer.marksPreserveThinking {
+	if m.tokenizer == nil {
+		return ""
+	}
+	if m.tokenizer.isLFM3() {
+		return m.tokenizer.formatLFM3Chat(messages, enableThinking)
+	}
+	if m.tokenizer.marksPreserveThinking {
 		return m.tokenizer.formatPreserveThinkingChat(messages, enableThinking)
 	}
 	return m.FormatChatForModel(messages)
@@ -1677,14 +1683,25 @@ func (m *Model) WarmSystemPrefix(prompt string) error {
 // the engine expands it to the image's real token count. The empty string
 // means the model takes no images.
 func (m *Model) ImageMarker() string {
-	if m.cfg.Arch == "inkling2_loop_text" {
-		if m.arch != nil {
-			if ima, ok := m.arch.(ImageMarkerArchitecture); ok {
-				return fmt.Sprintf("<|unused_%d|>", ima.ImageMarkerToken())
+	if m.arch != nil {
+		if mt, ok := m.arch.(imageMarkerTexter); ok {
+			if s := mt.ImageMarkerText(); s != "" {
+				return s
 			}
 		}
 	}
+	if m.cfg.Arch == "inkling2_loop_text" && m.arch != nil {
+		if ima, ok := m.arch.(ImageMarkerArchitecture); ok {
+			return fmt.Sprintf("<|unused_%d|>", ima.ImageMarkerToken())
+		}
+	}
 	return "<|vision_start|><|image_pad|><|vision_end|>"
+}
+
+// imageMarkerTexter is implemented by architectures whose template wraps
+// the image placeholder in markers of its own.
+type imageMarkerTexter interface {
+	ImageMarkerText() string
 }
 
 // PreprocessImage runs the model's image preprocessing pipeline on one

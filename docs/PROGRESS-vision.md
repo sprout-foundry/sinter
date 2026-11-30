@@ -1,6 +1,6 @@
 # sinter — handoff
 
-Last updated: 2026-11-18 09:12
+Last updated: 2026-11-29 21:30
 
 Vision input works end to end on MLX and GGML, and the bugs that were
 blocking it are fixed and released. This document is the forward plan:
@@ -9,10 +9,10 @@ established so they are not repeated.
 
 ## Where things stand
 
-- **sinter v0.8.3** is tagged and pushed. It carries compiled decode as the
-  default, the three projection merges, and the cross-restart prefix store.
-- **sprout** is on `sinter v0.8.3` (`c8c6cea954`), committed and pushed to
-  `main`.
+- **sinter v0.9.0** is tagged. It carries the LFM3 / LFM3-VL architecture
+  (text and vision, see "Just shipped — LFM3 / LFM3-VL") on top of v0.8.5's
+  inkling2 vision + tool calling and NVFP4 matvec.
+- **sprout** is on `sinter v0.9.0` once the bump lands (see its `go.mod`).
 - MLX is the product path (M1 Max, 64GB, 400 GB/s). GGML is secondary and
   has a known large-image instability (see Gotchas).
 
@@ -139,6 +139,54 @@ Design constraints worth keeping:
   all fall through to a normal prefill.
 - **`SINTER_PREFIX_DISK=0`** disables it; `SINTER_CACHE_DIR` relocates the
   root.
+
+## Just shipped — LFM3 / LFM3-VL
+
+`llm/lfm3/` runs Liquid AI's LFM3 text models and LFM3-VL (text + vision
+tower) on MLX and GGML. mlx-vlm 0.8.1 is the reference; the live parity
+tests (`llm/lfm3/*_live_test.go`) compare logits against its dumps when the
+model is present (`lfm3-vl-2b-4bit`, `/tmp/sprout/lfm3/*.npz`).
+
+| check | max abs diff | mean | result |
+|---|---|---|---|
+| text prefill, 17 tok | 0.156 | 0.015 | same argmax |
+| greedy decode, 24 steps | — | — | 24/24 tokens match |
+| vision features, tower+projector | 0.014 | 0.0005 | — |
+| image+text prefill, 83 tok | 0.138 | 0.028 | same argmax |
+| long prompt, 476 tok (whole / chunked) | 0.125 / 0.156 | — | same argmax |
+
+Details that cost time to establish and are easy to get wrong:
+
+- **Vision RoPE** uses `theta**(-2i/32)` (negative exponent, 16 freqs) and
+  lays angles out as `[h·f | w·f]` then duplicates: `concat([a, a])`.
+- **Patch merge order.** Pixels arrive in merge-block order (`my,mx,dy,dx`).
+  The vision conv writes with reshape `[H/m,W/m,m,m,C]` + transpose and
+  reads with `[H/m,m,W/m,m,C]` + transpose. The reference's sanitize
+  transposes are no-ops for this checkpoint (on-disk conv weights are
+  already MLX layout).
+- **Conv1D wants `[B,L,C]`** (NLC) — no transposes needed; weight `[C,k,1]`,
+  groups=C.
+- **Three-way split** of `in_proj` uses `Slice`; `SplitAxis` with one index
+  is an equal split and would corrupt the split.
+- **KV cache first write uses `Store`**, later writes `AppendWindow`; the
+  reverse order leaves the first window empty.
+- **Chat template:** BOS `<|startoftext|>`, `<|im_start|>role\n…<|im_end|>\n`,
+  past assistant turns get `<think></think>` when thinking is off, cue
+  `<|im_start|>assistant\n` + `<think>` (on) or `<think></think>` (off).
+  Tool calls use `<function=NAME>…</function>`; sprout's
+  `pkg/localmodel/local_provider_toolcalls.go` already parses that shape.
+- **Discriminator** is `<|im_start|>` + `<|startoftext|>` + `<think>` as an
+  added token. LFM2 has no `<think>` (it has `<|cot_start|>`); Qwen3.5 and
+  MiniCPM5 have `<think>` but no `<|startoftext|>`.
+- **Thinking off is the default**, matching mlx-vlm; `FormatChatThinking(msgs,
+  true)` gives the open `<think>` cue.
+
+Shared-engine changes other architectures may reuse: `ModelConfig` carries
+the LFM3 fields (conv cache, sandwich norm, attention gate, per-layer-type
+rope); `FormatChat` dispatches LFM3 before LFM2; the `lfm3_vl` config
+unwraps the nested `vision_config` plus image-token and projector fields;
+and the optional `ImageMarkerText` interface lets a model supply its own
+image marker (`<|vision_start|><|image|><|vision_end|>` for LFM3-VL).
 
 ## Measured baseline — do not re-measure
 

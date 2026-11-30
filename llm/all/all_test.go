@@ -9,7 +9,7 @@ import (
 )
 
 func TestAllRegisters(t *testing.T) {
-	for _, name := range []string{"qwen2", "qwen3", "qwen3_5_text", "qwen3_5_moe_text"} {
+	for _, name := range []string{"qwen2", "qwen3", "qwen3_5_text", "qwen3_5_moe_text", "lfm2", "lfm3"} {
 		if !llmHasArch(t, name) {
 			t.Errorf("architecture %q not registered after blank import of llm/all", name)
 		}

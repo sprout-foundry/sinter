@@ -50,9 +50,9 @@ type hfConfig struct {
 	SharedExpertInterSize int  `json:"shared_expert_intermediate_size"`
 	NormTopkProb          bool `json:"norm_topk_prob"`
 
-	LayerTypes     []string    `json:"layer_types"`
-	FullAttnIdxs   []int       `json:"full_attn_idxs"`
-	RopeParameters *ropeParams `json:"rope_parameters"`
+	LayerTypes     []string        `json:"layer_types"`
+	FullAttnIdxs   []int           `json:"full_attn_idxs"`
+	RopeParameters json.RawMessage `json:"rope_parameters"` // flat (qwen3_5) or keyed by layer type (lfm3), decoded below
 
 	// Gemma4 fields
 	GlobalHeadDim           int            `json:"global_head_dim"`
@@ -69,12 +69,27 @@ type hfConfig struct {
 	FullAttnRopeParams      map[string]any `json:"-"` // parsed from rope_parameters dict
 	SlidingAttnRopeParams   map[string]any `json:"-"`
 
+	// LFM3 fields. rope_parameters is keyed by layer type there
+	// (full_attention / sliding_attention), each with its own theta.
+	ConvLCache          int              `json:"conv_L_cache"`
+	ConvBias            bool             `json:"conv_bias"`
+	UseSandwichNorm     bool             `json:"use_sandwich_norm"`
+	UseAttentionGate    bool             `json:"use_attention_gate"`
+	ImageTokenID        int              `json:"image_token_id"`
+	VisionStartTokenID  int              `json:"vision_start_token_id"`
+	VisionEndTokenID    int              `json:"vision_end_token_id"`
+	ProjectorHiddenSize int              `json:"projector_hidden_size"`
+	ProjectorBias       bool             `json:"projector_bias"`
+	ProjectorHiddenAct  string           `json:"projector_hidden_act"`
+	ProjectorLNEps      float64          `json:"projector_layer_norm_eps"`
+	VisionConfig        *json.RawMessage `json:"vision_config"`
+
 	// TextConfig carries the nested text-model config for multimodal
 	// wrappers (e.g. qwen3_5 wraps qwen3_5_text).
 	TextConfig *json.RawMessage `json:"text_config"`
 }
 
-// ropeParams is the `rope_parameters` section of Qwen3.5 configs.
+// ropeParams is the `rope_parameters` section of Qwen3.5 and LFM3 configs.
 type ropeParams struct {
 	PartialRotaryFactor float32 `json:"partial_rotary_factor"`
 	RopeTheta           float64 `json:"rope_theta"`
@@ -105,7 +120,9 @@ func LoadConfig(path string) (ModelConfig, error) {
 		return ModelConfig{}, fmt.Errorf("parse config: %w", err)
 	}
 
-	// Unwrap multimodal wrapper: qwen3_5 -> text_config (qwen3_5_text).
+	// Unwrap multimodal wrapper: qwen3_5 -> text_config (qwen3_5_text),
+	// lfm3_vl -> text_config (lfm3). The wrapper's own settings stay on raw
+	// so they reach ModelConfig.
 	if raw.TextConfig != nil {
 		var text hfConfig
 		if err := json.Unmarshal(*raw.TextConfig, &text); err != nil {
@@ -113,8 +130,18 @@ func LoadConfig(path string) (ModelConfig, error) {
 		}
 		text.Quantization = raw.Quantization // outer wrapper may carry it
 		text.TieWordEmbeddings = raw.TieWordEmbeddings
+		text.VisionConfig = raw.VisionConfig
 		if text.ModelType == "" {
 			text.ModelType = raw.ModelType
+		}
+		if raw.ModelType == "lfm3_vl" {
+			text.ImageTokenID = raw.ImageTokenID
+			text.VisionStartTokenID = raw.VisionStartTokenID
+			text.VisionEndTokenID = raw.VisionEndTokenID
+			text.ProjectorHiddenSize = raw.ProjectorHiddenSize
+			text.ProjectorBias = raw.ProjectorBias
+			text.ProjectorHiddenAct = raw.ProjectorHiddenAct
+			text.ProjectorLNEps = raw.ProjectorLNEps
 		}
 		raw = text
 	}
@@ -164,18 +191,53 @@ func LoadConfig(path string) (ModelConfig, error) {
 		UseDoubleWideMLP:        raw.UseDoubleWideMLP,
 		AttentionKEqV:           raw.AttentionKEqV,
 		RopeTraditional:         raw.RopeTraditional,
+
+		// LFM3 fields
+		ConvLCache:          raw.ConvLCache,
+		ConvBias:            raw.ConvBias,
+		UseSandwichNorm:     raw.UseSandwichNorm,
+		UseAttentionGate:    raw.UseAttentionGate,
+		ImageTokenID:        raw.ImageTokenID,
+		VisionStartTokenID:  raw.VisionStartTokenID,
+		VisionEndTokenID:    raw.VisionEndTokenID,
+		ProjectorHiddenSize: raw.ProjectorHiddenSize,
+		ProjectorBias:       raw.ProjectorBias,
+		ProjectorHiddenAct:  raw.ProjectorHiddenAct,
+		ProjectorLNEps:      float32(raw.ProjectorLNEps),
 	}
 
-	// mRoPE parameters from the rope_parameters section.
-	if raw.RopeParameters != nil {
-		if raw.RopeParameters.PartialRotaryFactor > 0 {
-			cfg.PartialRotaryFactor = raw.RopeParameters.PartialRotaryFactor
+	// mRoPE parameters from the rope_parameters section. LFM3 keys the
+	// section by layer type instead, each type carrying its own theta and
+	// partial-rotary factor; the full-attention entry is the default theta.
+	if len(raw.RopeParameters) > 0 {
+		var flat ropeParams
+		if err := json.Unmarshal(raw.RopeParameters, &flat); err == nil && len(flat.RopeType) > 0 {
+			if flat.PartialRotaryFactor > 0 {
+				cfg.PartialRotaryFactor = flat.PartialRotaryFactor
+			}
+			if flat.RopeTheta > 0 {
+				cfg.RopeTheta = flat.RopeTheta
+			}
+			cfg.MRopeSection = flat.MRopeSection
+			cfg.MRopeInterleaved = flat.MRopeInterleaved
+		} else {
+			var byType map[string]ropeParams
+			if err := json.Unmarshal(raw.RopeParameters, &byType); err != nil {
+				return ModelConfig{}, fmt.Errorf("parse rope_parameters: %w", err)
+			}
+			cfg.RopeParamsByType = make(map[string]RopeParams, len(byType))
+			for k, v := range byType {
+				cfg.RopeParamsByType[k] = RopeParams{PartialRotaryFactor: v.PartialRotaryFactor, RopeTheta: v.RopeTheta, RopeType: v.RopeType}
+			}
+			if full, ok := byType["full_attention"]; ok {
+				if full.RopeTheta > 0 {
+					cfg.RopeTheta = full.RopeTheta
+				}
+				if full.PartialRotaryFactor > 0 {
+					cfg.PartialRotaryFactor = full.PartialRotaryFactor
+				}
+			}
 		}
-		if raw.RopeParameters.RopeTheta > 0 {
-			cfg.RopeTheta = raw.RopeParameters.RopeTheta
-		}
-		cfg.MRopeSection = raw.RopeParameters.MRopeSection
-		cfg.MRopeInterleaved = raw.RopeParameters.MRopeInterleaved
 	}
 
 	// Quantization section from a pre-quantized model (mlx-community style).
@@ -303,6 +365,19 @@ func LoadConfig(path string) (ModelConfig, error) {
 				}
 			}
 		}
+	case "lfm3":
+		// Both checkpoint layouts are probed at load time (see lfm3.New's
+		// DetectWeightPrefix): the MLX conversion of the VL model prefixes
+		// the text model "language_model.model.", a text-only one "model.".
+		cfg.WeightPrefix = "language_model.model."
+		if cfg.ConvLCache == 0 {
+			cfg.ConvLCache = 7
+		}
+		// The config omits use_attention_gate and the reference defaults it
+		// on; the loader drops the gate when the checkpoint has no
+		// gate_proj tensors.
+		cfg.UseAttentionGate = true
+		cfg.VisionConfig = raw.VisionConfig
 	default:
 		cfg.WeightPrefix = "model."
 	}

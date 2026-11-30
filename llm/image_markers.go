@@ -16,7 +16,13 @@ func (m *Model) expandImageMarkers(tokenIDs []int, parts []ImagePart) ([]int, []
 	if m.tokenizer == nil {
 		return nil, nil, fmt.Errorf("llm: no tokenizer")
 	}
+	// The chat template emits one placeholder per image between the vision
+	// start/end markers. Most models use <|image_pad|>; one that marks
+	// images differently says so through ImageMarkerArchitecture.
 	padID := m.tokenizer.IDOf("<|image_pad|>")
+	if ima, ok := m.arch.(ImageMarkerArchitecture); ok && ima.ImageMarkerToken() > 0 {
+		padID = ima.ImageMarkerToken()
+	}
 	if padID == 0 {
 		return nil, nil, fmt.Errorf("llm: tokenizer has no <|image_pad|> token; model does not accept images")
 	}

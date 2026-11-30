@@ -10,6 +10,8 @@
 package llm
 
 import (
+	"encoding/json"
+
 	"github.com/sprout-foundry/sinter/llm/vision"
 	"github.com/sprout-foundry/sinter/tensor"
 )
@@ -291,6 +293,29 @@ type ModelConfig struct {
 	AttentionKEqV           bool    // full-attention layers share K=V
 	RopeTraditional         bool    // RoPE traditional (GPT-NeoX style)
 	StopTokenIDs            []int   // additional stop tokens beyond EOS
+
+	// LFM3 fields. ConvLCache is the short-conv kernel width; a conv layer
+	// keeps the trailing ConvLCache-1 inputs as its decode state.
+	ConvLCache          int // short-conv kernel size (7)
+	ConvBias            bool
+	UseSandwichNorm     bool                  // RMSNorm after the attention/FFN output too
+	UseAttentionGate    bool                  // out * sigmoid(gate_proj(x)) per head
+	RopeParamsByType    map[string]RopeParams // per-layer-type rope (sliding layers use their own theta)
+	ImageTokenID        int                   // placeholder token the vision features replace
+	VisionStartTokenID  int
+	VisionEndTokenID    int
+	ProjectorHiddenSize int
+	ProjectorBias       bool
+	ProjectorHiddenAct  string
+	ProjectorLNEps      float32
+	VisionConfig        *json.RawMessage // raw vision_config, parsed by the architecture
+}
+
+// RopeParams is one layer type's rotary setting.
+type RopeParams struct {
+	PartialRotaryFactor float32
+	RopeTheta           float64
+	RopeType            string
 }
 
 // HybridLinearAttn reports whether the model has DeltaNet linear-attention

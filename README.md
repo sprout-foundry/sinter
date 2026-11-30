@@ -7,9 +7,10 @@ running Qwen and Gemma-class models fully on-device on Apple Silicon
 Extracted from sprout and auto-term so both (and future projects) share
 one engine instead of parallel forks. Auto-term's qwen2 architecture and
 its GGML portability fixes are merged in; sprout's newer archs (qwen3,
-qwen3.5 dense + MoE, gemma4, lfm2, inkling2), MTP, prefix-cache, and
-delta-prefill work live here now. Inkling 2 Mini is MLX-only: its routed
-experts are NVFP4, which only the MLX backend dequantizes inside gather_qmm.
+qwen3.5 dense + MoE, gemma4, lfm2, lfm3 incl. LFM3-VL vision, inkling2),
+MTP, prefix-cache, and delta-prefill work live here now. Inkling 2 Mini is
+MLX-only: its routed experts are NVFP4, which only the MLX backend
+dequantizes inside gather_qmm.
 
 ## Usage
 

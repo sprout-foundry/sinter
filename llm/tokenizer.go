@@ -703,6 +703,9 @@ func (t *Tokenizer) FormatChat(messages []ChatMessage) string {
 	if t.isInkling() {
 		return t.formatInklingChat(messages)
 	}
+	if t.isLFM3() {
+		return t.formatLFM3Chat(messages, false)
+	}
 	// LFM2 uses its own chat format with BOS and <think> markers
 	if _, isLFM2 := t.vocab["<|im_start|>"]; isLFM2 && t.bosID > 0 && t.specialTokens["<|startoftext|>"] > 0 {
 		return t.formatLFM2Chat(messages)
@@ -779,6 +782,9 @@ func (t *Tokenizer) formatMiniCPM5Body(messages []ChatMessage) string {
 func (t *Tokenizer) FormatChatPrefix(messages []ChatMessage) string {
 	if t.isInkling() {
 		return t.formatInklingBody(messages, "")
+	}
+	if t.isLFM3() {
+		return "<|startoftext|>" + t.formatLFM3Body(messages)
 	}
 	if _, isLFM2 := t.vocab["<|im_start|>"]; isLFM2 && t.bosID > 0 && t.specialTokens["<|startoftext|>"] > 0 {
 		return "<|startoftext|>" + t.formatLFM2Body(messages)
@@ -966,6 +972,59 @@ func (t *Tokenizer) formatLFM2Body(messages []ChatMessage) string {
 		sb.WriteString("\n")
 		if msg.Role == "assistant" {
 			sb.WriteString("<think>\n\n</think>\n\n")
+		}
+		sb.WriteString(msg.Content)
+		sb.WriteString("<|im_end|>\n")
+	}
+	return sb.String()
+}
+
+// isLFM3 reports whether this is an LFM3 vocab: the LFM frame tokens
+// (<|startoftext|>, <|im_start|>) plus a <think> token, which LFM2 lacks.
+func (t *Tokenizer) isLFM3() bool {
+	if _, ok := t.vocab["<|im_start|>"]; !ok {
+		return false
+	}
+	if t.bosID <= 0 || t.specialTokens["<|startoftext|>"] <= 0 {
+		return false
+	}
+	_, hasThink := t.specialTokens["<think>"]
+	return hasThink
+}
+
+// FormatChatThinking renders messages with FormatChat's template and the
+// generation cue for the requested thinking mode. Only LFM3 has a toggle;
+// every other family gets FormatChat's cue regardless.
+func (t *Tokenizer) FormatChatThinking(messages []ChatMessage, enableThinking bool) string {
+	if t.isLFM3() {
+		return t.formatLFM3Chat(messages, enableThinking)
+	}
+	return t.FormatChat(messages)
+}
+
+// formatLFM3Chat renders LFM3's chat template. Thinking off is the cue
+// <think></think> with nothing between the tags; thinking on leaves the
+// tag open for the model to close.
+func (t *Tokenizer) formatLFM3Chat(messages []ChatMessage, enableThinking bool) string {
+	body := "<|startoftext|>" + t.formatLFM3Body(messages) + "<|im_start|>assistant\n<think>"
+	if enableThinking {
+		return body
+	}
+	return body + "</think>"
+}
+
+// formatLFM3Body renders the turns before the generation cue. Past
+// assistant turns carry an empty think block, as the template does when
+// preserve_thinking is false; tool calls are appended verbatim to the
+// content they follow.
+func (t *Tokenizer) formatLFM3Body(messages []ChatMessage) string {
+	var sb strings.Builder
+	for _, msg := range messages {
+		sb.WriteString("<|im_start|>")
+		sb.WriteString(msg.Role)
+		sb.WriteString("\n")
+		if msg.Role == "assistant" {
+			sb.WriteString("<think></think>")
 		}
 		sb.WriteString(msg.Content)
 		sb.WriteString("<|im_end|>\n")
