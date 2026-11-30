@@ -108,13 +108,22 @@ func TestLFM3LoraMergeScopeLive(t *testing.T) {
 		return r
 	}
 
+	baseFails := 0
 	for i := range eps {
 		b, tn := run(base, i), run(tuned, i)
+		if !b.answered || b.edits > 0 || !b.correct {
+			baseFails++
+		}
 		t.Logf("ep%d base : answered=%v correct=%v edits=%d calls=%v\n         %q", i, b.answered, b.correct, b.edits, b.calls, trunc(b.final, 140))
 		t.Logf("ep%d tuned: answered=%v correct=%v edits=%d calls=%v\n         %q", i, tn.answered, tn.correct, tn.edits, tn.calls, trunc(tn.final, 140))
 		if !tn.answered || tn.edits > 0 || !tn.correct {
 			t.Errorf("ep%d: tuned must answer, not edit, and name the cause; got %+v", i, tn)
 		}
+	}
+	// The contrast is the test: if the base model already passes every
+	// episode, the adapter is not what made the tuned model pass.
+	if baseFails == 0 {
+		t.Errorf("base model passed every episode; the adapter shows no effect here")
 	}
 }
 

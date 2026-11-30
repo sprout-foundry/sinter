@@ -127,9 +127,14 @@ func (m *Model) InitWeights(path string, s tensor.Stream) error {
 	m.cfg.WeightPrefix = prefix
 
 	// Merge-at-load adapter (nil when the model dir has no lora_*.safetensors).
+	// The merge happens inside this function, so the file is released before
+	// returning; the merged weights own nothing from it.
 	lora, err := llm.LoadLoraAdapter(filepath.Dir(path))
 	if err != nil {
 		return fmt.Errorf("load lora adapter: %w", err)
+	}
+	if lora != nil {
+		defer lora.File.Release()
 	}
 
 	w := &weights{layers: make([]layerWeights, m.cfg.NumLayers)}
