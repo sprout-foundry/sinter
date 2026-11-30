@@ -130,10 +130,12 @@ var ModelCatalog = []CatalogModel{
 		// LFM3-VL-2B (Liquid AI): dense 2B decoder with a SigLIP-style
 		// vision tower, on the lfm3 architecture. Runs on sinter natively
 		// (thinking off by default). Explicit only: a vision-capable 2B is
-		// a candidate under evaluation, not a default.
+		// a candidate under evaluation, not a default. 5-bit: on the agentic
+		// tool-use battery it matches bf16 call-for-call where 4-bit drops
+		// tool calls (see docs/PROGRESS-vision.md), for ~1.5 GB.
 		Name:            "lfm3-vl-2b",
-		Dir:             "lfm3-vl-2b-4bit",
-		HFRepo:          "LiquidAI/LFM3-VL-2B-MLX-4bit",
+		Dir:             "lfm3-vl-2b-5bit",
+		HFRepo:          "LiquidAI/LFM3-VL-2B-MLX-5bit",
 		MinRAMSelect:    0,
 		MinRAMSuggested: math.MaxUint64,
 		ExplicitOnly:    true,
