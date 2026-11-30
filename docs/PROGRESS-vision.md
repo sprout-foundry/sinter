@@ -9,9 +9,12 @@ established so they are not repeated.
 
 ## Where things stand
 
-- **sinter v0.9.3** is tagged and pushed: v0.9.0's LFM3 / LFM3-VL
+- **sinter v0.9.4** is tagged and pushed: v0.9.0's LFM3 / LFM3-VL
   architecture, the LFM3-VL-2B catalog entry (5-bit default since v0.9.2),
-  the doubled-BOS fix, and LFM3 compiled decode (+20-40% greedy decode).
+  the doubled-BOS fix, LFM3 compiled decode (+20-40% greedy decode), and
+  engine-level chunked prefill. Next release: LFM3-VL-2B becomes the
+  suggested default below 24GB (it was explicit-only), and the prefix-
+  cache delta path chunks too (see "Chunked prefill").
 - **sprout** is on a sinter release with LFM3 registered, LFM3 tool
   declarations in the template's own format, and a vision path in the
   local provider gated on the loaded model.
@@ -276,6 +279,28 @@ Gotchas found on the way:
   RepetitionPenalty == 0`. `DefaultGenerateConfig` is 0.6 / 1.1, so any
   caller using defaults gets neither — sprout's local provider already
   forces both to zero.
+
+## Chunked prefill
+
+The engine slices every text prefill into 512-token chunks
+(`prefillText`, `SINTER_PREFILL_CHUNK` overrides, 0 disables) and clears
+the MLX buffer pool between them. MLX evaluates a forward as one lazy
+graph, so a whole-prompt pass keeps every layer's intermediates live at
+once and the pool never returns them. LFM3-VL-2B, 30K prompt: peak 16.5 →
+4.2 GB, prefill 38.7 → 26.2 s (swap pressure gone), decode 95 → 114 tok/s.
+Throughput is flat from 128 to 4096 (measured), so 512 only costs peak.
+
+This covers **both** prefill paths: a fresh prompt and the prefix-cache
+delta (`ForwardPrefillFrom` over a restored slot). The delta is the one
+that matters in an agent loop — every turn after the first is "cached
+system prompt + new tool output", and the tool output is what grows. The
+first cut only chunked the fresh path; sprout's e2e battery still crashed
+at 113 GB on a 30K tool result because that turn restored the warm system
+prefix and ran the delta as one forward. Parity: `TestPrefillChunkParityLive`
+and `TestPrefillChunkParityDeltaLive` (greedy tokens identical to
+single-pass, 6000-token prompt, fresh and over a warm slot).
+
+Image prompts and the multimodal held-back tail still run whole.
 
 ## Measured baseline — do not re-measure
 

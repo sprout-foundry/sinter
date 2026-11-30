@@ -792,7 +792,7 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 			return fmt.Errorf("restore prefix: %w", err)
 		}
 		delta := tokenIDs[shared:]
-		logits, err = m.arch.ForwardPrefillFrom(m.makeIDsArray(delta), len(delta), shared, cache)
+		logits, err = m.prefillText(delta, shared, cache)
 		if err != nil {
 			return fmt.Errorf("delta prefill: %w", err)
 		}
@@ -862,7 +862,7 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 			m.posDelta = delta
 			mm.SetPositionDelta(delta)
 		} else {
-			logits, err = m.prefillText(tokenIDs, cache)
+			logits, err = m.prefillText(tokenIDs, 0, cache)
 			if err != nil {
 				return fmt.Errorf("prefill: %w", err)
 			}
@@ -884,7 +884,7 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 		m.posDelta = delta
 		mm.SetPositionDelta(delta)
 	} else {
-		logits, err = m.prefillText(tokenIDs, cache)
+		logits, err = m.prefillText(tokenIDs, 0, cache)
 		if err != nil {
 			return fmt.Errorf("prefill: %w", err)
 		}
@@ -1885,12 +1885,21 @@ func prefillChunk() int {
 // buffer pool is returned to the OS after every chunk: MLX pools freed
 // buffers by default, and across a long prompt nothing else ever gives
 // them back, which is what made peak memory track prompt length.
-func (m *Model) prefillText(tokenIDs []int, cache *KVCache) ([]float32, error) {
+//
+// startPos is the absolute position of tokenIDs[0]: 0 for a fresh prompt,
+// or the shared prefix length when the cache already holds that prefix
+// (the delta path). A restored-prefix delta is the common shape in an
+// agent loop — every turn after the first is "cached system prompt + new
+// tool output" — and its tool output is exactly what grows without bound.
+func (m *Model) prefillText(tokenIDs []int, startPos int, cache *KVCache) ([]float32, error) {
 	chunk := prefillChunk()
 	if chunk <= 0 || len(tokenIDs) <= chunk {
 		ids := m.makeIDsArray(tokenIDs)
 		defer ids.Free()
-		return m.arch.ForwardPrefill(ids, len(tokenIDs), cache)
+		if startPos == 0 {
+			return m.arch.ForwardPrefill(ids, len(tokenIDs), cache)
+		}
+		return m.arch.ForwardPrefillFrom(ids, len(tokenIDs), startPos, cache)
 	}
 	var logits []float32
 	for start := 0; start < len(tokenIDs); start += chunk {
@@ -1900,10 +1909,10 @@ func (m *Model) prefillText(tokenIDs []int, cache *KVCache) ([]float32, error) {
 			out []float32
 			err error
 		)
-		if start == 0 {
+		if startPos == 0 && start == 0 {
 			out, err = m.arch.ForwardPrefill(ids, end, cache)
 		} else {
-			out, err = m.arch.ForwardPrefillFrom(ids, end-start, start, cache)
+			out, err = m.arch.ForwardPrefillFrom(ids, end-start, startPos+start, cache)
 		}
 		ids.Free()
 		if err != nil {
