@@ -862,7 +862,7 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 			m.posDelta = delta
 			mm.SetPositionDelta(delta)
 		} else {
-			logits, err = m.arch.ForwardPrefill(m.makeIDsArray(tokenIDs), len(tokenIDs), cache)
+			logits, err = m.prefillText(tokenIDs, cache)
 			if err != nil {
 				return fmt.Errorf("prefill: %w", err)
 			}
@@ -884,7 +884,7 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 		m.posDelta = delta
 		mm.SetPositionDelta(delta)
 	} else {
-		logits, err = m.arch.ForwardPrefill(m.makeIDsArray(tokenIDs), len(tokenIDs), cache)
+		logits, err = m.prefillText(tokenIDs, cache)
 		if err != nil {
 			return fmt.Errorf("prefill: %w", err)
 		}
@@ -1856,6 +1856,68 @@ func (m *Model) makeIDsArray(ids []int) tensor.Array {
 	}
 	arr, _ := m.backend.NewArrayFromInt64(data, []int{1, len(ids)})
 	return arr
+}
+
+// prefillChunkTokens bounds how many prompt tokens one prefill forward
+// processes. Peak memory scales with chunk length, not just prompt length:
+// MLX evaluates a whole forward as one lazy graph, so every layer's
+// intermediates for the chunk are live at once, and the fused SDPA kernel's
+// scratch scales with the query length too. Measured on LFM3-VL-2B with a
+// 30K prompt: one pass peaked at 16.5 GB; 2048-token chunks with the pool
+// cleared between them peak far lower, at no throughput cost. mlx-lm uses
+// 2048; qwen35's own chunking measured 512 as the point of diminishing
+// returns and this follows it. SINTER_PREFILL_CHUNK overrides; 0 disables.
+const prefillChunkTokens = 512
+
+func prefillChunk() int {
+	if v := os.Getenv("SINTER_PREFILL_CHUNK"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			return n
+		}
+	}
+	return prefillChunkTokens
+}
+
+// prefillText runs a text prompt's prefill in chunks through the KV cache,
+// returning the last position's logits. Every architecture already supports
+// extending a populated cache from an absolute position (that is the
+// prefix-cache delta path), so this needs no per-architecture work. The
+// buffer pool is returned to the OS after every chunk: MLX pools freed
+// buffers by default, and across a long prompt nothing else ever gives
+// them back, which is what made peak memory track prompt length.
+func (m *Model) prefillText(tokenIDs []int, cache *KVCache) ([]float32, error) {
+	chunk := prefillChunk()
+	if chunk <= 0 || len(tokenIDs) <= chunk {
+		ids := m.makeIDsArray(tokenIDs)
+		defer ids.Free()
+		return m.arch.ForwardPrefill(ids, len(tokenIDs), cache)
+	}
+	var logits []float32
+	for start := 0; start < len(tokenIDs); start += chunk {
+		end := min(start+chunk, len(tokenIDs))
+		ids := m.makeIDsArray(tokenIDs[start:end])
+		var (
+			out []float32
+			err error
+		)
+		if start == 0 {
+			out, err = m.arch.ForwardPrefill(ids, end, cache)
+		} else {
+			out, err = m.arch.ForwardPrefillFrom(ids, end-start, start, cache)
+		}
+		ids.Free()
+		if err != nil {
+			return nil, err
+		}
+		logits = out
+		if end < len(tokenIDs) {
+			if err := m.backend.ClearCache(); err != nil {
+				return nil, fmt.Errorf("prefill chunk at %d: clear cache: %w", end, err)
+			}
+		}
+		logGenMem(fmt.Sprintf("prefill-chunk-%d", end))
+	}
+	return logits, nil
 }
 
 // promptEndsInsideThink reports whether the token stream ends inside an open
