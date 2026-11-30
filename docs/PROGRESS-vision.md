@@ -274,6 +274,33 @@ answer. Harness: `pkg/localmodel/model_compare_live_test.go` in sprout,
   ambiguous (0..n is a legitimate sum), and nobody counts 11 `error`s
   correctly (answers 10/12/15 or a ramble).
 
+### LFM3 quant does not matter above 4-bit
+
+The same cross-model harness across all five LFM3-VL-2B exports:
+
+| quant | size | agentic | quality | 30K recall |
+|---|---|---|---|---|
+| 4bit | 1.5 GB | 8/9 | 9/10 | ok |
+| 5bit | 1.5 GB | 8/9 | 7/10 | ok |
+| 6bit | 1.7 GB | 8/9 | 8/10 | ok |
+| 8bit | 2.1 GB | 8/9 | 8/10 | ok |
+| bf16 | 3.6 GB | 8/9 | 8/10 | ok |
+
+- **Agentic is flat at 8/9 from 4-bit to bf16**, zero loops, the same
+  `cmd_fail_recover` miss everywhere. bf16 is the ceiling and the ceiling
+  has every failure the default has — recovery-after-failure, arithmetic
+  that stops mid-step (5-bit writes `391` for 17×23−45: right product,
+  no subtraction), `git checkout --a` (bf16 is the *most* wrong; 4-bit the
+  only one correct), RGB for "primary colors" (all five). None of these is
+  a precision problem.
+- The quality spread (7/8/9) is noise on ten probes with no monotonic
+  trend: 4-bit "wins" only by not fumbling the git question.
+- The one boundary that matters is 4→5 bit, and the tool battery is what
+  sees it (4-bit drops calls). **5-bit stays the pick.**
+- The actual lever for LFM3 is the stopping problem — answers and tool
+  loops that halt before the conclusion — which is prompt- or decoding-
+  side, not quantization.
+
 ### LFM3 compiled decode
 
 LFM3 was the only MLX architecture without a compiled decode closure, so
