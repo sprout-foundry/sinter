@@ -43,6 +43,19 @@ type CatalogModel struct {
 	// not even as a fallback when nothing else is installed. They stay
 	// selectable (with the stretch warning) wherever they fit.
 	ExplicitOnly bool
+	// Adapter is an optional sprout-tuned LoRA merged into the base weights
+	// at load time. The file is fetched into Dir alongside the HFRepo
+	// download, so one catalog entry ships both; a model with an Adapter
+	// is the tuned model, and the untuned weights are never loaded on their
+	// own. The SHA256 pins the exact artifact: a mismatch re-downloads.
+	Adapter *AdapterSource
+}
+
+// AdapterSource names one LoRA file in a sprout-owned HuggingFace repo.
+type AdapterSource struct {
+	HFRepo string // e.g. "sprout-foundry/lfm3-sprout-adapters"
+	File   string // repo path, e.g. "lfm3-vl-2b/lora_sprout.safetensors"
+	SHA256 string // hex digest of File
 }
 
 // ModelCatalog lists downloadable models, ordered smallest to largest.
@@ -72,17 +85,27 @@ var ModelCatalog = []CatalogModel{
 	{
 		// LFM3-VL-2B (Liquid AI): dense 2B decoder with a SigLIP-style
 		// vision tower, on the lfm3 architecture. Runs on sinter natively
-		// (thinking off by default). The default everywhere below 24GB: in
-		// sprout's cross-model battery it scores 8/9 agentic (the miss is
-		// scope — asked to diagnose, it goes on to repair and never
-		// answers) at 1.7-3.5x the speed of every alternative, for 3.5 GB
-		// at a 30K context. 5-bit. MinRAMSuggested 1 (not 0) so it outranks the always-fitting minicpm/gemma pair,
-		// which stay eligible alternatives (see docs/PROGRESS-vision.md).
+		// (thinking off by default). The default everywhere below 24GB: with
+		// the sprout adapter it scores 9/9 agentic and 9/10 quality in
+		// sprout's cross-model battery (ahead of qwen3.5-9b on quality) at
+		// 1.7-3.5x the speed of every alternative, for 3.5 GB at a 30K
+		// context. The adapter is what makes it the default: without it the
+		// base model is 8/9 and 7/10 (the miss is scope — asked to diagnose,
+		// it goes on to repair and never answers), and three system-prompt
+		// variants left that trajectory byte-identical. 5-bit.
+		// MinRAMSuggested 1 (not 0) so it outranks the always-fitting
+		// minicpm/gemma pair, which stay eligible alternatives
+		// (see docs/PROGRESS-vision.md).
 		Name:            "lfm3-vl-2b",
 		Dir:             "lfm3-vl-2b-5bit",
 		HFRepo:          "LiquidAI/LFM3-VL-2B-MLX-5bit",
 		MinRAMSelect:    0,
 		MinRAMSuggested: 1,
+		Adapter: &AdapterSource{
+			HFRepo: "sprout-foundry/lfm3-sprout-adapters",
+			File:   "lfm3-vl-2b/lora_sprout.safetensors",
+			SHA256: "35ebd135897b3a9d096b3ca262e472cea428e964d54d2a987871c8d9653f3794",
+		},
 	},
 	{
 		// qwen3.5-4b is a selectable upgrade on 8GB+ machines but never the

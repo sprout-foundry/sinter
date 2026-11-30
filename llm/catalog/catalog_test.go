@@ -3,6 +3,7 @@ package catalog
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -135,6 +136,37 @@ func TestLFM3VLInCatalog(t *testing.T) {
 		status, known := SelectableForRAM("lfm3-vl-2b", ram*testGB)
 		if !known || status != TierEligible {
 			t.Fatalf("lfm3-vl-2b at %dGB: known=%v status=%v, want known + eligible", ram, known, status)
+		}
+	}
+}
+
+// The adapter is what makes LFM3 the sub-24GB default, so the entry must
+// name one, and the file it names must be one the merge-at-load loader
+// discovers (lora_*.safetensors) — the two are written in different
+// packages and would otherwise drift apart silently, shipping the base
+// model under a tuned model's numbers.
+func TestCatalogAdapterFitsLoader(t *testing.T) {
+	byName := map[string]CatalogModel{}
+	for _, m := range ModelCatalog {
+		byName[m.Name] = m
+	}
+	lfm3 := byName["lfm3-vl-2b"]
+	a := lfm3.Adapter
+	if a == nil {
+		t.Fatal("lfm3-vl-2b must ship the sprout adapter: without it the model is 8/9 agentic and not the default")
+	}
+	if a.HFRepo == "" || !filepath.IsLocal(filepath.FromSlash(a.File)) {
+		t.Fatalf("adapter source incomplete or non-local path: %+v", a)
+	}
+	if base := filepath.Base(a.File); !strings.HasPrefix(base, "lora_") || filepath.Ext(base) != ".safetensors" {
+		t.Fatalf("adapter file %q is not lora_*.safetensors; the merge-at-load loader would not find it", a.File)
+	}
+	if len(a.SHA256) != 64 || strings.ToLower(a.SHA256) != a.SHA256 {
+		t.Fatalf("adapter SHA256 must be 64 lowercase hex chars, got %q", a.SHA256)
+	}
+	for _, m := range ModelCatalog {
+		if m.Adapter != nil && m.Name != lfm3.Name {
+			t.Errorf("%s also names an adapter; this test is the only pin on that, extend it", m.Name)
 		}
 	}
 }
