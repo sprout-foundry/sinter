@@ -9,10 +9,11 @@ established so they are not repeated.
 
 ## Where things stand
 
-- **sinter v0.9.0** is tagged. It carries the LFM3 / LFM3-VL architecture
-  (text and vision, see "Just shipped — LFM3 / LFM3-VL") on top of v0.8.5's
-  inkling2 vision + tool calling and NVFP4 matvec.
-- **sprout** is on `sinter v0.9.0` once the bump lands (see its `go.mod`).
+- **sinter v0.9.1** is tagged and pushed: v0.9.0's LFM3 / LFM3-VL
+  architecture plus the LFM3-VL-2B catalog entry and the doubled-BOS fix.
+- **sprout** is on `sinter v0.9.1` with LFM3 registered, LFM3 tool
+  declarations in the template's own format, and a vision path in the
+  local provider gated on the loaded model.
 - MLX is the product path (M1 Max, 64GB, 400 GB/s). GGML is secondary and
   has a known large-image instability (see Gotchas).
 
@@ -187,6 +188,44 @@ rope); `FormatChat` dispatches LFM3 before LFM2; the `lfm3_vl` config
 unwraps the nested `vision_config` plus image-token and projector fields;
 and the optional `ImageMarkerText` interface lets a model supply its own
 image marker (`<|vision_start|><|image|><|vision_end|>` for LFM3-VL).
+
+**Doubled BOS, fixed in v0.9.1.** The LFM2 and LFM3 templates open with
+`<|startoftext|>`, which tokenizes as BOS; the engine then prepended BOS
+again. Measured against the reference: the doubled BOS shifts last-position
+logits by max 1.19 / mean 0.119, versus 0.156 / 0.015 single — eight times
+the noise floor, on every prompt. Generation and `WarmSystemPrefix` now
+skip the prepend when the encoded prompt already starts with BOS.
+
+### LFM3-VL-2B quants under agentic load
+
+LiquidAI ships official MLX bf16/8/6/5/4-bit. Scored through sprout's real
+`LocalProvider` (greedy, scripted tools, 8 scenarios: single call, typed
+args, error recovery, no-matching-tool, stop-after-answer,
+write-then-verify, vision→color tool, vision→OCR tool). Harness:
+`pkg/localmodel/lfm3_agentic_live_test.go` in sprout,
+`SPROUT_LIVE_AGENTIC=1`.
+
+| variant | size | passed | well-formed | = bf16 calls | decode |
+|---|---|---|---|---|---|
+| bf16 (ref) | 3.6 GB | 7/8 | 8/8 | — | ~15 tok/s |
+| 8bit | 2.1 GB | 7/8 | 8/8 | 8/8 | 69 |
+| 6bit | 1.7 GB | 7/8 | 8/8 | 8/8 | 76 |
+| 5bit | 1.5 GB | 7/8 | 8/8 | 8/8 | 77 |
+| 4bit | 1.5 GB | 5/8 | 8/8 | 6/8 | 80 |
+
+- **Formatting never breaks**: 8/8 well-formed at every width, zero
+  malformed `<function=` calls. The one common miss (`error_recovery`,
+  2/3 steps) is a base-model limit — it lists the dir and stops instead of
+  reading on — identical on bf16.
+- **8/6/5-bit are indistinguishable from bf16** on tool choice, arguments
+  and answers.
+- **Vision→tool binding is marginal at 2B on every quant**: across four
+  prompt phrasings, each of 4/5/6-bit misses exactly one (a different one
+  each). When they call, the argument is always right — the tower sees
+  correctly at every width; deciding to call is what wobbles. Prompts that
+  name the tool and action plainly work on all variants. 4bit also
+  *claims* it called the tool without emitting a call.
+- **5bit is the pick**: bf16-equivalent behavior at 1.5 GB.
 
 ## Measured baseline — do not re-measure
 
