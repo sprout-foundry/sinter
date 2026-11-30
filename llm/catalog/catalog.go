@@ -127,6 +127,18 @@ var ModelCatalog = []CatalogModel{
 		ExplicitOnly:    true,
 	},
 	{
+		// LFM3-VL-2B (Liquid AI): dense 2B decoder with a SigLIP-style
+		// vision tower, on the lfm3 architecture. Runs on sinter natively
+		// (thinking off by default). Explicit only: a vision-capable 2B is
+		// a candidate under evaluation, not a default.
+		Name:            "lfm3-vl-2b",
+		Dir:             "lfm3-vl-2b-4bit",
+		HFRepo:          "LiquidAI/LFM3-VL-2B-MLX-4bit",
+		MinRAMSelect:    0,
+		MinRAMSuggested: math.MaxUint64,
+		ExplicitOnly:    true,
+	},
+	{
 		// Edge0-35B-A3B-preview: the same qwen3_5_moe language model as the
 		// entry above, minus the vision tower and MTP head, with a rank-16
 		// Recover-LoRA shipped alongside the base checkpoint (merged at load

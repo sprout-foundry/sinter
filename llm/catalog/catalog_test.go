@@ -81,11 +81,19 @@ func TestSelectModelForRAMStretchOnlyInstalled(t *testing.T) {
 // MinRAMSuggested — the tier walk in TieredCatalogForRAM depends on this.
 func TestCatalogThresholdsMonotonic(t *testing.T) {
 	sorted := sortedCatalog()
-	for i := 1; i < len(sorted); i++ {
-		if sorted[i].MinRAMSelect < sorted[i-1].MinRAMSelect {
-			t.Fatalf("MinRAMSelect not monotonic: %s (%d) after %s (%d)",
-				sorted[i].Name, sorted[i].MinRAMSelect, sorted[i-1].Name, sorted[i-1].MinRAMSelect)
+	prev := -1
+	for i, m := range sorted {
+		// Explicit-only entries sort by their MaxUint64 "never suggested"
+		// marker, not by a real RAM tier, and selection skips them — their
+		// MinRAMSelect tracks the model's own size, not the tier order.
+		if m.ExplicitOnly {
+			continue
 		}
+		if prev >= 0 && m.MinRAMSelect < sorted[prev].MinRAMSelect {
+			t.Fatalf("MinRAMSelect not monotonic: %s (%d) after %s (%d)",
+				m.Name, m.MinRAMSelect, sorted[prev].Name, sorted[prev].MinRAMSelect)
+		}
+		prev = i
 	}
 }
 
@@ -112,6 +120,21 @@ func TestMiniCPM5InCatalog(t *testing.T) {
 	// At 128GB it must never be the suggested default (bigger models win).
 	if m := RecommendModelForRAM(128 * testGB); m.Name == "minicpm5-2b" {
 		t.Fatal("minicpm5-2b should not be the suggested default on a 128GB machine")
+	}
+}
+
+// TestLFM3VLInCatalog pins LFM3-VL-2B's placement: a ~1.6GB vision model
+// that fits anywhere (MinRAMSelect 0) but is explicit-only, so it must be
+// selectable with a warning on small machines and never be the suggestion.
+func TestLFM3VLInCatalog(t *testing.T) {
+	for _, ram := range []uint64{4, 8, 64} {
+		status, known := SelectableForRAM("lfm3-vl-2b", ram*testGB)
+		if !known || status != TierStretch {
+			t.Fatalf("lfm3-vl-2b at %dGB: known=%v status=%v, want known + stretch", ram, known, status)
+		}
+		if m := RecommendModelForRAM(ram * testGB); m.Name == "lfm3-vl-2b" {
+			t.Fatalf("lfm3-vl-2b must never be the suggested default (was at %dGB)", ram)
+		}
 	}
 }
 
