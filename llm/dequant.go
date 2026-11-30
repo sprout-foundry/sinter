@@ -16,7 +16,8 @@ import (
 // Used when the backend doesn't support native quantization (e.g. GGML).
 //
 // MLX affine format:
-//   - weights: packed uint32, each holding 32/bits values (little-endian bit packing)
+//   - weights: packed uint32 forming one continuous LSB-first bitstream per
+//     row (packed_dim * 32 / bits values; e.g. 320 words at 5 bits = 2048)
 //   - scales: float32 or bfloat16 [row, hidden/groupSize]
 //   - biases: float32 or bfloat16 [row, hidden/groupSize], optional
 //   - dequant[i] = unpack(weight_bits[i]) * scale[group(i)] + bias[group(i)]
@@ -24,10 +25,9 @@ import (
 // Note the order: MLX quantizes as q = round((w - bias) / scale) with a signed
 // scale, so the bias is added AFTER scaling, not before.
 //
-// For bits=4: each uint32 holds 8 values.
-// For bits=5: each uint32 holds 6 values (5*6=30 bits, 2 padding).
-// For bits=6: each uint32 holds 5 values (6*5=30 bits, 2 padding).
-// For bits=8: each uint32 holds 4 values.
+// Widths that divide 32 (4, 8) fall on word boundaries; 2, 3, 5 and 6 do
+// not, so values straddle words and the bits left over in one word belong
+// to the first value of the next.
 //
 // wShape is [row, packedDim], scalesShape is [row, numGroups].
 // scaleDtype/biasDtype is the tensor.Dtype of the scales/biases tensors
@@ -101,8 +101,6 @@ func dequantizeAffineGo(wBytes []byte, wShape []int, scalesBytes []byte, biasesB
 
 	out := make([]float32, vocab*hidden)
 
-	// Bits per uint32: how many values fit in one packed uint32
-	valuesPerInt := 32 / bits
 	// Bit mask for extracting each value
 	mask := uint32(1)<<uint(bits) - 1
 
@@ -124,14 +122,19 @@ func dequantizeAffineGo(wBytes []byte, wShape []int, scalesBytes []byte, biasesB
 			}
 		}
 
-		// Unpack weights for this row
+		// Unpack weights for this row: a continuous bitstream, so the bits
+		// left over in one word belong to the first value of the next.
 		wOff := row * packedDim * 4
 		valIdx := 0
+		var acc uint64
+		nacc := 0
 		for p := 0; p < packedDim && valIdx < hidden; p++ {
-			packed := binary.LittleEndian.Uint32(wBytes[wOff+p*4 : wOff+p*4+4])
-			for v := 0; v < valuesPerInt && valIdx < hidden; v++ {
-				raw := int32(packed & mask)
-				packed >>= uint(bits)
+			acc |= uint64(binary.LittleEndian.Uint32(wBytes[wOff+p*4:wOff+p*4+4])) << uint(nacc)
+			nacc += 32
+			for nacc >= bits && valIdx < hidden {
+				raw := int32(acc & uint64(mask))
+				acc >>= uint(bits)
+				nacc -= bits
 
 				group := valIdx / groupSize
 				val := float32(raw) * scales[group]
