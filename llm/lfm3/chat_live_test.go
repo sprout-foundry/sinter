@@ -81,6 +81,51 @@ func TestLFM3GenerateLive(t *testing.T) {
 	}
 }
 
+// TestLFM3GenerateSingleBOSLive pins that the engine does not prepend a
+// second BOS to a template that already opens with one. The LFM3 template
+// starts with <|startoftext|>, which the tokenizer encodes as BOSTokenID;
+// the engine used to add another, and the doubled BOS shifted the logits
+// about eight times more than the quantization noise floor.
+func TestLFM3GenerateSingleBOSLive(t *testing.T) {
+	m, err := llm.NewModel(liveModelDir(t))
+	if err != nil {
+		t.Fatalf("NewModel: %v", err)
+	}
+	defer m.Close()
+	msgs := []llm.ChatMessage{{Role: "system", Content: "You are a terse assistant."}, {Role: "user", Content: "What is the capital of France? Answer in one word."}}
+	prompt := m.FormatChatForModel(msgs)
+	ids := m.TokenizerEncode(prompt)
+	bos := m.Config().BOSTokenID
+	if bos <= 0 || ids[0] != bos {
+		t.Fatalf("template should open with BOS %d, got %v", bos, ids[:min(3, len(ids))])
+	}
+
+	cfg := llm.DefaultGenerateConfig()
+	cfg.Temperature = 0
+	cfg.MaxTokens = 8
+	coldOut, err := m.GenerateText(context.Background(), prompt, cfg)
+	if err != nil {
+		t.Fatalf("GenerateText (cold): %v", err)
+	}
+
+	// The warmed-prefix path tokenizes independently; it must produce the
+	// same sequence as the generation path, so the outputs agree exactly.
+	if err := m.WarmSystemPrefix(m.FormatChatPrefix(msgs)); err != nil {
+		t.Fatalf("WarmSystemPrefix: %v", err)
+	}
+	warmOut, err := m.GenerateText(context.Background(), prompt, cfg)
+	if err != nil {
+		t.Fatalf("GenerateText (warm): %v", err)
+	}
+	t.Logf("cold -> %q, warm -> %q", coldOut, warmOut)
+	if coldOut != warmOut {
+		t.Errorf("warm prefix changed the output: cold %q, warm %q", coldOut, warmOut)
+	}
+	if !strings.Contains(strings.ToLower(coldOut), "paris") {
+		t.Errorf("expected Paris in %q", coldOut)
+	}
+}
+
 // TestLFM3GenerateImageLive runs an image prompt through the engine:
 // preprocessing, marker expansion, the vision tower and generation.
 func TestLFM3GenerateImageLive(t *testing.T) {

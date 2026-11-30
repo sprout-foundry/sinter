@@ -690,7 +690,10 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 	}
 	m.posDelta = 0
 
-	if m.cfg.BOSTokenID > 0 {
+	// Templates that already open with the BOS token (LFM2, LFM3) must not
+	// get a second one from the engine: a doubled BOS shifts the logits
+	// several times more than the quantization noise floor.
+	if m.cfg.BOSTokenID > 0 && tokenIDs[0] != m.cfg.BOSTokenID {
 		tokenIDs = append([]int{m.cfg.BOSTokenID}, tokenIDs...)
 		for i := range spans {
 			spans[i].Start++
@@ -1610,7 +1613,7 @@ func (m *Model) WarmSystemPrefix(prompt string) error {
 	}
 
 	tokenIDs := m.tokenizer.Encode(prompt)
-	if m.cfg.BOSTokenID > 0 {
+	if m.cfg.BOSTokenID > 0 && (len(tokenIDs) == 0 || tokenIDs[0] != m.cfg.BOSTokenID) {
 		tokenIDs = append([]int{m.cfg.BOSTokenID}, tokenIDs...)
 	}
 	if len(tokenIDs) < minPrefixReuse || len(tokenIDs) > m.maxPrefixLenTokens() {
