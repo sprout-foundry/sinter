@@ -72,13 +72,12 @@ var ModelCatalog = []CatalogModel{
 	{
 		// LFM3-VL-2B (Liquid AI): dense 2B decoder with a SigLIP-style
 		// vision tower, on the lfm3 architecture. Runs on sinter natively
-		// (thinking off by default). The default everywhere below 24GB: on
-		// the agentic tool-use battery in sprout it holds up call-for-call
-		// against bf16 where 4-bit drops tool calls (see
-		// docs/PROGRESS-vision.md), for ~1.5 GB, and its compiled decode is
-		// the fastest in the catalog at this size. 5-bit. MinRAMSuggested 1
-		// (not 0) so it outranks the always-fitting minicpm/gemma pair,
-		// which stay eligible alternatives.
+		// (thinking off by default). The default everywhere below 24GB: in
+		// sprout's cross-model battery it scores 8/9 agentic (the miss is
+		// recovery after a failing command) at 1.7-3.5x the speed of every
+		// alternative, for 3.5 GB at a 30K context. 5-bit. MinRAMSuggested
+		// 1 (not 0) so it outranks the always-fitting minicpm/gemma pair,
+		// which stay eligible alternatives (see docs/PROGRESS-vision.md).
 		Name:            "lfm3-vl-2b",
 		Dir:             "lfm3-vl-2b-5bit",
 		HFRepo:          "LiquidAI/LFM3-VL-2B-MLX-5bit",

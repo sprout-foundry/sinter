@@ -231,6 +231,49 @@ write-then-verify, vision→color tool, vision→OCR tool). Harness:
   *claims* it called the tool without emitting a call.
 - **5bit is the pick**: bf16-equivalent behavior at 1.5 GB.
 
+### Cross-model comparison in sprout (M1 Max, 64GB)
+
+Same harness for every model, through sprout's real `LocalProvider`
+(production prompt path, thinking off, greedy): 9 agentic scenarios scored
+on outcome (final answer carries the key fact, task state right where
+there is one, finished inside 8 turns; identical tool called 3× in a row
+counts as a loop) and 10 no-tool quality probes scored by regex on the
+answer. Harness: `pkg/localmodel/model_compare_live_test.go` in sprout,
+`SPROUT_LIVE_COMPARE=1`.
+
+| model | agentic | quality | loops | agentic wall | 30K recall | short turn |
+|---|---|---|---|---|---|---|
+| lfm3-vl-2b-5bit | **8/9** | 7/10 | 0 | **103 s** | **50 s** | **3.9 s** |
+| qwen3.5-4b-4bit | 9/9 | 8/10 | 0 | 177 s | 102 s | 6.7 s |
+| qwen3.5-9b-4bit | 9/9 | 8/10 | 0 | 292 s | 166 s | 12.6 s |
+| qwen3.6-35b-a3b-4bit | 9/9 | **10/10** | 0 | 363 s | 193 s | 41.8 s |
+| inkling-2-mini-4bit | n/a | n/a | — | — | — | — |
+
+- **LFM3 is 1.7–3.5× faster than every alternative** and 3.5 GB at a 30K
+  context. Its one agentic miss is the same one the quant battery found
+  (`error_recovery`): after a failing command it reads the file, then
+  keeps re-listing and re-searching instead of stating the cause. A
+  recovery-from-failure weakness, not a tool-format one.
+- **Quality probes LFM3 misses**: 17×23−45 (said 391), "git command to
+  discard one file" (`git checkout --a`, dropped the space), and
+  primary-colors JSON (listed green). The other three miss the arithmetic
+  too (334/351) and two of them the colour question — the probes where
+  LFM3 alone loses are the git command and nothing else.
+- **Early harness lesson**: the first run scored LFM3 6/9 with 3 loops
+  because `list_dir`/`repo_map` were declared as tools but answered
+  "unknown tool". With plausible answers, LFM3 orients with `list_dir`
+  then reads — no loops. A small model's perseveration is often the
+  environment returning nonsense.
+- **inkling-2-mini does not run through sprout**: it loads, then returns
+  empty output on every probe (agentic and plain questions alike),
+  generating to the token cap without a stop token. Not a quality result
+  — the provider's prompt/tool path does not fit its template yet. It is
+  also 34 tok/s decode and 39 GB peak at a 3K context (sinter direct),
+  so it stays explicit-only.
+- Two probes are reported but unscored: the off-by-one review is
+  ambiguous (0..n is a legitimate sum), and nobody counts 11 `error`s
+  correctly (answers 10/12/15 or a ramble).
+
 ### LFM3 compiled decode
 
 LFM3 was the only MLX architecture without a compiled decode closure, so
