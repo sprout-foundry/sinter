@@ -15,6 +15,7 @@ package lfm3
 import (
 	"fmt"
 	"math"
+	"path/filepath"
 	"runtime"
 
 	"github.com/sprout-foundry/sinter/llm"
@@ -125,6 +126,12 @@ func (m *Model) InitWeights(path string, s tensor.Stream) error {
 	}
 	m.cfg.WeightPrefix = prefix
 
+	// Merge-at-load adapter (nil when the model dir has no lora_*.safetensors).
+	lora, err := llm.LoadLoraAdapter(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("load lora adapter: %w", err)
+	}
+
 	w := &weights{layers: make([]layerWeights, m.cfg.NumLayers)}
 	quant := m.cfg.Quantization
 
@@ -141,7 +148,9 @@ func (m *Model) InitWeights(path string, s tensor.Stream) error {
 		p := fmt.Sprintf("%slayers.%d", prefix, i)
 		lw := &w.layers[i]
 		get := func(name string) (tensor.Array, error) { return sf.Get(p+name, m.backend, s) }
-		lin := func(name string) (*llm.Linear, error) { return llm.LoadLinear(sf, p+name, m.backend, s, quant) }
+		lin := func(name string) (*llm.Linear, error) {
+			return llm.LoadLinearLora(sf, p+name, m.backend, s, quant, lora)
+		}
 
 		if lw.operatorNorm, err = get(".operator_norm.weight"); err != nil {
 			return fmt.Errorf("layer %d operator_norm: %w", i, err)
