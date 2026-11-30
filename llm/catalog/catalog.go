@@ -70,11 +70,32 @@ var ModelCatalog = []CatalogModel{
 		MinRAMSuggested: 0,
 	},
 	{
+		// LFM3-VL-2B (Liquid AI): dense 2B decoder with a SigLIP-style
+		// vision tower, on the lfm3 architecture. Runs on sinter natively
+		// (thinking off by default). The default everywhere below 24GB: on
+		// the agentic tool-use battery in sprout it holds up call-for-call
+		// against bf16 where 4-bit drops tool calls (see
+		// docs/PROGRESS-vision.md), for ~1.5 GB, and its compiled decode is
+		// the fastest in the catalog at this size. 5-bit. MinRAMSuggested 1
+		// (not 0) so it outranks the always-fitting minicpm/gemma pair,
+		// which stay eligible alternatives.
+		Name:            "lfm3-vl-2b",
+		Dir:             "lfm3-vl-2b-5bit",
+		HFRepo:          "LiquidAI/LFM3-VL-2B-MLX-5bit",
+		MinRAMSelect:    0,
+		MinRAMSuggested: 1,
+	},
+	{
+		// qwen3.5-4b is a selectable upgrade on 8GB+ machines but never the
+		// default: below 24GB the 2B LFM3-VL is the faster pick, and from
+		// 24GB the 9B fits and is the better one. Ties with LFM3 at
+		// MinRAMSuggested 1 and is listed after it, so the input-order
+		// tie-break never picks it.
 		Name:            "qwen3.5-4b",
 		Dir:             "qwen3.5-4b-4bit",
 		HFRepo:          "mlx-community/Qwen3.5-4B-4bit",
 		MinRAMSelect:    8 * gb,
-		MinRAMSuggested: 16 * gb,
+		MinRAMSuggested: 1,
 	},
 	{
 		Name:            "qwen3.5-9b",
@@ -123,20 +144,6 @@ var ModelCatalog = []CatalogModel{
 		Dir:             "inkling-2-mini-4bit",
 		HFRepo:          "mlx-community/Inkling-2-Mini-4bit",
 		MinRAMSelect:    32 * gb,
-		MinRAMSuggested: math.MaxUint64,
-		ExplicitOnly:    true,
-	},
-	{
-		// LFM3-VL-2B (Liquid AI): dense 2B decoder with a SigLIP-style
-		// vision tower, on the lfm3 architecture. Runs on sinter natively
-		// (thinking off by default). Explicit only: a vision-capable 2B is
-		// a candidate under evaluation, not a default. 5-bit: on the agentic
-		// tool-use battery it matches bf16 call-for-call where 4-bit drops
-		// tool calls (see docs/PROGRESS-vision.md), for ~1.5 GB.
-		Name:            "lfm3-vl-2b",
-		Dir:             "lfm3-vl-2b-5bit",
-		HFRepo:          "LiquidAI/LFM3-VL-2B-MLX-5bit",
-		MinRAMSelect:    0,
 		MinRAMSuggested: math.MaxUint64,
 		ExplicitOnly:    true,
 	},

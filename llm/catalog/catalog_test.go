@@ -16,7 +16,7 @@ const testGB = 1024 * 1024 * 1024
 // fitting installed stretch model rather than fail outright.
 func TestSelectModelForRAM(t *testing.T) {
 	root := t.TempDir()
-	for _, d := range []string{"minicpm5-2b-mlx", "gemma-4-e2b-it-5bit", "qwen3.5-4b-4bit", "qwen3.5-9b-4bit"} {
+	for _, d := range []string{"minicpm5-2b-mlx", "gemma-4-e2b-it-5bit", "lfm3-vl-2b-5bit", "qwen3.5-4b-4bit", "qwen3.5-9b-4bit"} {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -27,13 +27,13 @@ func TestSelectModelForRAM(t *testing.T) {
 		ram  uint64
 		want string // expected Dir basename, or "" for error
 	}{
-		{"1gb", 1 * testGB, "minicpm5-2b-mlx"},
-		{"4gb", 4 * testGB, "minicpm5-2b-mlx"},
+		{"1gb", 1 * testGB, "lfm3-vl-2b-5bit"},
+		{"4gb", 4 * testGB, "lfm3-vl-2b-5bit"},
 		// 8GB: qwen3.5-4b is only a STRETCH pick here (MinRAMSelect=8GB,
-		// MinRAMSuggested=16GB) — auto-selection must not pick it. The
-		// suggested default is minicpm5-2b (SOTA 2B class).
-		{"8gb", 8 * testGB, "minicpm5-2b-mlx"},
-		{"16gb", 16 * testGB, "qwen3.5-4b-4bit"},
+		// MinRAMSuggested=1) — auto-selection must not pick it. The
+		// suggested default is lfm3-vl-2b.
+		{"8gb", 8 * testGB, "lfm3-vl-2b-5bit"},
+		{"16gb", 16 * testGB, "lfm3-vl-2b-5bit"},
 		{"24gb", 24 * testGB, "qwen3.5-9b-4bit"},
 		{"32gb", 32 * testGB, "qwen3.5-9b-4bit"}, // 35b-a3b never auto-selected
 	}
@@ -98,24 +98,19 @@ func TestCatalogThresholdsMonotonic(t *testing.T) {
 }
 
 // TestMiniCPM5InCatalog pins MiniCPM5-2B's catalog placement: a 2B 4-bit
-// model fits anywhere (MinRAM 0 like gemma4-e2b), and the "largest fitting
-// suggested" rule must not let it shadow larger models on big machines —
-// with equal MinRAMSuggested (0), sortedCatalog keeps input order, and
-// minicpm5-2b is listed FIRST, so it is the suggested default for small
-// machines (SOTA for its size class; the right pick for 8GB) while
-// qwen3.5-4b takes over from 16GB.
+// model that fits anywhere (MinRAM 0 like gemma4-e2b) and is always an
+// eligible alternative, but is never the suggested default — LFM3-VL-2B
+// takes every tier below 24GB, and larger models win above that.
 func TestMiniCPM5InCatalog(t *testing.T) {
-	if m := RecommendModelForRAM(4 * testGB); m.Name != "minicpm5-2b" {
-		t.Fatalf("small-RAM suggestion = %s, want minicpm5-2b (SOTA 2B default)", m.Name)
+	for _, ram := range []uint64{4, 8} {
+		if m := RecommendModelForRAM(ram * testGB); m.Name == "minicpm5-2b" {
+			t.Fatalf("minicpm5-2b should not be the suggested default at %dGB (LFM3 is)", ram)
+		}
 	}
-	if m := RecommendModelForRAM(8 * testGB); m.Name != "minicpm5-2b" {
-		t.Fatalf("8GB suggestion = %s, want minicpm5-2b", m.Name)
-	}
-	// minicpm5-2b is known and selectable everywhere, including 1GB machines
-	// (as the suggested default, with gemma4-e2b as an eligible alternative).
+	// minicpm5-2b is known and selectable everywhere, including 1GB machines.
 	status, known := SelectableForRAM("minicpm5-2b", 1*testGB)
-	if !known || status != TierSuggested {
-		t.Fatalf("minicpm5-2b at 1GB: known=%v status=%v, want known + suggested", known, status)
+	if !known || status != TierEligible {
+		t.Fatalf("minicpm5-2b at 1GB: known=%v status=%v, want known + eligible", known, status)
 	}
 	// At 128GB it must never be the suggested default (bigger models win).
 	if m := RecommendModelForRAM(128 * testGB); m.Name == "minicpm5-2b" {
@@ -124,16 +119,22 @@ func TestMiniCPM5InCatalog(t *testing.T) {
 }
 
 // TestLFM3VLInCatalog pins LFM3-VL-2B's placement: a ~1.6GB vision model
-// that fits anywhere (MinRAMSelect 0) but is explicit-only, so it must be
-// selectable with a warning on small machines and never be the suggestion.
+// that fits anywhere (MinRAMSelect 0) and is the suggested default on
+// every tier below 24GB, where qwen3.5-9b takes over.
 func TestLFM3VLInCatalog(t *testing.T) {
-	for _, ram := range []uint64{4, 8, 64} {
-		status, known := SelectableForRAM("lfm3-vl-2b", ram*testGB)
-		if !known || status != TierStretch {
-			t.Fatalf("lfm3-vl-2b at %dGB: known=%v status=%v, want known + stretch", ram, known, status)
+	for _, ram := range []uint64{4, 8, 16, 23} {
+		if m := RecommendModelForRAM(ram * testGB); m.Name != "lfm3-vl-2b" {
+			t.Fatalf("lfm3-vl-2b should be the suggested default at %dGB (got %s)", ram, m.Name)
 		}
-		if m := RecommendModelForRAM(ram * testGB); m.Name == "lfm3-vl-2b" {
-			t.Fatalf("lfm3-vl-2b must never be the suggested default (was at %dGB)", ram)
+		status, known := SelectableForRAM("lfm3-vl-2b", ram*testGB)
+		if !known || status != TierSuggested {
+			t.Fatalf("lfm3-vl-2b at %dGB: known=%v status=%v, want known + suggested", ram, known, status)
+		}
+	}
+	for _, ram := range []uint64{24, 64} {
+		status, known := SelectableForRAM("lfm3-vl-2b", ram*testGB)
+		if !known || status != TierEligible {
+			t.Fatalf("lfm3-vl-2b at %dGB: known=%v status=%v, want known + eligible", ram, known, status)
 		}
 	}
 }
@@ -145,10 +146,10 @@ func TestRecommendModelForRAM(t *testing.T) {
 		ram  uint64
 		want string
 	}{
-		{1 * testGB, "minicpm5-2b"},
-		{4 * testGB, "minicpm5-2b"},
-		{8 * testGB, "minicpm5-2b"},
-		{16 * testGB, "qwen3.5-4b"},
+		{1 * testGB, "lfm3-vl-2b"},
+		{4 * testGB, "lfm3-vl-2b"},
+		{8 * testGB, "lfm3-vl-2b"},
+		{16 * testGB, "lfm3-vl-2b"},
 		{24 * testGB, "qwen3.5-9b"},
 		{32 * testGB, "qwen3.5-9b"},
 		{40 * testGB, "qwen3.5-9b"},
@@ -164,9 +165,10 @@ func TestRecommendModelForRAM(t *testing.T) {
 }
 
 // TestTieredCatalogForRAM locks in the exact suggested/eligible/stretch/
-// blocked matrix requested: <8GB suggested=gemma4-e2b no stretch; 8-16GB
-// suggested=gemma4-e2b stretch=qwen3.5-4b; 16-24GB suggested=qwen3.5-4b
-// (gemma4-e2b now a safe downgrade, not blocked) stretch=qwen3.5-9b;
+// blocked matrix requested: <8GB suggested=lfm3-vl-2b with minicpm5-2b
+// and gemma4-e2b eligible, no stretch; 8-16GB suggested=lfm3-vl-2b
+// stretch=qwen3.5-4b; 16-24GB suggested=lfm3-vl-2b stretch=qwen3.5-4b
+// and qwen3.5-9b;
 // 24-32GB suggested=qwen3.5-9b no stretch; 32-48GB suggested=qwen3.5-9b
 // stretch=qwen3.6-35b-a3b and qwen3.8-27b; 48GB+ suggested=qwen3.6-35b-a3b
 // stretch=qwen3.8-27b (explicit only, so it is never suggested).
@@ -180,34 +182,34 @@ func TestTieredCatalogForRAM(t *testing.T) {
 		expect map[string]TierStatus
 	}{
 		{"4gb", 4 * testGB, map[string]TierStatus{
-			"minicpm5-2b": TierSuggested, "gemma4-e2b": TierStretch, "qwen3.5-4b": TierBlocked, "qwen3.5-9b": TierBlocked, "qwen3.6-35b-a3b": TierBlocked,
+			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierSuggested, "qwen3.5-4b": TierBlocked, "qwen3.5-9b": TierBlocked, "qwen3.6-35b-a3b": TierBlocked,
 		}},
 		{"8gb", 8 * testGB, map[string]TierStatus{
-			"minicpm5-2b": TierSuggested, "gemma4-e2b": TierStretch, "qwen3.5-4b": TierStretch, "qwen3.5-9b": TierBlocked, "qwen3.6-35b-a3b": TierBlocked,
+			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierSuggested, "qwen3.5-4b": TierStretch, "qwen3.5-9b": TierBlocked, "qwen3.6-35b-a3b": TierBlocked,
 		}},
 		{"12gb", 12 * testGB, map[string]TierStatus{
-			"minicpm5-2b": TierSuggested, "gemma4-e2b": TierStretch, "qwen3.5-4b": TierStretch, "qwen3.5-9b": TierBlocked, "qwen3.6-35b-a3b": TierBlocked,
+			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierSuggested, "qwen3.5-4b": TierStretch, "qwen3.5-9b": TierBlocked, "qwen3.6-35b-a3b": TierBlocked,
 		}},
 		{"16gb", 16 * testGB, map[string]TierStatus{
-			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "qwen3.5-4b": TierSuggested, "qwen3.5-9b": TierStretch, "qwen3.6-35b-a3b": TierBlocked,
+			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierSuggested, "qwen3.5-4b": TierStretch, "qwen3.5-9b": TierStretch, "qwen3.6-35b-a3b": TierBlocked,
 		}},
 		{"20gb", 20 * testGB, map[string]TierStatus{
-			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "qwen3.5-4b": TierSuggested, "qwen3.5-9b": TierStretch, "qwen3.6-35b-a3b": TierBlocked,
+			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierSuggested, "qwen3.5-4b": TierStretch, "qwen3.5-9b": TierStretch, "qwen3.6-35b-a3b": TierBlocked,
 		}},
 		{"24gb", 24 * testGB, map[string]TierStatus{
-			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "qwen3.5-4b": TierEligible, "qwen3.5-9b": TierSuggested, "qwen3.6-35b-a3b": TierBlocked,
+			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierEligible, "qwen3.5-4b": TierEligible, "qwen3.5-9b": TierSuggested, "qwen3.6-35b-a3b": TierBlocked,
 		}},
 		{"28gb", 28 * testGB, map[string]TierStatus{
-			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "qwen3.5-4b": TierEligible, "qwen3.5-9b": TierSuggested, "qwen3.6-35b-a3b": TierBlocked,
+			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierEligible, "qwen3.5-4b": TierEligible, "qwen3.5-9b": TierSuggested, "qwen3.6-35b-a3b": TierBlocked,
 		}},
 		{"32gb", 32 * testGB, map[string]TierStatus{
-			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "qwen3.5-4b": TierEligible, "qwen3.5-9b": TierSuggested, "qwen3.8-27b": TierStretch, "qwen3.6-35b-a3b": TierStretch,
+			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierEligible, "qwen3.5-4b": TierEligible, "qwen3.5-9b": TierSuggested, "qwen3.8-27b": TierStretch, "qwen3.6-35b-a3b": TierStretch,
 		}},
 		{"48gb", 48 * testGB, map[string]TierStatus{
-			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "qwen3.5-4b": TierEligible, "qwen3.5-9b": TierEligible, "qwen3.8-27b": TierStretch, "qwen3.6-35b-a3b": TierSuggested,
+			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierEligible, "qwen3.5-4b": TierEligible, "qwen3.5-9b": TierEligible, "qwen3.8-27b": TierStretch, "qwen3.6-35b-a3b": TierSuggested,
 		}},
 		{"128gb", 128 * testGB, map[string]TierStatus{
-			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "qwen3.5-4b": TierEligible, "qwen3.5-9b": TierEligible, "qwen3.8-27b": TierStretch, "qwen3.6-35b-a3b": TierSuggested,
+			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierEligible, "qwen3.5-4b": TierEligible, "qwen3.5-9b": TierEligible, "qwen3.8-27b": TierStretch, "qwen3.6-35b-a3b": TierSuggested,
 		}},
 	}
 	for _, tc := range cases {
