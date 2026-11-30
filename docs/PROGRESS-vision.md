@@ -9,12 +9,12 @@ established so they are not repeated.
 
 ## Where things stand
 
-- **sinter v0.9.4** is tagged and pushed: v0.9.0's LFM3 / LFM3-VL
+- **sinter v0.9.6** is tagged and pushed: v0.9.0's LFM3 / LFM3-VL
   architecture, the LFM3-VL-2B catalog entry (5-bit default since v0.9.2),
-  the doubled-BOS fix, LFM3 compiled decode (+20-40% greedy decode), and
-  engine-level chunked prefill. Next release: LFM3-VL-2B becomes the
-  suggested default below 24GB (it was explicit-only), and the prefix-
-  cache delta path chunks too (see "Chunked prefill").
+  the doubled-BOS fix, LFM3 compiled decode (+20-40% greedy decode),
+  engine-level chunked prefill on both the fresh and prefix-delta paths
+  (v0.9.5, see "Chunked prefill"), and LFM3-VL-2B as the suggested
+  default below 24GB (it was explicit-only).
 - **sprout** is on a sinter release with LFM3 registered, LFM3 tool
   declarations in the template's own format, and a vision path in the
   local provider gated on the loaded model.
@@ -250,20 +250,26 @@ answer. Harness: `pkg/localmodel/model_compare_live_test.go` in sprout,
 | inkling-2-mini-4bit | n/a | n/a | — | — | — | — |
 
 - **LFM3 is 1.7–3.5× faster than every alternative** and 3.5 GB at a 30K
-  context. Its one agentic miss is the same one the quant battery found
-  (`error_recovery`): after a failing command it reads the file, then
-  keeps re-listing and re-searching instead of stating the cause. A
-  recovery-from-failure weakness, not a tool-format one.
-- **Quality probes LFM3 misses**: 17×23−45 (said 391), "git command to
-  discard one file" (`git checkout --a`, dropped the space), and
-  primary-colors JSON (listed green). The other three miss the arithmetic
-  too (334/351) and two of them the colour question — the probes where
-  LFM3 alone loses are the git command and nothing else.
-- **Early harness lesson**: the first run scored LFM3 6/9 with 3 loops
-  because `list_dir`/`repo_map` were declared as tools but answered
-  "unknown tool". With plausible answers, LFM3 orients with `list_dir`
-  then reads — no loops. A small model's perseveration is often the
-  environment returning nonsense.
+  context. Its one agentic miss is scope, not recovery: asked to *tell
+  the cause* of a failing test, it reads the file, finds the bug, and
+  then keeps going to *fix* it (`edit_file, write_file, edit_file,
+  shell_command, search, list_dir`) until the turn cap, never answering.
+  The 9b and 35b-a3b run, read, state the cause and stop; the 4b answers
+  from the compiler error without reading the file at all.
+- **Quality probes LFM3 misses**: 17×23−45 (says `391`: right product,
+  never subtracts), "git command to discard one file" (`git checkout
+  --a`, dropped the space), and primary-colors JSON (lists green). The
+  other three miss the arithmetic too (334/351) and two of them the
+  colour question — the probe where LFM3 alone loses is the git command.
+- **Early harness lesson, twice.** (1) The first run scored LFM3 6/9 with
+  3 loops because `list_dir`/`repo_map` were declared as tools but
+  answered "unknown tool". With plausible answers, LFM3 orients with
+  `list_dir` then reads. (2) `cmd_fail_recover` returned `undefined:
+  strings` for a file that *did* import strings; every model hit the
+  contradiction, LFM3 thrashed on it for 8 turns (correctly — the file
+  ruled out the obvious cause), and the Qwens "passed" by answering
+  without reading. The fixture now has a real missing import. A small
+  model's perseveration is often the environment returning nonsense.
 - **inkling-2-mini does not run through sprout**: it loads, then returns
   empty output on every probe (agentic and plain questions alike),
   generating to the token cap without a stop token. Not a quality result
@@ -288,7 +294,7 @@ The same cross-model harness across all five LFM3-VL-2B exports:
 
 - **Agentic is flat at 8/9 from 4-bit to bf16**, zero loops, the same
   `cmd_fail_recover` miss everywhere. bf16 is the ceiling and the ceiling
-  has every failure the default has — recovery-after-failure, arithmetic
+  has every failure the default has — the scope overrun above, arithmetic
   that stops mid-step (5-bit writes `391` for 17×23−45: right product,
   no subtraction), `git checkout --a` (bf16 is the *most* wrong; 4-bit the
   only one correct), RGB for "primary colors" (all five). None of these is
@@ -297,9 +303,25 @@ The same cross-model harness across all five LFM3-VL-2B exports:
   trend: 4-bit "wins" only by not fumbling the git question.
 - The one boundary that matters is 4→5 bit, and the tool battery is what
   sees it (4-bit drops calls). **5-bit stays the pick.**
-- The actual lever for LFM3 is the stopping problem — answers and tool
-  loops that halt before the conclusion — which is prompt- or decoding-
-  side, not quantization.
+
+### The system prompt is not a lever for LFM3
+
+Tested directly. Three system prompts — the production lite prompt, lite
++ a "Finishing Rules" block written against LFM3's exact failures (carry
+multi-step work to the final value; after a failure find the cause once
+and stop; never repeat a returned call; exact commands; last turn is
+always a plain-text answer; answer the question as asked), and a
+one-third-shorter rewrite of lite with the same rules — produced
+**byte-identical tool-call sequences** and the same three quality
+failures on greedy decode. On the fixed `cmd_fail_recover` all three ran
+`shell_command,read_file,edit_file,write_file,edit_file,shell_command,
+search,list_dir`; on the arithmetic all three said `391`.
+
+LFM3-VL-2B takes the *schema* from the system prompt (right tools, right
+arguments, every time) and ignores its *behavioural* guidance. Prompt
+engineering is a dead end for this model; the levers that remain are
+model choice, decoding, or harness guardrails (turn caps, off-task
+detection). The lite prompt stays as it is.
 
 ### LFM3 compiled decode
 

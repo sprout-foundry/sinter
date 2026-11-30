@@ -74,9 +74,9 @@ var ModelCatalog = []CatalogModel{
 		// vision tower, on the lfm3 architecture. Runs on sinter natively
 		// (thinking off by default). The default everywhere below 24GB: in
 		// sprout's cross-model battery it scores 8/9 agentic (the miss is
-		// recovery after a failing command) at 1.7-3.5x the speed of every
-		// alternative, for 3.5 GB at a 30K context. 5-bit. MinRAMSuggested
-		// 1 (not 0) so it outranks the always-fitting minicpm/gemma pair,
+		// scope — asked to diagnose, it goes on to repair and never
+		// answers) at 1.7-3.5x the speed of every alternative, for 3.5 GB
+		// at a 30K context. 5-bit. MinRAMSuggested 1 (not 0) so it outranks the always-fitting minicpm/gemma pair,
 		// which stay eligible alternatives (see docs/PROGRESS-vision.md).
 		Name:            "lfm3-vl-2b",
 		Dir:             "lfm3-vl-2b-5bit",
