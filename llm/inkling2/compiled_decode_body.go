@@ -193,6 +193,30 @@ func (m *Model) compiledBody(in []*mlx.Array, rows int, withConvIn bool) ([]*mlx
 	}
 	defer capped.Free()
 
+	// The checkpoint pads the vocabulary; the reference truncates the logits
+	// to the unpadded size, and the eager path does the same before returning
+	// them. The compiled step argmaxes the tensor as traced, so without this
+	// slice the padded rows take part in the argmax: a pad row can win a
+	// near-tie and the step emits a token id the tokenizer cannot decode.
+	if n := cfg.UnpaddedVocabSize; n > 0 {
+		shape := capped.Shape()
+		if last := len(shape) - 1; last >= 0 && shape[last] > n {
+			start := make([]int, len(shape))
+			stop := append([]int{}, shape...)
+			stop[last] = n
+			strides := make([]int, len(shape))
+			for i := range strides {
+				strides[i] = 1
+			}
+			sliced, err := m.b.Slice(capped, start, stop, strides, m.s)
+			if err != nil {
+				return nil, fmt.Errorf("inkling2: compiled logits unpadded slice: %w", err)
+			}
+			capped.Free()
+			capped = sliced
+		}
+	}
+
 	// An untouched slot's state may be the input array itself, and the shim
 	// frees the inputs after the body returns, so each output takes its own
 	// ref.

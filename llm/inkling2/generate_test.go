@@ -45,13 +45,19 @@ func TestEngineGenerate(t *testing.T) {
 	if err := m.Generate(context.Background(), prompt, cfg, func(id int) { chat = append(chat, id) }); err != nil {
 		t.Fatalf("Generate chat: %v", err)
 	}
-	t.Logf("chat text: %q", m.Tokenizer().Decode(chat))
+	text := m.Tokenizer().Decode(chat)
+	t.Logf("chat text: %q", text)
 	for _, id := range chat {
 		if id == 200006 || id == 200010 {
 			t.Fatalf("terminator %d surfaced in the output", id)
 		}
 	}
-	if strings.Contains(m.Tokenizer().Decode(chat), "<|message_") {
-		t.Errorf("chat output ran past the turn terminator: %q", m.Tokenizer().Decode(chat))
+	// A turn is several <|message_model|> segments (thought, then text or
+	// tool calls); the turn is over when the next role's header would start.
+	if strings.Contains(text, "<|message_user|>") || strings.Contains(text, "<|message_system|>") || strings.Contains(text, "<|message_tool|>") {
+		t.Errorf("chat output ran past the turn into the next role: %q", text)
+	}
+	if !strings.Contains(text, "<|content_text|>") || !strings.Contains(text, "Paris") {
+		t.Errorf("chat output never reached the answer: %q", text)
 	}
 }

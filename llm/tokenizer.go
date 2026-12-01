@@ -29,11 +29,10 @@ type Tokenizer struct {
 	// miniCPM5Stop marks a MiniCPM5 vocab: Model load adds </s> (id 1) as
 	// an extra stop token — see LoadTokenizer and NewModel.
 	miniCPM5Stop bool
-	// inklingStop marks an Inkling 2 vocab: Model load adds <|end_message|>
-	// as an extra stop token and maps the thinking markers to its
-	// <|content_thinking|>/<|end_message|> pair — see LoadTokenizer and
-	// Model.initThinking.
-	inklingStop bool
+	// inklingVocab marks an Inkling 2 vocab, whose thinking block is framed
+	// <|content_thinking|>...<|end_message|> instead of <think>...</think>;
+	// Model.initThinking maps the generic think filter onto that pair.
+	inklingVocab bool
 	// specialTokens maps every added token (atomic, not BPE-decomposed) to its
 	// ID. HuggingFace registers all added_tokens as single units regardless of
 	// the Special flag — <think>/</think> are added but not Special, and must
@@ -159,7 +158,7 @@ func LoadTokenizer(path string) (*Tokenizer, error) {
 	// leaving it out of the stop set would run the turn into the next
 	// <|message_user|> header. Detected from the vocab, not the wrapper.
 	if tok.isInkling() {
-		tok.inklingStop = true
+		tok.inklingVocab = true
 	}
 
 	// Qwen3.8-style tokenizer detection. Two independent markers, both read
@@ -818,7 +817,7 @@ func (t *Tokenizer) FormatChatWithTools(messages []ChatMessage, toolDeclare stri
 // with only its <|content_text|>, so a snapshot that includes the opener is
 // never a prefix of the next turn's prompt.
 func (t *Tokenizer) snapshotHoldback(ids []int) int {
-	if t.inklingStop && len(ids) > 0 && ids[len(ids)-1] == t.IDOf("<|content_thinking|>") {
+	if t.inklingVocab && len(ids) > 0 && ids[len(ids)-1] == t.IDOf("<|content_thinking|>") {
 		return 1
 	}
 	return 0
@@ -931,6 +930,18 @@ func (t *Tokenizer) formatInklingBody(messages []ChatMessage, toolDeclare string
 // inklingInvokeJSON renders one invoke block's payload: the template's
 // {"name":"...","args":{...}} with the args keys sorted (dictsort) and
 // compact separators.
+// jsonNoEscape marshals v without Go's HTML escaping (\u003c for <, etc.).
+// The inkling template's tojson never escapes, so a tool schema or argument
+// containing <, > or & must round-trip verbatim or the model reads a string
+// it was never trained on.
+func jsonNoEscape(v any) string {
+	var sb strings.Builder
+	enc := json.NewEncoder(&sb)
+	enc.SetEscapeHTML(false)
+	_ = enc.Encode(v)
+	return strings.TrimRight(sb.String(), "\n")
+}
+
 func inklingInvokeJSON(tc ToolCall) string {
 	var args map[string]any
 	if tc.Args != "" {
@@ -944,17 +955,17 @@ func inklingInvokeJSON(tc ToolCall) string {
 	}
 	sort.Strings(keys)
 	var sb strings.Builder
-	name, _ := json.Marshal(tc.Name)
-	sb.WriteString(`{"name":` + string(name) + `,"args":{`)
+	name := jsonNoEscape(tc.Name)
+	sb.WriteString(`{"name":` + name + `,"args":{`)
 	for i, k := range keys {
 		if i > 0 {
 			sb.WriteString(",")
 		}
-		kj, _ := json.Marshal(k)
-		vj, _ := json.Marshal(args[k])
-		sb.Write(kj)
+		kj := jsonNoEscape(k)
+		vj := jsonNoEscape(args[k])
+		sb.WriteString(kj)
 		sb.WriteString(":")
-		sb.Write(vj)
+		sb.WriteString(vj)
 	}
 	sb.WriteString("}}")
 	return sb.String()

@@ -75,13 +75,13 @@ func TestEOSAndStopTokens(t *testing.T) {
 	if endMessage != 200010 {
 		t.Fatalf("IDOf(<|end_message|>) = %d, want 200010", endMessage)
 	}
-	found := false
+	// <|end_message|> closes every segment of a turn (the thought, each
+	// tool call, the final text); only <|content_model_end_sampling|>
+	// ends the turn. A stop on <|end_message|> cuts tool-calling turns
+	// off at the end of the thought.
 	for _, id := range cfg.StopTokenIDs {
 		if id == endMessage {
-			found = true
+			t.Errorf("StopTokenIDs = %v, must not contain <|end_message|> (%d)", cfg.StopTokenIDs, endMessage)
 		}
-	}
-	if !found {
-		t.Errorf("StopTokenIDs = %v, missing <|end_message|> (%d)", cfg.StopTokenIDs, endMessage)
 	}
 }

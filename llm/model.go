@@ -275,11 +275,11 @@ func NewModelWithBackend(modelDir string, backend tensor.Backend) (*Model, error
 	if tok.miniCPM5Stop {
 		cfg.StopTokenIDs = append(cfg.StopTokenIDs, 1)
 	}
-	// Inkling 2 closes a turn with <|end_message|>; generation must stop
-	// there or it runs on into the next role header.
-	if tok.inklingStop {
-		cfg.StopTokenIDs = append(cfg.StopTokenIDs, tok.IDOf("<|end_message|>"))
-	}
+	// Inkling 2 ends every segment of a turn with <|end_message|> — the
+	// thought, each tool call, the final text — and only
+	// <|content_model_end_sampling|> ends the turn. Stopping at the first
+	// <|end_message|> cut every tool-calling turn off at the end of the
+	// thought, before the call was ever generated.
 	log.Printf("llm: resolved EOSTokenID=%d (tokenizer EOSID=%d, config.json eos_token_id raw pre-fallback logged above if mismatched)", cfg.EOSTokenID, tok.EOSID())
 
 	// Weights are loaded using the default stream; actual inference creates
@@ -349,11 +349,11 @@ func NewModelFromFiles(modelPath, configPath, tokenizerPath string) (*Model, err
 	if tok.miniCPM5Stop {
 		cfg.StopTokenIDs = append(cfg.StopTokenIDs, 1)
 	}
-	// Inkling 2 closes a turn with <|end_message|>; generation must stop
-	// there or it runs on into the next role header.
-	if tok.inklingStop {
-		cfg.StopTokenIDs = append(cfg.StopTokenIDs, tok.IDOf("<|end_message|>"))
-	}
+	// Inkling 2 ends every segment of a turn with <|end_message|> — the
+	// thought, each tool call, the final text — and only
+	// <|content_model_end_sampling|> ends the turn. Stopping at the first
+	// <|end_message|> cut every tool-calling turn off at the end of the
+	// thought, before the call was ever generated.
 
 	// Pin to this OS thread for the whole load; see NewModel for why.
 	runtime.LockOSThread()
@@ -395,7 +395,7 @@ func (m *Model) initThinking() {
 	m.endThinkID = m.tokenizer.IDOf("</think>")
 	// Inkling 2 frames reasoning as <|content_thinking|>...<|end_message|>
 	// instead of think...end_think, so the same filter needs those IDs.
-	if m.tokenizer.inklingStop {
+	if m.tokenizer.inklingVocab {
 		m.thinkID = m.tokenizer.IDOf("<|content_thinking|>")
 		m.endThinkID = m.tokenizer.IDOf("<|end_message|>")
 	}
@@ -1771,11 +1771,7 @@ func inklingToolDeclare(tools []ToolSpec) string {
 			"type":        typ,
 		})
 	}
-	body, err := json.Marshal(list)
-	if err != nil {
-		return ""
-	}
-	return "<|message_system|>tool_declare<|content_xml|>" + string(body) + "<|end_message|>"
+	return "<|message_system|>tool_declare<|content_xml|>" + jsonNoEscape(list) + "<|end_message|>"
 }
 
 func (m *Model) DecodeToken(id int) string {

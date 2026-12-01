@@ -310,6 +310,15 @@ func (m *Model) ForwardDecodeCompiled(tokenArr tensor.Array, pos int) (tensor.Ar
 		freeArrays(outs)
 		return nil, fmt.Errorf("inkling2: compiled decode: got %d outputs, want %d", len(outs), want)
 	}
+	// mlx_closure_apply returns lazy outputs. The next step reads these
+	// arrays as its inputs, and the write-back below frees the inputs it
+	// replaces, so materialize every output first: the state must not stay a
+	// pending graph over arrays this step is about to release. One batched
+	// async eval, no readback.
+	if err := mlx.AsyncEvalBatch(outs); err != nil {
+		freeArrays(outs)
+		return nil, fmt.Errorf("inkling2: compiled decode eval: %w", err)
+	}
 
 	idx := 0
 	for slot := range cd.kBufs {

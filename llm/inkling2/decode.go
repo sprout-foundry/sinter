@@ -117,7 +117,28 @@ func (m *Model) decodeLogitsArray(ids tensor.Array, pos int, cache *llm.KVCache)
 }
 
 // argmaxOf returns the vocabulary argmax of a [1, 1, vocab] logits array.
+// The checkpoint pads the vocabulary; the pad rows are not real tokens and
+// must not take part in the argmax, so the array is sliced to the unpadded
+// size first (ForwardDecode truncates its float output the same way).
 func (m *Model) argmaxOf(logits tensor.Array) (int, error) {
+	if n := m.cfg.UnpaddedVocabSize; n > 0 {
+		shape := logits.Shape()
+		if last := len(shape) - 1; last >= 0 && shape[last] > n {
+			start := make([]int, len(shape))
+			stop := append([]int{}, shape...)
+			stop[last] = n
+			strides := make([]int, len(shape))
+			for i := range strides {
+				strides[i] = 1
+			}
+			sliced, err := m.b.Slice(logits, start, stop, strides, m.s)
+			if err != nil {
+				return 0, fmt.Errorf("inkling2: argmax unpadded slice: %w", err)
+			}
+			logits = sliced
+			defer logits.Free()
+		}
+	}
 	idx, err := m.b.ArgMax(logits, false, m.s)
 	if err != nil {
 		return 0, fmt.Errorf("inkling2: argmax: %w", err)

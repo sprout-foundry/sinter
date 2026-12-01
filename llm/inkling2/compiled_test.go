@@ -89,6 +89,11 @@ func TestCompiledMatchesEager(t *testing.T) {
 			t.Fatalf("eager logits step %d: %v", i, err)
 		}
 		elog.Free()
+		// decodeLogits returns the padded tensor; ForwardDecode truncates
+		// its float output to the unpadded vocab, so do the same here.
+		if n := m.cfg.UnpaddedVocabSize; n > 0 && n < len(ev) {
+			ev = ev[:n]
+		}
 		for j := range ev {
 			ev[j] = cap * float32(math.Tanh(float64(ev[j])/float64(cap)))
 		}
@@ -106,6 +111,11 @@ func TestCompiledMatchesEager(t *testing.T) {
 		have, _ := top2Gap(cv)
 		got = append(got, have)
 
+		// Both paths return the unpadded vocab; a length mismatch means the
+		// compiled body is emitting the checkpoint's pad rows again.
+		if len(cv) != len(ev) {
+			t.Fatalf("step %d: compiled logits have %d entries, eager %d (unpadded vocab)", i, len(cv), len(ev))
+		}
 		diff := 0.0
 		for j := range ev {
 			if d := math.Abs(float64(ev[j] - cv[j])); d > diff {
