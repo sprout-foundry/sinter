@@ -105,6 +105,9 @@ func (b *stubBackend) Max(tensor.Array, []int, bool, tensor.Stream) (tensor.Arra
 func (b *stubBackend) MatMul(tensor.Array, tensor.Array, tensor.Stream) (tensor.Array, error) {
 	return nil, errUnavailable
 }
+func (b *stubBackend) Conv2D(tensor.Array, tensor.Array, int, int, int, int, tensor.Stream) (tensor.Array, error) {
+	return nil, errUnavailable
+}
 func (b *stubBackend) Reshape(tensor.Array, []int, tensor.Stream) (tensor.Array, error) {
 	return nil, errUnavailable
 }
