@@ -5,6 +5,7 @@
 package llm
 
 import (
+	"encoding/json"
 	"errors"
 
 	"github.com/sprout-foundry/sinter/tensor"
@@ -28,6 +29,30 @@ type ChatMessage struct {
 	Role             string
 	Content          string
 	ReasoningContent string
+	Name             string
+	ToolCalls        []ToolCall
+	ToolCallID       string
+}
+
+// ToolCall is one assistant tool invocation, as the real build defines it.
+type ToolCall struct {
+	ID   string
+	Name string
+	Args string
+}
+
+// ToolSpec is one tool definition in the OpenAI wire format, as the real
+// build defines it.
+type ToolSpec struct {
+	Type        string          `json:"type"`
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Parameters  json.RawMessage `json:"parameters"`
+}
+
+// FormatChatTools is unavailable on stub builds.
+func (m *Model) FormatChatTools(messages []ChatMessage, tools []ToolSpec) (string, bool) {
+	return "", false
 }
 
 func NewModel(modelDir string) (*Model, error) { return nil, errUnavailable }
