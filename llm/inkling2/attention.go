@@ -171,6 +171,18 @@ func (m *Model) attention(lw *layerWeights, qIn, kIn, vIn, pos tensor.Array, seq
 		return nil, nil, err
 	}
 	defer ctx.Free()
+	if seqLen > 1 {
+		// Materialize now. MLX evaluates lazily, and until the attention
+		// output is realized every layer's mask and key/value intermediates
+		// in the chunk stay live: tens of GB on top of the weights (Inkling:
+		// +20 GB at a 512-token chunk). One eval per layer keeps the peak at
+		// roughly the weights plus one layer's working set. It must block:
+		// attendPrefill frees its intermediates on return, which must not
+		// race a pending read of them.
+		if err := ctx.Eval(); err != nil {
+			return nil, nil, fmt.Errorf("attention eval: %w", err)
+		}
+	}
 
 	// [B, heads, L, headDim] -> [B, L, heads*headDim].
 	merged, err := m.b.TransposeAxes(ctx, []int{0, 2, 1, 3}, m.s)

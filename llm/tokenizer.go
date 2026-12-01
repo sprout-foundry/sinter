@@ -812,13 +812,17 @@ func (t *Tokenizer) FormatChatWithTools(messages []ChatMessage, toolDeclare stri
 
 // snapshotHoldback returns how many trailing prompt tokens will not survive
 // into the next turn's rendering of this conversation, so the prefix cache
-// must snapshot before them. Inkling's generation prompt opens a reasoning
-// block (<|content_thinking|>), but the template renders a past model turn
-// with only its <|content_text|>, so a snapshot that includes the opener is
-// never a prefix of the next turn's prompt.
+// must snapshot before them. Inkling's generation cue opens a model turn and
+// a reasoning block (<|message_model|><|content_thinking|>), but the template
+// renders a following turn with its own message header instead, so a snapshot
+// that includes either cue token is never a prefix of the next turn's prompt.
 func (t *Tokenizer) snapshotHoldback(ids []int) int {
-	if t.inklingVocab && len(ids) > 0 && ids[len(ids)-1] == t.IDOf("<|content_thinking|>") {
-		return 1
+	if !t.inklingVocab || len(ids) < 2 {
+		return 0
+	}
+	thinking, model := t.IDOf("<|content_thinking|>"), t.IDOf("<|message_model|>")
+	if ids[len(ids)-1] == thinking && ids[len(ids)-2] == model {
+		return 2
 	}
 	return 0
 }

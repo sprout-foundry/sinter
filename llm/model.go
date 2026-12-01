@@ -1616,12 +1616,20 @@ func (m *Model) WarmSystemPrefix(prompt string) error {
 	if m.cfg.BOSTokenID > 0 && (len(tokenIDs) == 0 || tokenIDs[0] != m.cfg.BOSTokenID) {
 		tokenIDs = append([]int{m.cfg.BOSTokenID}, tokenIDs...)
 	}
-	if len(tokenIDs) < minPrefixReuse || len(tokenIDs) > m.maxPrefixLenTokens() {
+	// The generation cue at the end of the rendered prefix does not survive
+	// into the next turn's rendering, so the slot is built and keyed on the
+	// stable prefix only (same holdback Generate applies). Without this the
+	// slot is never a prefix of a real conversation and is never reused.
+	warmIDs := tokenIDs
+	if hold := m.tokenizer.snapshotHoldback(tokenIDs); hold > 0 {
+		warmIDs = tokenIDs[:len(tokenIDs)-hold]
+	}
+	if len(warmIDs) < minPrefixReuse || len(warmIDs) > m.maxPrefixLenTokens() {
 		return nil
 	}
 
 	for _, slot := range m.prefixSlots {
-		if len(slot.tokens) == len(tokenIDs) && longestCommonPrefix(tokenIDs, slot.tokens) == len(tokenIDs) {
+		if len(slot.tokens) == len(warmIDs) && longestCommonPrefix(warmIDs, slot.tokens) == len(warmIDs) {
 			m.prefixSeq++
 			slot.lastUsed = m.prefixSeq // keep the warm base fresh for LRU purposes
 			return nil                  // already warmed
@@ -1644,7 +1652,7 @@ func (m *Model) WarmSystemPrefix(prompt string) error {
 		// — fall through and prefill, which is what would have happened
 		// without the store.
 		if m.prefixStore != nil {
-			if entry, path, ok := m.prefixStore.Find(tokenIDs, ""); ok && len(entry.tokens) == len(tokenIDs) {
+			if entry, path, ok := m.prefixStore.Find(warmIDs, ""); ok && len(entry.tokens) == len(warmIDs) {
 				if restored, loadErr := m.prefixStore.Load(path, m.cacheSlots(), s, m.backend); loadErr == nil {
 					newIdx := m.storePrefixSlot(-1, entry.tokens, entry.imageKey, entry.posDelta, restored)
 					m.prefixSlots[newIdx].protected = true
@@ -1657,7 +1665,10 @@ func (m *Model) WarmSystemPrefix(prompt string) error {
 		cache := NewKVCache(m.cacheSlots(), s, m.backend)
 		defer cache.Free()
 
-		if _, err := m.arch.ForwardPrefill(m.makeIDsArray(tokenIDs), len(tokenIDs), cache); err != nil {
+		// Chunked like Generate's prefill: a looped architecture's
+		// whole-prompt forward holds a transient proportional to its length
+		// (Inkling: 38 GB unchunked at 3K tokens, 21 GB chunked).
+		if _, err := m.prefillText(warmIDs, 0, cache); err != nil {
 			warmErr = fmt.Errorf("warm system prefix: %w", err)
 			return
 		}
@@ -1667,7 +1678,7 @@ func (m *Model) WarmSystemPrefix(prompt string) error {
 			warmErr = fmt.Errorf("snapshot system prefix: %w", snapErr)
 			return
 		}
-		newIdx := m.storePrefixSlot(-1, tokenIDs, "", 0, snap)
+		newIdx := m.storePrefixSlot(-1, warmIDs, "", 0, snap)
 		m.prefixSlots[newIdx].protected = true
 		m.spillIdleSlots(newIdx)
 
@@ -1675,7 +1686,7 @@ func (m *Model) WarmSystemPrefix(prompt string) error {
 		// written (read-only cache dir, full disk) only costs the next cold
 		// start its prefill.
 		if m.prefixStore != nil {
-			_ = m.prefixStore.Save(prefixStoreEntry{tokens: tokenIDs}, m.prefixSlots[newIdx].cache)
+			_ = m.prefixStore.Save(prefixStoreEntry{tokens: warmIDs}, m.prefixSlots[newIdx].cache)
 		}
 	})
 	return warmErr

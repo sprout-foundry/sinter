@@ -238,3 +238,37 @@ func TestInklingSnapshotHoldback(t *testing.T) {
 		}
 	}
 }
+
+// TestInklingWarmPrefixIsPrefixOfTurn pins the warm-slot shape: the system
+// prompt rendered on its own ends with the generation cue, and the slot built
+// from it (prompt minus holdback) must be a token prefix of the first turn's
+// prompt, or every conversation's first turn re-prefills the whole system
+// prompt instead of extending the warmed slot.
+func TestInklingWarmPrefixIsPrefixOfTurn(t *testing.T) {
+	home, _ := os.UserHomeDir()
+	path := filepath.Join(home, ".sprout-local", "models", "inkling-2-mini-4bit", "tokenizer.json")
+	if _, err := os.Stat(path); err != nil {
+		t.Skip("Inkling 2 checkpoint not present")
+	}
+	tok, err := LoadTokenizer(path)
+	if err != nil {
+		t.Fatalf("LoadTokenizer: %v", err)
+	}
+	sys := "You review Go code."
+	warm := tok.Encode(tok.FormatChat([]ChatMessage{{Role: "system", Content: sys}}))
+	turn := tok.Encode(tok.FormatChat([]ChatMessage{{Role: "system", Content: sys}, {Role: "user", Content: "What is 2+2?"}}))
+
+	hold := tok.snapshotHoldback(warm)
+	if hold != 2 || tok.Decode(warm[len(warm)-hold:]) != "<|message_model|><|content_thinking|>" {
+		t.Fatalf("warm holdback = %d (%q), want the 2-token generation cue", hold, tok.Decode(warm[len(warm)-hold:]))
+	}
+	stable := warm[:len(warm)-hold]
+	if len(turn) < len(stable) {
+		t.Fatalf("first turn (%d tokens) shorter than the warm slot (%d)", len(turn), len(stable))
+	}
+	for i, id := range stable {
+		if turn[i] != id {
+			t.Fatalf("first turn diverges from the warm slot at token %d of %d: %q vs %q", i, len(stable), tok.Decode(turn[i:i+1]), tok.Decode([]int{id}))
+		}
+	}
+}
