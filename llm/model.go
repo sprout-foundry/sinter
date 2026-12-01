@@ -1008,7 +1008,6 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 	// one MLX-compiled graph closure, replaying a cached execution plan
 	// instead of re-walking the per-token graph. Default ON; declined above
 	// compiledCtxLimit and on backends without MLX.
-	//
 	// Measured on qwen3.6-35b-a3b-4bit against plain eager decode:
 	// 58.8/59.1 vs 54.4/54.6 tok/s at short context and 50.5/48.8 vs
 	// 43.3/45.7 at 2541 tokens — roughly +8-10%. The win comes from replay,
@@ -1024,6 +1023,11 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 	// SINTER_COMPILED_DECODE=0 used to change nothing.
 	compiledArch, compiledOK := m.arch.(CompiledGreedyArchitecture)
 	compiledCtxLimit := 4096
+	if lim, ok := m.arch.(CompiledDecodeContextLimiter); ok {
+		if n := lim.CompiledDecodeMaxPromptTokens(); n > 0 {
+			compiledCtxLimit = n
+		}
+	}
 	if v := os.Getenv("SINTER_COMPILED_DECODE_CTX_LIMIT"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
 			compiledCtxLimit = n

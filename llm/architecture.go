@@ -169,6 +169,18 @@ type CompiledGreedyArchitecture interface {
 	ReleaseCompiledDecode()
 }
 
+// CompiledDecodeContextLimiter is an optional interface for a
+// CompiledGreedyArchitecture whose compiled step stays worthwhile beyond
+// the default prompt-length cutoff. The default bounds the per-step cost of
+// staging state across the closure boundary, which is shaped by the
+// architecture (a linear-attention model stages dozens of recurrent states;
+// a sliding-window one stages mostly fixed rings). CompiledDecodeMaxPromptTokens
+// returns the longest prompt, in tokens, for which the compiled step should
+// be used; 0 means the default.
+type CompiledDecodeContextLimiter interface {
+	CompiledDecodeMaxPromptTokens() int
+}
+
 // ImageInput is one image's token span inside a prompt, paired with the
 // patch grid the vision tower produced for it. Start is the index of the
 // first image token; the span length is gridH/merge * gridW/merge * gridT.

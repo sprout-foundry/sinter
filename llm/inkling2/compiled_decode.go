@@ -276,10 +276,16 @@ func (m *Model) compiledDecodePlaceholders(cd *compiledDecode) ([]*mlx.Array, er
 
 // ForwardDecodeCompiled runs one compiled decode step and returns the argmax
 // next token as a [1,1] int64 array with AsyncEval already called.
+// compiledStepHook, when set, is called once per compiled decode step (tests).
+var compiledStepHook func()
+
 func (m *Model) ForwardDecodeCompiled(tokenArr tensor.Array, pos int) (tensor.Array, error) {
 	cd := m.cd
 	if cd == nil || cd.closure == nil {
 		return nil, fmt.Errorf("inkling2: compiled decode not prepared")
+	}
+	if compiledStepHook != nil {
+		compiledStepHook()
 	}
 	posArr, err := m.b.NewArrayFromInt32([]int32{int32(pos)}, []int{1, 1})
 	if err != nil {
@@ -365,6 +371,15 @@ func (m *Model) ReleaseCompiledDecode() {
 	m.freeCompiledState(m.cd)
 	m.cd = nil
 }
+
+// compiledDecodeMaxPromptTokens caps the compiled step by the memory its
+// fixed-shape buffers cost rather than by the engine's default cutoff, which
+// was sized for an architecture that stages far more state per step. Only
+// the full-attention slots grow with the prompt (local slots are rings): 32
+// KB per token, so this bound holds their buffers to about 2 GB.
+const compiledDecodeMaxPromptTokens = 65536
+
+func (m *Model) CompiledDecodeMaxPromptTokens() int { return compiledDecodeMaxPromptTokens }
 
 func (m *Model) freeCompiledState(cd *compiledDecode) {
 	if cd.closure != nil {
