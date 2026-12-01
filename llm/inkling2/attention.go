@@ -5,6 +5,7 @@ package inkling2
 import (
 	"fmt"
 	"math"
+	"os"
 
 	"github.com/sprout-foundry/sinter/llm"
 	"github.com/sprout-foundry/sinter/mlx"
@@ -629,13 +630,42 @@ func (m *Model) attendPrefill(a *attnWeights, lw *layerWeights, in *attnInputs, 
 		return nil, fmt.Errorf("relative bias: %w", err)
 	}
 	defer bank.Free()
-	extent := bank.Shape()[3]
 
 	sinks, err := m.reshapeSinks(in.sink, a.numHeads, seqLen)
 	if err != nil {
 		return nil, err
 	}
 	defer sinks.Free()
+
+	// The fused kernel covers the whole computation below with nothing
+	// materialized; every key in the (already window-sliced) buffer is valid.
+	// It returns [B, L, Hq, D] where the caller wants [B, Hq, L, D].
+	if fusedPrefillAttention() {
+		if out, ferr := m.fusedRelativeAttention(q, k, v, bank, sinks, 0, localWindow(lw.isLocal, m.cfg)); ferr == nil {
+			merged, terr := b.TransposeAxes(out, []int{0, 2, 1, 3}, s)
+			out.Free()
+			if terr != nil {
+				return nil, fmt.Errorf("relative attention transpose: %w", terr)
+			}
+			return merged, nil
+		}
+	}
+	return m.attendPrefillGathered(a, lw, q, k, v, bank, sinks, seqLen, kvLen, startPos, kvStart)
+}
+
+// fusedPrefillAttention reports whether prefill attention should take the
+// fused kernel. SINTER_FUSED_PREFILL=0 forces the eager path, for A/B runs.
+func fusedPrefillAttention() bool {
+	return os.Getenv("SINTER_FUSED_PREFILL") != "0"
+}
+
+// attendPrefillGathered is the op-by-op prefill attention: the gathered
+// distance bias and band mask are materialized and handed to the fast SDPA
+// with a zero key row standing for the sink. extent is the bank's distance
+// count.
+func (m *Model) attendPrefillGathered(a *attnWeights, lw *layerWeights, q, k, v, bank, sinks tensor.Array, seqLen, kvLen, startPos, kvStart int) (tensor.Array, error) {
+	b, s := m.b, m.s
+	extent := bank.Shape()[3]
 	zeroCol, err := b.Zeros([]int{1, a.numHeads, seqLen, 1}, bank.Dtype(), s)
 	if err != nil {
 		return nil, err

@@ -83,3 +83,7 @@ func (m *Model) messageNorm(x, msg tensor.Array, eps float32) (tensor.Array, err
 func (m *Model) messageGateForward(g *messageGateWeights, cat, x, msg tensor.Array) (tensor.Array, error) {
 	return nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
 }
+
+func (m *Model) fusedRelativeAttention(q, k, v, rel, sinks tensor.Array, leading, window int) (tensor.Array, error) {
+	return nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}
