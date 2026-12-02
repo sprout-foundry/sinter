@@ -72,7 +72,11 @@ func TestVisionTowerParityLiveModel(t *testing.T) {
 	}
 	defer stream.Free()
 
-	tower, err := loadVisionTower(sf, prefix, *cfg, backend, stream)
+	mc, err := llm.LoadConfig(filepath.Join(dir, "config.json"))
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	tower, err := loadVisionTower(sf, prefix, *cfg, backend, stream, mc.Quantization)
 	if err != nil {
 		t.Fatalf("load tower: %v", err)
 	}

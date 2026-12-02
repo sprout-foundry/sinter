@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"runtime"
+	"strings"
 
 	"github.com/sprout-foundry/sinter/tensor"
 )
@@ -287,4 +288,62 @@ func DequantizeForTest(w, scales, biases tensor.Array, bits, groupSize int) ([]f
 		bdt = biases.Dtype()
 	}
 	return dequantizeAffineGo(wBytes, w.Shape(), sBytes, bBytes, bits, groupSize, scales.Dtype(), bdt)
+}
+
+// LoadDequantized loads a non-linear weight (an embedding table, a conv
+// kernel) as a plain F32 array whatever the checkpoint stores: a full-
+// precision tensor is returned as is; a pre-quantized affine triplet
+// (<name>.weight/.scales/.biases) is dequantized here. Linears go through
+// LoadLinear instead, which keeps them packed for the backend's quantized
+// matmul; these small tensors are read element-wise at run time, where a
+// packed layout would need a dequant per access — so pay once, at load.
+// quant is nil for a full-precision model.
+func LoadDequantized(sf *SafetensorsFile, name string, b tensor.Backend, s tensor.Stream, quant *QuantConfig) (tensor.Array, error) {
+	values, shape, err := DequantizedValues(sf, name, b, s, quant)
+	if err != nil {
+		return nil, err
+	}
+	if values == nil {
+		return sf.Get(name, b, s)
+	}
+	return b.NewArrayFromFloat32(values, shape)
+}
+
+// DequantizedValues is LoadDequantized without the array: it returns the
+// F32 values and their shape when the tensor is a quantized triplet, or
+// (nil, nil, nil) when it is not, leaving the caller to load it normally.
+// Callers that permute the values on the host skip the round trip.
+func DequantizedValues(sf *SafetensorsFile, name string, b tensor.Backend, s tensor.Stream, quant *QuantConfig) ([]float32, []int, error) {
+	if quant == nil || !sf.Has(strings.TrimSuffix(name, ".weight")+".scales") {
+		return nil, nil, nil
+	}
+	base := strings.TrimSuffix(name, ".weight")
+	w, err := sf.Get(name, b, s)
+	if err != nil {
+		return nil, nil, err
+	}
+	scales, err := sf.Get(base+".scales", b, s)
+	if err != nil {
+		w.Free()
+		return nil, nil, err
+	}
+	var biases tensor.Array
+	if sf.Has(base + ".biases") {
+		if biases, err = sf.Get(base+".biases", b, s); err != nil {
+			w.Free()
+			scales.Free()
+			return nil, nil, err
+		}
+	}
+	bits := inferQuantBits(w.Shape(), scales.Shape(), quant.GroupSize, quant.Bits)
+	values, shape, err := readQuantizedWeights(w, scales, biases, bits, quant.GroupSize)
+	w.Free()
+	scales.Free()
+	if biases != nil {
+		biases.Free()
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("dequantize %s: %w", name, err)
+	}
+	return values, shape, nil
 }

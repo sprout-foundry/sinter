@@ -5,6 +5,7 @@ package qwen35
 import (
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/sprout-foundry/sinter/llm"
 	"github.com/sprout-foundry/sinter/tensor"
@@ -51,11 +52,18 @@ type visionBlock struct {
 }
 
 // loadVisionTower reads the tower's weights. prefix is the safetensors key
-// prefix, which differs between exports: raw HF uses "vision_tower.",
-// mlx-community conversions use "model.visual.".
-func loadVisionTower(sf *llm.SafetensorsFile, prefix string, cfg visionConfig, b tensor.Backend, s tensor.Stream) (*visionTower, error) {
+// prefix, which differs between exports ("vision_tower." or
+// "model.visual."); the caller probes for the one the checkpoint has.
+func loadVisionTower(sf *llm.SafetensorsFile, prefix string, cfg visionConfig, b tensor.Backend, s tensor.Stream, quant *llm.QuantConfig) (*visionTower, error) {
 	get := func(name string) (tensor.Array, error) {
 		return sf.Get(prefix+name, b, s)
+	}
+	// The stock mlx-community export leaves the vision tower in full
+	// precision, but a tuned build quantizes everything, tower included:
+	// every block weight, the merger and the patch/pos embeddings arrive as
+	// affine triplets. Both layouts must load.
+	loadParam := func(name string) (tensor.Array, error) {
+		return llm.LoadDequantized(sf, prefix+name, b, s, quant)
 	}
 
 	// Patch embed is a Conv3d with kernel == stride == (temporal, patch,
@@ -66,7 +74,7 @@ func loadVisionTower(sf *llm.SafetensorsFile, prefix string, cfg visionConfig, b
 	// The flatten happens on the raw bytes rather than through a reshape op:
 	// ggml tensors cap at 4 dimensions, so a 5-D source cannot be
 	// materialized there at all.
-	patchWT, err := loadFlattenedTransposed(sf, prefix+"patch_embed.proj.weight", b, s)
+	patchWT, err := loadFlattenedTransposed(sf, prefix+"patch_embed.proj.weight", cfg.InChannels, cfg.TemporalPatchSize, cfg.PatchSize, b, s, quant)
 	if err != nil {
 		return nil, fmt.Errorf("vision patch_embed weight: %w", err)
 	}
@@ -76,7 +84,7 @@ func loadVisionTower(sf *llm.SafetensorsFile, prefix string, cfg visionConfig, b
 		patchWT.Free()
 		return nil, fmt.Errorf("vision patch_embed bias: %w", err)
 	}
-	posEmbed, err := get("pos_embed.weight")
+	posEmbed, err := loadParam("pos_embed.weight")
 	if err != nil {
 		patchWT.Free()
 		patchBias.Free()
@@ -91,11 +99,8 @@ func loadVisionTower(sf *llm.SafetensorsFile, prefix string, cfg visionConfig, b
 		patchBias: patchBias,
 		posEmbed:  posEmbed,
 	}
-
 	loadLinear := func(name string) (*llm.Linear, error) {
-		// The tower is always full precision in the checkpoint; passing nil
-		// quantization keeps it that way even when the text model is 4-bit.
-		return llm.LoadLinear(sf, prefix+name+".weight", b, s, nil)
+		return llm.LoadLinear(sf, prefix+name+".weight", b, s, quant)
 	}
 	loadBias := func(name string) (tensor.Array, error) {
 		return get(name + ".bias")
@@ -512,30 +517,50 @@ func (t *visionTower) readF32(a tensor.Array) ([]float32, error) {
 	return f32.Float32Data()
 }
 
-// loadFlattenedTransposed reads a convolution kernel and returns it as an
-// [window, out] matrix ready for MatMul against flattened patch windows.
+// loadFlattenedTransposed reads the patch-embedding Conv3d kernel and
+// returns it as [window, outDim] for MatMul, where window is the flattened
+// [in_ch, temporal, patch, patch] window the convolution reduces over.
 //
-// The checkpoint stores the Conv3d kernel as [out, temporal, patch, patch,
-// in_ch] (MLX layout). Flattening must produce the same element order the
-// reference's convolution reduces over, which is [in_ch, temporal, patch,
-// patch] — channel first.
+// Checkpoints store the kernel in one of two axis orders. mlx-community
+// conversions keep MLX's [out, temporal, patch, patch, in_ch]; an export
+// straight from the HF weights keeps PyTorch's [out, in_ch, temporal,
+// patch, patch], which is already the target order. The two are told apart
+// by which of axis 1 or axis 4 carries in_ch, so temporal and in_ch must
+// differ (2 and 3 in every real config).
 //
 // The permutation runs over the raw bytes rather than a backend op: ggml
 // caps tensors at 4 dimensions, so the stored 5-D form cannot be
 // materialized there at all.
-func loadFlattenedTransposed(sf *llm.SafetensorsFile, name string, b tensor.Backend, s tensor.Stream) (tensor.Array, error) {
+func loadFlattenedTransposed(sf *llm.SafetensorsFile, name string, inCh, temporal, patch int, b tensor.Backend, s tensor.Stream, quant *llm.QuantConfig) (tensor.Array, error) {
 	stored := sf.TensorShape(name)
 	if len(stored) != 5 {
-		return nil, fmt.Errorf("%s: shape %v, want [out, temporal, patch, patch, in_ch]", name, stored)
+		return nil, fmt.Errorf("%s: shape %v, want rank 5", name, stored)
 	}
 	outDim := stored[0]
-	temporal, ph, pw, inCh := stored[1], stored[2], stored[3], stored[4]
-	window := inCh * temporal * ph * pw
+	// perm[i] is the source axis (0..3 over the stored trailing axes) that
+	// holds target axis i, where the target order is [in_ch, temporal, ph, pw].
+	var perm [4]int
+	switch {
+	case stored[4] == inCh && stored[1] == temporal && stored[2] == patch && stored[3] == patch:
+		perm = [4]int{3, 0, 1, 2} // MLX: [t, h, w, c]
+	case stored[1] == inCh && stored[2] == temporal && stored[3] == patch && stored[4] == patch:
+		perm = [4]int{0, 1, 2, 3} // HF: [c, t, h, w]
+	default:
+		return nil, fmt.Errorf("%s: shape %v is neither [out, temporal, patch, patch, in_ch] nor [out, in_ch, temporal, patch, patch] for in_ch=%d temporal=%d patch=%d",
+			name, stored, inCh, temporal, patch)
+	}
+	window := inCh * temporal * patch * patch
 
-	// Read the source at its stored rank, then permute on the host. The
-	// backend may reject the 5-D shape (ggml), so read the bytes directly
-	// through a 2-D view of the same data.
-	src, err := sf.GetReshaped(name, []int{outDim, temporal * ph * pw * inCh}, b, s)
+	if quant != nil && sf.Has(strings.TrimSuffix(name, ".weight")+".scales") {
+		// A quantized kernel is packed along its row, so it cannot be
+		// permuted in place like raw bytes; dequantize the whole row first.
+		target := [4]int{inCh, temporal, patch, patch}
+		return loadFlattenedTransposedQuantized(sf, name, b, s, quant, outDim, perm, target, stored[1:], window)
+	}
+
+	// Read the source through a 2-D view of its bytes: the backend may
+	// reject the 5-D shape (ggml).
+	src, err := sf.GetReshaped(name, []int{outDim, window}, b, s)
 	if err != nil {
 		return nil, err
 	}
@@ -544,23 +569,18 @@ func loadFlattenedTransposed(sf *llm.SafetensorsFile, name string, b tensor.Back
 	if err != nil {
 		return nil, fmt.Errorf("%s: read bytes: %w", name, err)
 	}
-	elem := len(raw) / (outDim * temporal * ph * pw * inCh)
+	elem := len(raw) / (outDim * window)
 	if elem == 0 {
 		return nil, fmt.Errorf("%s: empty weight", name)
 	}
 
-	// Index into the stored [out][t][h][w][c] order, write [out][c][t][h][w].
+	target := [4]int{inCh, temporal, patch, patch}
 	permuted := make([]byte, len(raw))
-	plane := ph * pw
+	row := permuteRow(perm, target[:], stored[1:])
 	for o := 0; o < outDim; o++ {
-		for t := 0; t < temporal; t++ {
-			for hw := 0; hw < plane; hw++ {
-				for c := 0; c < inCh; c++ {
-					srcOff := (((o*temporal+t)*plane+hw)*inCh + c) * elem
-					dstIdx := ((o*inCh+c)*temporal+t)*plane + hw
-					copy(permuted[dstIdx*elem:(dstIdx+1)*elem], raw[srcOff:srcOff+elem])
-				}
-			}
+		for dst := 0; dst < window; dst++ {
+			srcOff := row[dst]
+			copy(permuted[(o*window+dst)*elem:(o*window+dst+1)*elem], raw[(o*window+srcOff)*elem:(o*window+srcOff+1)*elem])
 		}
 	}
 
@@ -583,6 +603,66 @@ func loadFlattenedTransposed(sf *llm.SafetensorsFile, name string, b tensor.Back
 	// Materialize before returning: the tower runs on the inference thread,
 	// and a lazy graph built here would keep this load-time stream baked in,
 	// failing to evaluate later with "no Stream(gpu, 0) in current thread".
+	if err := weight.Eval(); err != nil {
+		weight.Free()
+		return nil, fmt.Errorf("%s: eval: %w", name, err)
+	}
+	return weight, nil
+}
+
+// permuteRow returns the source offset, within one output channel's
+// flattened row, of every destination index in the target axis order.
+// perm[i] names the stored axis that holds target axis i; srcDims are the
+// stored trailing axis sizes.
+func permuteRow(perm [4]int, target, srcDims []int) []int {
+	window := target[0] * target[1] * target[2] * target[3]
+	srcStride := [4]int{srcDims[1] * srcDims[2] * srcDims[3], srcDims[2] * srcDims[3], srcDims[3], 1}
+	tgtStride := [4]int{target[1] * target[2] * target[3], target[2] * target[3], target[3], 1}
+	out := make([]int, window)
+	for dst := 0; dst < window; dst++ {
+		off := 0
+		for i := 0; i < 4; i++ {
+			coord := (dst / tgtStride[i]) % target[i]
+			off += coord * srcStride[perm[i]]
+		}
+		out[dst] = off
+	}
+	return out
+}
+
+// loadFlattenedTransposedQuantized is the quantized-kernel counterpart of
+// loadFlattenedTransposed: the dequantized rows are permuted as float32
+// values with the same axis map, then transposed to [window, outDim] for
+// MatMul.
+func loadFlattenedTransposedQuantized(sf *llm.SafetensorsFile, name string, b tensor.Backend, s tensor.Stream, quant *llm.QuantConfig, outDim int, perm, target [4]int, srcDims []int, window int) (tensor.Array, error) {
+	values, shape, err := llm.DequantizedValues(sf, name, b, s, quant)
+	if err != nil {
+		return nil, err
+	}
+	if values == nil || len(shape) != 2 || shape[0] != outDim || shape[1] != window {
+		return nil, fmt.Errorf("%s: dequantized shape %v, want [%d, %d]", name, shape, outDim, window)
+	}
+	row := permuteRow(perm, target[:], srcDims)
+	permuted := make([]float32, len(values))
+	for o := 0; o < outDim; o++ {
+		for dst := 0; dst < window; dst++ {
+			permuted[o*window+dst] = values[o*window+row[dst]]
+		}
+	}
+	arr, err := b.NewArrayFromFloat32(permuted, []int{outDim, window})
+	if err != nil {
+		return nil, fmt.Errorf("%s: build flattened weight: %w", name, err)
+	}
+	defer arr.Free()
+	tr, err := b.Transpose(arr, s)
+	if err != nil {
+		return nil, fmt.Errorf("%s: transpose: %w", name, err)
+	}
+	defer tr.Free()
+	weight, err := b.Reshape(tr, []int{window, outDim}, s)
+	if err != nil {
+		return nil, fmt.Errorf("%s: reshape: %w", name, err)
+	}
 	if err := weight.Eval(); err != nil {
 		weight.Free()
 		return nil, fmt.Errorf("%s: eval: %w", name, err)

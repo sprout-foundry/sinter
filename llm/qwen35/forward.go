@@ -370,7 +370,7 @@ func (q *Qwen35) InitWeights(path string, s tensor.Stream) error {
 			vprefix = "model.visual."
 		}
 		if sf.Has(vprefix + "patch_embed.proj.weight") {
-			tower, terr := loadVisionTower(sf, vprefix, *vcfg, q.backend, s)
+			tower, terr := loadVisionTower(sf, vprefix, *vcfg, q.backend, s, q.cfg.Quantization)
 			if terr != nil {
 				return fmt.Errorf("load vision tower: %w", terr)
 			}
@@ -476,12 +476,14 @@ func (q *Qwen35) ForwardPrefillFrom(ids tensor.Array, seqLen, startPos int, cach
 // for long text would need matching table slices — and an image prompt is
 // short by construction (the server caps it), so the chunking it would skip
 // buys nothing.
+func (q *Qwen35) VisionReady() bool { return q.vision != nil }
+
 func (q *Qwen35) ForwardPrefillImages(ids tensor.Array, seqLen int, images []llm.ImageInput, pixels []*vision.Pixels, cache *llm.KVCache) ([]float32, int, error) {
 	if len(images) == 0 {
 		logits, err := q.prefillAt(ids, seqLen, 0, cache)
 		return logits, 0, err
 	}
-	if q.vision == nil {
+	if !q.VisionReady() {
 		return nil, 0, fmt.Errorf("qwen35: model has no vision tower")
 	}
 	if len(pixels) != len(images) {

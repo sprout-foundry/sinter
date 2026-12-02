@@ -6,15 +6,17 @@ import "fmt"
 
 // SupportsImages reports whether this model can take images: its
 // architecture implements the vision path and the tokenizer carries the
-// image placeholder token. This is the same test expandImageMarkers
-// applies, exposed so a caller can refuse an image up front instead of
-// failing mid-request. A checkpoint whose config declares a vision tower
-// the engine has no implementation for is correctly reported as false.
+// image placeholder token, and the checkpoint really loaded a tower: a
+// text-only export keeps the architecture's vision code and may even carry
+// a leftover vision_config block, but has no weights to run. This is the
+// same test expandImageMarkers applies, exposed so a caller can refuse an
+// image up front instead of failing mid-request.
 func (m *Model) SupportsImages() bool {
 	if m == nil || m.arch == nil || m.tokenizer == nil {
 		return false
 	}
-	if _, ok := m.arch.(MultimodalArchitecture); !ok {
+	mm, ok := m.arch.(MultimodalArchitecture)
+	if !ok || !mm.VisionReady() {
 		return false
 	}
 	if ima, ok := m.arch.(ImageMarkerArchitecture); ok && ima.ImageMarkerToken() > 0 {

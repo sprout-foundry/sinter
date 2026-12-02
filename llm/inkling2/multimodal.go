@@ -36,12 +36,14 @@ func (m *Model) SetPositionDelta(delta int) {}
 // spans are marked by ImageTokenID placeholders; after the embed norm their
 // rows are replaced with the vision tower's merged features, which bypass
 // the embed norm exactly as the reference does.
+func (m *Model) VisionReady() bool { return m.vision != nil }
+
 func (m *Model) ForwardPrefillImages(ids tensor.Array, seqLen int, images []llm.ImageInput, pixels []*vision.Pixels, cache *llm.KVCache) ([]float32, int, error) {
 	if len(images) == 0 {
 		logits, err := m.ForwardPrefill(ids, seqLen, cache)
 		return logits, 0, err
 	}
-	if m.vision == nil {
+	if !m.VisionReady() {
 		return nil, 0, fmt.Errorf("inkling2: model has no vision tower")
 	}
 	if len(pixels) != len(images) {

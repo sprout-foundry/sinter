@@ -219,6 +219,12 @@ type MultimodalArchitecture interface {
 	// SetPositionDelta sets the shift applied to decode positions after a
 	// prompt that contained images. Text-only generation leaves it at 0.
 	SetPositionDelta(delta int)
+
+	// VisionReady reports whether this checkpoint actually loaded a vision
+	// tower. A text-only export of a multimodal architecture implements this
+	// interface but has no tower, so it must refuse images up front rather
+	// than fail when one arrives.
+	VisionReady() bool
 }
 
 // ArchSupportsImages reports whether the engine has a vision path for the
@@ -228,11 +234,31 @@ type MultimodalArchitecture interface {
 // config.json before that. Kept beside MultimodalArchitecture so the set
 // of image-capable architectures is declared once.
 func ArchSupportsImages(arch string) bool {
+	return len(ArchVisionTowerKeys(arch)) > 0
+}
+
+// ArchVisionTowerKeys lists safetensors keys whose presence proves a
+// checkpoint of arch carries its vision tower: the first tensor each
+// loader reads from the tower. Exports of one architecture differ in
+// prefix (mlx-community conversions against HF weights), hence more than
+// one key; any match is enough. Empty for an architecture the engine
+// cannot run images on, so the set matches ArchSupportsImages.
+// TestSupportsImagesMatchesEngine pins both against real checkpoints.
+//
+// A caller deciding whether an installed model takes images reads the
+// safetensors header and checks these: a text-only export of a multimodal
+// model keeps the architecture and its vision_config block but ships no
+// tower, and config alone cannot tell the two apart.
+func ArchVisionTowerKeys(arch string) []string {
 	switch arch {
-	case "lfm3", "qwen3_5_text", "qwen3_5_moe_text", "inkling2_loop_text":
-		return true
+	case "lfm3":
+		return []string{"vision_tower.patchifier.weight"}
+	case "qwen3_5_text", "qwen3_5_moe_text":
+		return []string{"vision_tower.patch_embed.proj.weight", "model.visual.patch_embed.proj.weight"}
+	case "inkling2_loop_text":
+		return []string{"model.vision_tower.embeddings.patch_embedding.weight"}
 	}
-	return false
+	return nil
 }
 
 // CachedHiddenArchitecture is implemented by architectures that can produce

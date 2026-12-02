@@ -11,11 +11,12 @@ import (
 )
 
 // TestSupportsImagesMatchesEngine pins SupportsImages against real
-// checkpoints: it must say true exactly for the architectures that run
-// the vision path (lfm3_vl, qwen3_5 with a tower) and false for a
-// checkpoint whose config carries a vision_config the engine has no
-// implementation for (gemma4). A false positive here is a hard error
-// mid-request for a user who attached an image.
+// checkpoints. The loaded model must say true exactly when it can run an
+// image: the architecture has a vision path and this checkpoint loaded a
+// tower. A false positive is a hard error mid-request for a user who
+// attached an image, which is what a text-only export of a multimodal
+// model produced before the tower check — it keeps the vision code path
+// and even the vision_config block, but ships no weights to run.
 func TestSupportsImagesMatchesEngine(t *testing.T) {
 	home, err := os.UserHomeDir()
 	if err != nil {
@@ -27,6 +28,13 @@ func TestSupportsImagesMatchesEngine(t *testing.T) {
 	}{
 		{"lfm3-vl-2b-5bit", true},
 		{"qwen3.5-4b-4bit", true},
+		// Same architecture as the two above-ground cases, with the tower
+		// quantized into the checkpoint instead of left in bf16.
+		{"qwen3.5-4b-sprout-tuned-mlx-q5", true},
+		// Text-only export of a multimodal architecture: vision_config is
+		// still in config.json, the tower weights are not.
+		{"qwen3.5-9b-sprout-tuned-mlx-q5", false},
+		// A vision_config the engine has no implementation for.
 		{"gemma-4-e2b-it-5bit", false},
 	}
 	for _, tc := range cases {
@@ -44,12 +52,12 @@ func TestSupportsImagesMatchesEngine(t *testing.T) {
 			if got := m.SupportsImages(); got != tc.want {
 				t.Fatalf("%s (%s): SupportsImages = %v, want %v", tc.dir, m.Config().Arch, got, tc.want)
 			}
-			// The static table and the loaded model must agree on every
-			// real checkpoint: a caller that answers before load (the
-			// picker) and one that answers after (the request path) must
-			// never contradict each other.
-			if got := llm.ArchSupportsImages(m.Config().Arch); got != tc.want {
-				t.Fatalf("%s (%s): ArchSupportsImages = %v, want %v", tc.dir, m.Config().Arch, got, tc.want)
+			// The static table answers "could this architecture take images"
+			// before any weights load; it is necessary, never sufficient.
+			// A model that takes images must have an architecture listed,
+			// so a disagreement here means the table is missing an entry.
+			if tc.want && !llm.ArchSupportsImages(m.Config().Arch) {
+				t.Fatalf("%s (%s): SupportsImages is true but ArchSupportsImages is false", tc.dir, m.Config().Arch)
 			}
 		})
 	}

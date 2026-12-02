@@ -60,7 +60,11 @@ func newVisionCacheFixture(t *testing.T) *visionCacheFixture {
 	}
 	t.Cleanup(stream.Free)
 
-	tower, err := loadVisionTower(sf, prefix, *cfg, backend, stream)
+	mc, err := llm.LoadConfig(dir + "/config.json")
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	tower, err := loadVisionTower(sf, prefix, *cfg, backend, stream, mc.Quantization)
 	if err != nil {
 		t.Fatalf("load tower: %v", err)
 	}
