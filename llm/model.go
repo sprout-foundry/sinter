@@ -61,6 +61,15 @@ type Model struct {
 	thinkID      int
 	endThinkID   int
 	inThinkBlock bool
+	// thinkTokens counts tokens emitted inside the current thinking block;
+	// thinkBudgetHit is set once MaxThinkingTokens is exceeded, which ends
+	// generation at the next loop check (see isStopToken).
+	thinkTokens    int
+	thinkBudgetHit bool
+	// lastThinkBudgetHit is thinkBudgetHit as of the end of the most recent
+	// generation, copied under mu so ThinkingBudgetExhausted stays valid
+	// after the lock is released (a concurrent Generate resets the live flag).
+	lastThinkBudgetHit bool
 
 	// posDelta is the shift between 3-D position and token count for the
 	// current call. Non-zero only for prompts containing images, where the
@@ -501,6 +510,11 @@ type GenerateConfig struct {
 	// ThinkingTokens filtering for onToken/GenerateText output — the
 	// reasoning trace arrives only through this callback.
 	ReasoningFn func(chunk string)
+	// MaxThinkingTokens bounds the tokens a single generation may spend
+	// inside its thinking block before being stopped (0 = no bound). A
+	// thinking model that degenerates into a repetition loop never emits
+	// its close marker, so without this it runs to MaxTokens in silence.
+	MaxThinkingTokens int
 }
 
 // DefaultGenerateConfig returns sensible defaults for concise generation.
@@ -521,6 +535,9 @@ func DefaultGenerateConfig() GenerateConfig {
 // The tokenID > 0 guard keeps the zero-value ModelConfig (EOSTokenID unset,
 // i.e. 0) from treating real id-0 tokens (<pad> in gemma4) as stop tokens.
 func (m *Model) isStopToken(tokenID int) bool {
+	if m.thinkBudgetHit {
+		return true
+	}
 	if tokenID > 0 && tokenID == m.cfg.EOSTokenID {
 		return true
 	}
@@ -598,6 +615,7 @@ func (m *Model) generateMultimodal(ctx context.Context, prompt string, parts []I
 	m.runOnGPUThread(func() {
 		genErr = m.generateLockedParts(ctx, prompt, parts, genCfg, onToken)
 	})
+	m.lastThinkBudgetHit = m.thinkBudgetHit
 	return genErr
 }
 
@@ -636,6 +654,7 @@ func (m *Model) generate(ctx context.Context, prompt string, genCfg GenerateConf
 	m.runOnGPUThread(func() {
 		genErr = m.generateLocked(ctx, prompt, genCfg, onToken)
 	})
+	m.lastThinkBudgetHit = m.thinkBudgetHit
 	return genErr
 }
 
@@ -706,6 +725,8 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 	// continue the block (filter it). An empty <think>\n\n</think>\n\n pair
 	// (thinking disabled) leaves the model answering directly — no filter.
 	m.inThinkBlock = promptEndsInsideThink(tokenIDs, m.thinkID, m.endThinkID)
+	m.thinkTokens = 0
+	m.thinkBudgetHit = false
 
 	s, err := m.backend.DefaultGPUStream()
 	if err != nil {
@@ -1696,6 +1717,15 @@ func (m *Model) WarmSystemPrefix(prompt string) error {
 	return warmErr
 }
 
+// ThinkingBudgetExhausted reports whether the last Generate ended because
+// it exceeded GenerateConfig.MaxThinkingTokens. The run produced no answer
+// text; callers should surface it as a budget stop rather than a clean end.
+func (m *Model) ThinkingBudgetExhausted() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lastThinkBudgetHit
+}
+
 // DecodeToken converts a single token ID back to text (for streaming deltas).
 // ImageMarker is the text the model's chat template emits for one image:
 // the engine expands it to the image's real token count. The empty string
@@ -2244,6 +2274,13 @@ func (m *Model) shouldFilterToken(tokenID int, genCfg GenerateConfig) bool {
 	}
 
 	if m.inThinkBlock {
+		m.thinkTokens++
+		if genCfg.MaxThinkingTokens > 0 && m.thinkTokens > genCfg.MaxThinkingTokens {
+			if !m.thinkBudgetHit {
+				log.Printf("llm: thinking budget exhausted after %d tokens; stopping generation", m.thinkTokens)
+			}
+			m.thinkBudgetHit = true
+		}
 		if genCfg.ReasoningFn != nil {
 			genCfg.ReasoningFn(m.DecodeToken(tokenID))
 		}

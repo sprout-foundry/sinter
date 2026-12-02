@@ -55,6 +55,8 @@ func (m *Model) FormatChatTools(messages []ChatMessage, tools []ToolSpec) (strin
 	return "", false
 }
 
+func (m *Model) ThinkingBudgetExhausted() bool { return false }
+
 func NewModel(modelDir string) (*Model, error) { return nil, errUnavailable }
 func NewModelWithBackend(modelDir string, backend tensor.Backend) (*Model, error) {
 	return nil, errUnavailable
