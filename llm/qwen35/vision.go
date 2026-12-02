@@ -532,6 +532,9 @@ func (t *visionTower) readF32(a tensor.Array) ([]float32, error) {
 // caps tensors at 4 dimensions, so the stored 5-D form cannot be
 // materialized there at all.
 func loadFlattenedTransposed(sf *llm.SafetensorsFile, name string, inCh, temporal, patch int, b tensor.Backend, s tensor.Stream, quant *llm.QuantConfig) (tensor.Array, error) {
+	if quant != nil && sf.Has(strings.TrimSuffix(name, ".weight")+".scales") {
+		return loadFlattenedTransposedQuantized(sf, name, inCh, temporal, patch, b, s, quant)
+	}
 	stored := sf.TensorShape(name)
 	if len(stored) != 5 {
 		return nil, fmt.Errorf("%s: shape %v, want rank 5", name, stored)
@@ -549,14 +552,10 @@ func loadFlattenedTransposed(sf *llm.SafetensorsFile, name string, inCh, tempora
 		return nil, fmt.Errorf("%s: shape %v is neither [out, temporal, patch, patch, in_ch] nor [out, in_ch, temporal, patch, patch] for in_ch=%d temporal=%d patch=%d",
 			name, stored, inCh, temporal, patch)
 	}
-	window := inCh * temporal * patch * patch
-
-	if quant != nil && sf.Has(strings.TrimSuffix(name, ".weight")+".scales") {
-		// A quantized kernel is packed along its row, so it cannot be
-		// permuted in place like raw bytes; dequantize the whole row first.
-		target := [4]int{inCh, temporal, patch, patch}
-		return loadFlattenedTransposedQuantized(sf, name, b, s, quant, outDim, perm, target, stored[1:], window)
+	if inCh == temporal {
+		return nil, fmt.Errorf("%s: in_ch and temporal patch size are both %d, so the kernel's axis order cannot be told apart", name, inCh)
 	}
+	window := inCh * temporal * patch * patch
 
 	// Read the source through a 2-D view of its bytes: the backend may
 	// reject the 5-D shape (ggml).
@@ -631,25 +630,29 @@ func permuteRow(perm [4]int, target, srcDims []int) []int {
 }
 
 // loadFlattenedTransposedQuantized is the quantized-kernel counterpart of
-// loadFlattenedTransposed: the dequantized rows are permuted as float32
-// values with the same axis map, then transposed to [window, outDim] for
-// MatMul.
-func loadFlattenedTransposedQuantized(sf *llm.SafetensorsFile, name string, b tensor.Backend, s tensor.Stream, quant *llm.QuantConfig, outDim int, perm, target [4]int, srcDims []int, window int) (tensor.Array, error) {
+// loadFlattenedTransposed. Affine quantization packs each row into
+// [out, packed] whatever the tensor's native rank, so the stored shape no
+// longer carries the axis order; dequantizing gives back [out, window] in
+// the row order the export used. Only the HF training pipeline quantizes
+// a tower (mlx-community conversions leave it in bf16), and it writes
+// PyTorch's [in_ch, temporal, patch, patch] — the target order — so no
+// permutation is needed, only the transpose.
+func loadFlattenedTransposedQuantized(sf *llm.SafetensorsFile, name string, inCh, temporal, patch int, b tensor.Backend, s tensor.Stream, quant *llm.QuantConfig) (tensor.Array, error) {
+	window := inCh * temporal * patch * patch
 	values, shape, err := llm.DequantizedValues(sf, name, b, s, quant)
 	if err != nil {
 		return nil, err
 	}
-	if values == nil || len(shape) != 2 || shape[0] != outDim || shape[1] != window {
-		return nil, fmt.Errorf("%s: dequantized shape %v, want [%d, %d]", name, shape, outDim, window)
+	// The dequantized array is [outDim, window]: one row per output
+	// channel, each the full flattened window in [c][t][h][w] order.
+	if len(shape) != 2 || shape[1] != window {
+		return nil, fmt.Errorf("%s: dequantized shape %v, want [out, %d]", name, shape, window)
 	}
-	row := permuteRow(perm, target[:], srcDims)
-	permuted := make([]float32, len(values))
-	for o := 0; o < outDim; o++ {
-		for dst := 0; dst < window; dst++ {
-			permuted[o*window+dst] = values[o*window+row[dst]]
-		}
+	outDim := shape[0]
+	if len(values) != outDim*window {
+		return nil, fmt.Errorf("%s: dequantized %d values for shape %v", name, len(values), shape)
 	}
-	arr, err := b.NewArrayFromFloat32(permuted, []int{outDim, window})
+	arr, err := b.NewArrayFromFloat32(values, []int{outDim, window})
 	if err != nil {
 		return nil, fmt.Errorf("%s: build flattened weight: %w", name, err)
 	}
