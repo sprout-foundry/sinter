@@ -49,6 +49,14 @@ type CatalogModel struct {
 	// is the tuned model, and the untuned weights are never loaded on their
 	// own. The SHA256 pins the exact artifact: a mismatch re-downloads.
 	Adapter *AdapterSource
+	// DownloadBytes is the approximate on-disk size of the installed model
+	// (weights plus tokenizer and config), used to check free disk space
+	// before a download starts and to tell the user what a model costs.
+	// A rounded-up figure: the download itself takes the repo's real sizes.
+	DownloadBytes uint64
+	// Blurb positions the model in one line for a picker: quality and
+	// speed relative to its neighbours, in the terms a user chooses by.
+	Blurb string
 }
 
 // AdapterSource names one LoRA file in a sprout-owned HuggingFace repo.
@@ -70,6 +78,8 @@ var ModelCatalog = []CatalogModel{
 		// input-order tie-break makes it the suggested default — SOTA for
 		// its size class and the right pick for 8GB machines.
 		Name:            "minicpm5-2b",
+		DownloadBytes:   2 * gb,
+		Blurb:           "Compact and fast; strong for its size, weaker on long agentic tasks",
 		Dir:             "minicpm5-2b-mlx",
 		HFRepo:          "openbmb/MiniCPM5-2B-MLX",
 		MinRAMSelect:    0,
@@ -77,6 +87,8 @@ var ModelCatalog = []CatalogModel{
 	},
 	{
 		Name:            "gemma4-e2b",
+		DownloadBytes:   4 * gb,
+		Blurb:           "Compact and fast; a light general-purpose choice",
 		Dir:             "gemma-4-e2b-it-5bit",
 		HFRepo:          "mlx-community/gemma-4-e2b-it-5bit",
 		MinRAMSelect:    0,
@@ -97,6 +109,8 @@ var ModelCatalog = []CatalogModel{
 		// minicpm/gemma pair, which stay eligible alternatives
 		// (see docs/PROGRESS-vision.md).
 		Name:            "lfm3-vl-2b",
+		DownloadBytes:   2 * gb,
+		Blurb:           "Fastest decode in the catalog (75 tok/s, 2x qwen3.5-4b); vision; sprout-tuned for tool use",
 		Dir:             "lfm3-vl-2b-5bit",
 		HFRepo:          "LiquidAI/LFM3-VL-2B-MLX-5bit",
 		MinRAMSelect:    0,
@@ -114,6 +128,8 @@ var ModelCatalog = []CatalogModel{
 		// MinRAMSuggested 1 and is listed after it, so the input-order
 		// tie-break never picks it.
 		Name:            "qwen3.5-4b",
+		DownloadBytes:   3 * gb,
+		Blurb:           "A quality step up from lfm3-vl-2b at half its decode speed",
 		Dir:             "qwen3.5-4b-4bit",
 		HFRepo:          "mlx-community/Qwen3.5-4B-4bit",
 		MinRAMSelect:    8 * gb,
@@ -121,6 +137,8 @@ var ModelCatalog = []CatalogModel{
 	},
 	{
 		Name:            "qwen3.5-9b",
+		DownloadBytes:   6 * gb,
+		Blurb:           "Higher quality than the 4B; slower decode (25 tok/s), the same as inkling-2-mini",
 		Dir:             "qwen3.5-9b-4bit",
 		HFRepo:          "mlx-community/Qwen3.5-9B-MLX-4bit",
 		MinRAMSelect:    16 * gb,
@@ -139,6 +157,8 @@ var ModelCatalog = []CatalogModel{
 		// Explicit only: a dense 27B reads every weight for every token,
 		// so on most Macs it is too slow to be anyone's unasked default.
 		Name:            "qwen3.8-27b",
+		DownloadBytes:   15 * gb,
+		Blurb:           "Dense 27B — the slowest decode in the catalog (16 tok/s); inkling-2-mini is faster and better",
 		Dir:             "qwen3.8-27b-4bit",
 		HFRepo:          "mlx-community/Qwen3.8-27B-4bit",
 		MinRAMSelect:    32 * gb,
@@ -146,28 +166,37 @@ var ModelCatalog = []CatalogModel{
 		ExplicitOnly:    true,
 	},
 	{
-		Name: "qwen3.6-35b-a3b",
-		Dir:  "qwen3.6-35b-a3b-4bit",
-		// MoE: ~35B total params, ~3B active per token. Full expert set must
-		// still be resident, so the memory cost tracks total params, not
-		// active params (~18 GiB). Reading only ~3B parameters per token
-		// makes it far faster than a dense model of its quality, so it is
-		// the default where it fits with room for the KV cache and the OS.
-		HFRepo:          "mlx-community/Qwen3.6-35B-A3B-4bit",
+		// Inkling 2 Mini (Thinking Machines): a looped MoE decoder with
+		// NVFP4 experts, so it needs the MLX backend. The high-quality
+		// choice: it out-scores qwen3.6-35b-a3b on quality at about 0.4x
+		// its decode speed (26 vs 61 tok/s on an M1 Max), and it is 1.6x
+		// faster than the dense qwen3.8-27b while beating it on quality
+		// too. Its cost is prefill: every prompt runs the full loop, so
+		// it prefills at ~370 tok/s against 16-43K for the Qwens — a 4K
+		// prompt waits ~11 s for its first token. Listed before qwen3.6
+		// so the 48 GB tie makes it the default there; qwen3.6 is the
+		// speed pick as an eligible alternative.
+		Name:            "inkling-2-mini",
+		DownloadBytes:   17 * gb,
+		Blurb:           "High quality; faster than qwen3.8-27b, about half the decode speed of qwen3.6-35b-a3b, slow first token on long prompts",
+		Dir:             "inkling-2-mini-4bit",
+		HFRepo:          "mlx-community/Inkling-2-Mini-4bit",
 		MinRAMSelect:    32 * gb,
 		MinRAMSuggested: 48 * gb,
 	},
 	{
-		// Inkling 2 Mini (Thinking Machines): a looped MoE decoder with
-		// NVFP4 experts, so it needs the MLX backend. Explicit only — it is
-		// a candidate under evaluation, not a default, and its first token
-		// costs a full 48-visit decode.
-		Name:            "inkling-2-mini",
-		Dir:             "inkling-2-mini-4bit",
-		HFRepo:          "mlx-community/Inkling-2-Mini-4bit",
+		Name:          "qwen3.6-35b-a3b",
+		DownloadBytes: 20 * gb,
+		Blurb:         "Fast for its size (MoE, 3B active) — 2.4x inkling-2-mini's decode speed, with instant prefill; a notch below it on quality",
+		Dir:           "qwen3.6-35b-a3b-4bit",
+		// MoE: ~35B total params, ~3B active per token. Full expert set must
+		// still be resident, so the memory cost tracks total params, not
+		// active params (~18 GiB). Reading only ~3B parameters per token
+		// makes it far faster than a dense model of its quality, so it is
+		// the speed pick where it fits with room for the KV cache and the OS.
+		HFRepo:          "mlx-community/Qwen3.6-35B-A3B-4bit",
 		MinRAMSelect:    32 * gb,
-		MinRAMSuggested: math.MaxUint64,
-		ExplicitOnly:    true,
+		MinRAMSuggested: 48 * gb,
 	},
 	{
 		// Edge0-35B-A3B-preview: the same qwen3_5_moe language model as the
@@ -178,6 +207,8 @@ var ModelCatalog = []CatalogModel{
 		// a runtime feature sinter does not implement, so the resident cost
 		// is the same ~18 GiB.
 		Name:            "edge0-35b-a3b",
+		DownloadBytes:   20 * gb,
+		Blurb:           "Same language model as qwen3.6-35b-a3b without vision or MTP",
 		Dir:             "Edge0-35b-a3b-preview",
 		HFRepo:          "Edge0/Edge0-35B-A3B-preview",
 		MinRAMSelect:    32 * gb,
@@ -280,6 +311,13 @@ func TieredCatalogForRAM(ramBytes uint64) []TieredModel {
 			// shown as stretch rather than eligible because it ties with the
 			// suggested tier). Genuinely oversized models stay blocked.
 			status = TierStretch
+			// A peer that shares the suggested pick's threshold is a safe
+			// alternative, not a risk: the machine meets the RAM the tier
+			// was defined around, so the OOM warning would be false. Which
+			// of the peers is the default is settled by list order above.
+			if m.MinRAMSuggested == sorted[suggestedIdx].MinRAMSuggested {
+				status = TierEligible
+			}
 		}
 		out[i] = TieredModel{Model: m, Status: status}
 	}
@@ -472,16 +510,23 @@ func SelectModelForRAM(modelsRoot string, ramBytes uint64) (*CatalogModel, error
 		}
 	}
 
-	// Walk order: the suggested tier first, then eligible (smaller) tiers
-	// largest-to-smallest, then every stretch tier smallest-to-largest.
-	// All non-blocked tiers are tried — with several always-fitting entries
-	// in the catalog, walking only suggestedIdx+1 for the stretch step can
-	// skip an installed model a tier further up (e.g. a machine with only a
+	// Walk order: the suggested tier first, then its same-tier peers above
+	// it (eligible entries the machine fully meets — they rank with the
+	// suggested pick, ahead of smaller models), then eligible (smaller)
+	// tiers largest-to-smallest, then the stretch tiers. All non-blocked
+	// tiers are tried — with several always-fitting entries in the
+	// catalog, walking only suggestedIdx+1 for the stretch step can skip
+	// an installed model a tier further up (e.g. a machine with only a
 	// qwen3.5-4b tuned variant installed, at 8GB, once a second 0-RAM
 	// catalog entry occupies the +1 slot: the old walk returned "nothing
 	// fits" despite a perfectly fitting installed model).
 	order := make([]int, 0, len(tiered))
 	order = append(order, suggestedIdx)
+	for i := suggestedIdx + 1; i < len(tiered); i++ {
+		if tiered[i].Status == TierEligible {
+			order = append(order, i)
+		}
+	}
 	for i := suggestedIdx - 1; i >= 0; i-- {
 		order = append(order, i)
 	}

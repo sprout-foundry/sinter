@@ -185,8 +185,8 @@ func TestRecommendModelForRAM(t *testing.T) {
 		{24 * testGB, "qwen3.5-9b"},
 		{32 * testGB, "qwen3.5-9b"},
 		{40 * testGB, "qwen3.5-9b"},
-		{48 * testGB, "qwen3.6-35b-a3b"},  // the MoE is the default from 48GB
-		{128 * testGB, "qwen3.6-35b-a3b"}, // qwen3.8-27b is explicit only
+		{48 * testGB, "inkling-2-mini"},  // the high-quality pick from 48GB
+		{128 * testGB, "inkling-2-mini"}, // qwen3.8-27b is explicit only
 	}
 	for _, tc := range cases {
 		m := RecommendModelForRAM(tc.ram)
@@ -197,16 +197,17 @@ func TestRecommendModelForRAM(t *testing.T) {
 }
 
 // TestTieredCatalogForRAM locks in the exact suggested/eligible/stretch/
-// blocked matrix requested: <8GB suggested=lfm3-vl-2b with minicpm5-2b
-// and gemma4-e2b eligible, no stretch; 8-16GB suggested=lfm3-vl-2b
-// stretch=qwen3.5-4b; 16-24GB suggested=lfm3-vl-2b stretch=qwen3.5-4b
-// and qwen3.5-9b;
+// blocked matrix: <8GB suggested=lfm3-vl-2b with minicpm5-2b and
+// gemma4-e2b eligible, no stretch; 8-16GB suggested=lfm3-vl-2b with
+// qwen3.5-4b eligible (it shares the 2B's threshold; list order keeps
+// LFM3 the default); 16-24GB the same plus qwen3.5-9b as the stretch;
 // 24-32GB suggested=qwen3.5-9b no stretch; 32-48GB suggested=qwen3.5-9b
-// stretch=qwen3.6-35b-a3b and qwen3.8-27b; 48GB+ suggested=qwen3.6-35b-a3b
-// stretch=qwen3.8-27b (explicit only, so it is never suggested).
-// Anything smaller than suggested is always a selectable (eligible)
-// downgrade, never blocked — only tiers beyond the one-up stretch are
-// genuinely blocked.
+// with inkling-2-mini, qwen3.6-35b-a3b and qwen3.8-27b as stretch picks;
+// 48GB+ suggested=inkling-2-mini with qwen3.6-35b-a3b eligible (same
+// threshold, so a safe alternative — the speed pick) and qwen3.8-27b
+// stretch (explicit only, never suggested). Anything smaller than
+// suggested is always a selectable (eligible) downgrade, never blocked —
+// only tiers beyond the one-up stretch are genuinely blocked.
 func TestTieredCatalogForRAM(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -217,16 +218,16 @@ func TestTieredCatalogForRAM(t *testing.T) {
 			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierSuggested, "qwen3.5-4b": TierBlocked, "qwen3.5-9b": TierBlocked, "qwen3.6-35b-a3b": TierBlocked,
 		}},
 		{"8gb", 8 * testGB, map[string]TierStatus{
-			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierSuggested, "qwen3.5-4b": TierStretch, "qwen3.5-9b": TierBlocked, "qwen3.6-35b-a3b": TierBlocked,
+			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierSuggested, "qwen3.5-4b": TierEligible, "qwen3.5-9b": TierBlocked, "qwen3.6-35b-a3b": TierBlocked,
 		}},
 		{"12gb", 12 * testGB, map[string]TierStatus{
-			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierSuggested, "qwen3.5-4b": TierStretch, "qwen3.5-9b": TierBlocked, "qwen3.6-35b-a3b": TierBlocked,
+			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierSuggested, "qwen3.5-4b": TierEligible, "qwen3.5-9b": TierBlocked, "qwen3.6-35b-a3b": TierBlocked,
 		}},
 		{"16gb", 16 * testGB, map[string]TierStatus{
-			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierSuggested, "qwen3.5-4b": TierStretch, "qwen3.5-9b": TierStretch, "qwen3.6-35b-a3b": TierBlocked,
+			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierSuggested, "qwen3.5-4b": TierEligible, "qwen3.5-9b": TierStretch, "qwen3.6-35b-a3b": TierBlocked,
 		}},
 		{"20gb", 20 * testGB, map[string]TierStatus{
-			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierSuggested, "qwen3.5-4b": TierStretch, "qwen3.5-9b": TierStretch, "qwen3.6-35b-a3b": TierBlocked,
+			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierSuggested, "qwen3.5-4b": TierEligible, "qwen3.5-9b": TierStretch, "qwen3.6-35b-a3b": TierBlocked,
 		}},
 		{"24gb", 24 * testGB, map[string]TierStatus{
 			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierEligible, "qwen3.5-4b": TierEligible, "qwen3.5-9b": TierSuggested, "qwen3.6-35b-a3b": TierBlocked,
@@ -235,13 +236,13 @@ func TestTieredCatalogForRAM(t *testing.T) {
 			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierEligible, "qwen3.5-4b": TierEligible, "qwen3.5-9b": TierSuggested, "qwen3.6-35b-a3b": TierBlocked,
 		}},
 		{"32gb", 32 * testGB, map[string]TierStatus{
-			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierEligible, "qwen3.5-4b": TierEligible, "qwen3.5-9b": TierSuggested, "qwen3.8-27b": TierStretch, "qwen3.6-35b-a3b": TierStretch,
+			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierEligible, "qwen3.5-4b": TierEligible, "qwen3.5-9b": TierSuggested, "qwen3.8-27b": TierStretch, "inkling-2-mini": TierStretch, "qwen3.6-35b-a3b": TierStretch,
 		}},
 		{"48gb", 48 * testGB, map[string]TierStatus{
-			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierEligible, "qwen3.5-4b": TierEligible, "qwen3.5-9b": TierEligible, "qwen3.8-27b": TierStretch, "qwen3.6-35b-a3b": TierSuggested,
+			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierEligible, "qwen3.5-4b": TierEligible, "qwen3.5-9b": TierEligible, "qwen3.8-27b": TierStretch, "inkling-2-mini": TierSuggested, "qwen3.6-35b-a3b": TierEligible,
 		}},
 		{"128gb", 128 * testGB, map[string]TierStatus{
-			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierEligible, "qwen3.5-4b": TierEligible, "qwen3.5-9b": TierEligible, "qwen3.8-27b": TierStretch, "qwen3.6-35b-a3b": TierSuggested,
+			"minicpm5-2b": TierEligible, "gemma4-e2b": TierEligible, "lfm3-vl-2b": TierEligible, "qwen3.5-4b": TierEligible, "qwen3.5-9b": TierEligible, "qwen3.8-27b": TierStretch, "inkling-2-mini": TierSuggested, "qwen3.6-35b-a3b": TierEligible,
 		}},
 	}
 	for _, tc := range cases {
@@ -263,10 +264,11 @@ func TestTieredCatalogForRAM(t *testing.T) {
 // TestSelectableForRAM exercises the direct per-model gate check used by
 // /model selection.
 func TestSelectableForRAM(t *testing.T) {
-	// On an 8GB machine: 4b is a warned stretch, 9b is blocked outright.
+	// On an 8GB machine: 4b is a selectable alternative to the suggested
+	// 2B, 9b is blocked outright.
 	status, known := SelectableForRAM("qwen3.5-4b", 8*testGB)
-	if !known || status != TierStretch {
-		t.Fatalf("qwen3.5-4b at 8GB: got known=%v status=%v, want known=true status=stretch", known, status)
+	if !known || status != TierEligible {
+		t.Fatalf("qwen3.5-4b at 8GB: got known=%v status=%v, want known=true status=eligible", known, status)
 	}
 	status, known = SelectableForRAM("qwen3.5-9b", 8*testGB)
 	if !known || status != TierBlocked {
@@ -299,11 +301,29 @@ func TestSelectModelForRAMNeverPicksExplicitOnly(t *testing.T) {
 	}
 }
 
-// TestSelectModelForRAMPrefersTheMoE: from 48GB the installed MoE is the
-// pick over a smaller dense model, and the explicit-only 27B never is.
+// TestSelectModelForRAMSameTierPeerBeatsSmaller: at 48GB with inkling-2-mini
+// absent but qwen3.6-35b-a3b installed, the unattended pick is qwen3.6 —
+// it shares the suggested tier's threshold, so it outranks the smaller
+// installed 9B rather than being shadowed by it.
+func TestSelectModelForRAMSameTierPeerBeatsSmaller(t *testing.T) {
+	root := t.TempDir()
+	for _, d := range []string{"qwen3.5-9b-4bit", "qwen3.6-35b-a3b-4bit"} {
+		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m, err := SelectModelForRAM(root, 48*testGB)
+	if err != nil || m.Name != "qwen3.6-35b-a3b" {
+		t.Fatalf("got %v, %v; want qwen3.6-35b-a3b", m, err)
+	}
+}
+
+// TestSelectModelForRAMPrefersTheMoE: from 48GB the installed high-quality
+// MoEs are the pick over a smaller dense model (inkling first, as the
+// suggested tier), and the explicit-only 27B never is.
 func TestSelectModelForRAMPrefersTheMoE(t *testing.T) {
 	root := t.TempDir()
-	for _, d := range []string{"qwen3.5-9b-4bit", "qwen3.6-35b-a3b-4bit", "qwen3.8-27b-4bit"} {
+	for _, d := range []string{"qwen3.5-9b-4bit", "qwen3.6-35b-a3b-4bit", "inkling-2-mini-4bit", "qwen3.8-27b-4bit"} {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -311,7 +331,7 @@ func TestSelectModelForRAMPrefersTheMoE(t *testing.T) {
 	for _, tc := range []struct {
 		ram  uint64
 		want string
-	}{{32 * testGB, "qwen3.5-9b"}, {48 * testGB, "qwen3.6-35b-a3b"}, {64 * testGB, "qwen3.6-35b-a3b"}} {
+	}{{32 * testGB, "qwen3.5-9b"}, {48 * testGB, "inkling-2-mini"}, {64 * testGB, "inkling-2-mini"}} {
 		m, err := SelectModelForRAM(root, tc.ram)
 		if err != nil || m.Name != tc.want {
 			t.Errorf("%dGB: got %v, %v; want %s", tc.ram/testGB, m, err, tc.want)
