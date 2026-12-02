@@ -2,3 +2,6 @@
 
 # Scratch diagnostics: throwaway tests, kept out of history.
 zz_*_test.go
+
+# Local secrets (HF token etc.).
+.env
