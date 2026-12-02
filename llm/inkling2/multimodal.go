@@ -6,8 +6,8 @@ import (
 	"fmt"
 
 	"github.com/sprout-foundry/sinter/llm"
-	"github.com/sprout-foundry/sinter/tensor"
 	"github.com/sprout-foundry/sinter/llm/vision"
+	"github.com/sprout-foundry/sinter/tensor"
 )
 
 // ImageTokens reports how many feature tokens one image produces: one per
@@ -32,12 +32,23 @@ func (m *Model) visionMerge() int {
 // touching position ids).
 func (m *Model) SetPositionDelta(delta int) {}
 
+func (m *Model) VisionReady() bool { return m.vision != nil }
+
+// ImageMarkerToken is the placeholder the prompt writes once per image;
+// the engine expands it to the image's token count. Model.ImageMarker
+// spells it as <|unused_N|>, which the chat template carries inside the
+// message's text part. Zero when the checkpoint has no vision tower.
+func (m *Model) ImageMarkerToken() int {
+	if m.vision == nil || m.cfg.Vision == nil {
+		return 0
+	}
+	return m.cfg.Vision.ImageTokenID
+}
+
 // ForwardPrefillImages prefills a prompt containing images. The image token
 // spans are marked by ImageTokenID placeholders; after the embed norm their
 // rows are replaced with the vision tower's merged features, which bypass
 // the embed norm exactly as the reference does.
-func (m *Model) VisionReady() bool { return m.vision != nil }
-
 func (m *Model) ForwardPrefillImages(ids tensor.Array, seqLen int, images []llm.ImageInput, pixels []*vision.Pixels, cache *llm.KVCache) ([]float32, int, error) {
 	if len(images) == 0 {
 		logits, err := m.ForwardPrefill(ids, seqLen, cache)

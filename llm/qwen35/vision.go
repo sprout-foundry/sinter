@@ -100,7 +100,16 @@ func loadVisionTower(sf *llm.SafetensorsFile, prefix string, cfg visionConfig, b
 		posEmbed:  posEmbed,
 	}
 	loadLinear := func(name string) (*llm.Linear, error) {
-		return llm.LoadLinear(sf, prefix+name+".weight", b, s, quant)
+		// Quantization is per tensor: a checkpoint may quantize the tower
+		// (the tuned builds) or leave it in bf16 beside a quantized text
+		// model (mlx-community exports). LoadLinear would re-quantize the
+		// latter at load time, so it sees the config only for a tensor the
+		// checkpoint stored as a triplet.
+		wq := quant
+		if !sf.Has(prefix + name + ".scales") {
+			wq = nil
+		}
+		return llm.LoadLinear(sf, prefix+name+".weight", b, s, wq)
 	}
 	loadBias := func(name string) (tensor.Array, error) {
 		return get(name + ".bias")

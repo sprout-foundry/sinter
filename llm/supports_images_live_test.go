@@ -28,6 +28,9 @@ func TestSupportsImagesMatchesEngine(t *testing.T) {
 	}{
 		{"lfm3-vl-2b-5bit", true},
 		{"qwen3.5-4b-4bit", true},
+		// Marks images with <|unused_200054|> rather than <|image_pad|>;
+		// the tower alone is not enough, the marker must resolve too.
+		{"inkling-2-mini-4bit", true},
 		// Same architecture as the two above-ground cases, with the tower
 		// quantized into the checkpoint instead of left in bf16.
 		{"qwen3.5-4b-sprout-tuned-mlx-q5", true},
