@@ -17,7 +17,7 @@ const testGB = 1024 * 1024 * 1024
 // fitting installed stretch model rather than fail outright.
 func TestSelectModelForRAM(t *testing.T) {
 	root := t.TempDir()
-	for _, d := range []string{"minicpm5-2b-mlx", "gemma-4-e2b-it-5bit", "lfm3-vl-2b-5bit", "qwen3.5-4b-4bit", "qwen3.5-9b-4bit"} {
+	for _, d := range []string{"minicpm5-2b-mlx", "gemma-4-e2b-it-5bit", "lfm3-vl-2b-5bit", "qwen3.5-4b-sprout-tuned-mlx-q5", "qwen3.5-9b-4bit"} {
 		if err := os.MkdirAll(filepath.Join(root, d), 0o755); err != nil {
 			t.Fatal(err)
 		}

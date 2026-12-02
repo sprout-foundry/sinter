@@ -127,11 +127,18 @@ var ModelCatalog = []CatalogModel{
 		// 24GB the 9B fits and is the better one. Ties with LFM3 at
 		// MinRAMSuggested 1 and is listed after it, so the input-order
 		// tie-break never picks it.
+		//
+		// The download is the sprout-tuned export (LoRA merged, 5-bit, tower
+		// kept): 8/8 on the agentic battery against the stock 4-bit's 6/8 —
+		// typed tool arguments, refusing an unmatched request and stopping
+		// after the answer all flip to pass — at the same decode speed. A
+		// stock 4-bit install keeps working; the resolver prefers the tuned
+		// directory once it is there.
 		Name:            "qwen3.5-4b",
-		DownloadBytes:   3 * gb,
-		Blurb:           "A quality step up from lfm3-vl-2b at half its decode speed",
-		Dir:             "qwen3.5-4b-4bit",
-		HFRepo:          "mlx-community/Qwen3.5-4B-4bit",
+		DownloadBytes:   4_479_019_032 + 20<<20,
+		Blurb:           "A quality step up from lfm3-vl-2b at half its decode speed; sprout-tuned for tool use, vision",
+		Dir:             "qwen3.5-4b-sprout-tuned-mlx-q5",
+		HFRepo:          "SproutFoundry/qwen3.5-4b-sprout-tuned-mlx-q5",
 		MinRAMSelect:    8 * gb,
 		MinRAMSuggested: 1,
 	},
