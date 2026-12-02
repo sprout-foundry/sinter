@@ -44,6 +44,13 @@ func TestSupportsImagesMatchesEngine(t *testing.T) {
 			if got := m.SupportsImages(); got != tc.want {
 				t.Fatalf("%s (%s): SupportsImages = %v, want %v", tc.dir, m.Config().Arch, got, tc.want)
 			}
+			// The static table and the loaded model must agree on every
+			// real checkpoint: a caller that answers before load (the
+			// picker) and one that answers after (the request path) must
+			// never contradict each other.
+			if got := llm.ArchSupportsImages(m.Config().Arch); got != tc.want {
+				t.Fatalf("%s (%s): ArchSupportsImages = %v, want %v", tc.dir, m.Config().Arch, got, tc.want)
+			}
 		})
 	}
 }

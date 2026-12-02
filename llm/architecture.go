@@ -221,6 +221,20 @@ type MultimodalArchitecture interface {
 	SetPositionDelta(delta int)
 }
 
+// ArchSupportsImages reports whether the engine has a vision path for the
+// model config's Arch, before any weights are loaded. It answers "could
+// this architecture take images"; whether a particular checkpoint does is
+// Model.SupportsImages once loaded, or this plus a vision_config block in
+// config.json before that. Kept beside MultimodalArchitecture so the set
+// of image-capable architectures is declared once.
+func ArchSupportsImages(arch string) bool {
+	switch arch {
+	case "lfm3", "qwen3_5_text", "qwen3_5_moe_text", "inkling2_loop_text":
+		return true
+	}
+	return false
+}
+
 // CachedHiddenArchitecture is implemented by architectures that can produce
 // the last position's logits from a stored hidden state alone, without
 // re-running the prompt.
