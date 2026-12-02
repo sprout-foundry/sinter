@@ -489,7 +489,8 @@ type GenerateConfig struct {
 	// decode steps set it so every variant does identical work — an
 	// ablation that destroys the model emits EOS on the first step, and a
 	// loop that honours it measures one step instead of the requested
-	// count. Never set it for real generation.
+	// count. Never set it for real generation. It also disables the
+	// MaxThinkingTokens stop, which shares the stop-token check.
 	IgnoreEOS bool
 	// ThinkingTokens determines whether to include <think>...</think> blocks
 	// in the output. When false (default), thinking tokens are filtered.
@@ -686,6 +687,10 @@ func readToken(a tensor.Array) ([]int64, error) {
 }
 
 func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []ImagePart, genCfg GenerateConfig, onToken func(tokenID int)) error {
+	m.inThinkBlock = false
+	m.thinkTokens = 0
+	m.thinkBudgetHit = false
+
 	tokenIDs := m.tokenizer.Encode(prompt)
 	if len(tokenIDs) == 0 {
 		return fmt.Errorf("llm: empty prompt after tokenization")
@@ -725,8 +730,6 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 	// continue the block (filter it). An empty <think>\n\n</think>\n\n pair
 	// (thinking disabled) leaves the model answering directly — no filter.
 	m.inThinkBlock = promptEndsInsideThink(tokenIDs, m.thinkID, m.endThinkID)
-	m.thinkTokens = 0
-	m.thinkBudgetHit = false
 
 	s, err := m.backend.DefaultGPUStream()
 	if err != nil {
@@ -1090,8 +1093,10 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 		nextToken = sample(logits, genCfg)
 	}
 	logGenMem("after-argmax-before-decode-branch")
-	if onToken != nil && !m.shouldFilterToken(nextToken, genCfg) {
-		onToken(nextToken)
+	if !m.shouldFilterToken(nextToken, genCfg) {
+		if onToken != nil {
+			onToken(nextToken)
+		}
 	}
 
 	// Decode loop using KV cache — each step processes only 1 new token
@@ -1135,8 +1140,10 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 					break mtpOuter
 				}
 				generated = append(generated, t)
-				if onToken != nil && !m.shouldFilterToken(t, genCfg) {
-					onToken(t)
+				if !m.shouldFilterToken(t, genCfg) {
+					if onToken != nil {
+						onToken(t)
+					}
 				}
 				i++
 				nextToken = t
@@ -1210,8 +1217,10 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 			}
 			nextToken = int(data[0])
 			generated = append(generated, nextToken)
-			if onToken != nil && !m.shouldFilterToken(nextToken, genCfg) {
-				onToken(nextToken)
+			if !m.shouldFilterToken(nextToken, genCfg) {
+				if onToken != nil {
+					onToken(nextToken)
+				}
 			}
 			pending = next
 		}
@@ -1300,8 +1309,10 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 			nextToken = int(data[0])
 			generated = append(generated, nextToken)
 			onTokStart := time.Now()
-			if onToken != nil && !m.shouldFilterToken(nextToken, genCfg) {
-				onToken(nextToken)
+			if !m.shouldFilterToken(nextToken, genCfg) {
+				if onToken != nil {
+					onToken(nextToken)
+				}
 			}
 			if os.Getenv("SINTER_LOCAL_DEBUG") == "1" {
 				log.Printf("llm: pipelined iter %d: onToken+bookkeeping=%.3fs", i, time.Since(onTokStart).Seconds())
@@ -1344,8 +1355,10 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 				nextToken = t
 				allTokens = append(allTokens, nextToken)
 				generated = append(generated, nextToken)
-				if onToken != nil && !m.shouldFilterToken(nextToken, genCfg) {
-					onToken(nextToken)
+				if !m.shouldFilterToken(nextToken, genCfg) {
+					if onToken != nil {
+						onToken(nextToken)
+					}
 				}
 				i++
 				continue
@@ -1428,8 +1441,10 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 			for j := 0; j < accepted && i < genCfg.MaxTokens; j++ {
 				generated = append(generated, candidates[j])
 				allTokens = append(allTokens, candidates[j])
-				if onToken != nil && !m.shouldFilterToken(candidates[j], genCfg) {
-					onToken(candidates[j])
+				if !m.shouldFilterToken(candidates[j], genCfg) {
+					if onToken != nil {
+						onToken(candidates[j])
+					}
 				}
 				i++
 				if m.isStopToken(candidates[j]) {
@@ -1440,8 +1455,10 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 			allTokens = append(allTokens, nextToken)
 			if i < genCfg.MaxTokens {
 				generated = append(generated, nextToken)
-				if onToken != nil && !m.shouldFilterToken(nextToken, genCfg) {
-					onToken(nextToken)
+				if !m.shouldFilterToken(nextToken, genCfg) {
+					if onToken != nil {
+						onToken(nextToken)
+					}
 				}
 				i++
 			}
@@ -1491,8 +1508,10 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 		}
 		generated = append(generated, nextToken)
 
-		if onToken != nil && !m.shouldFilterToken(nextToken, genCfg) {
-			onToken(nextToken)
+		if !m.shouldFilterToken(nextToken, genCfg) {
+			if onToken != nil {
+				onToken(nextToken)
+			}
 		}
 	}
 
