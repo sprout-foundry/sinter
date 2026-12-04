@@ -130,6 +130,9 @@ func LoadConfig(path string) (ModelConfig, error) {
 		}
 		text.Quantization = raw.Quantization // outer wrapper may carry it
 		text.TieWordEmbeddings = raw.TieWordEmbeddings
+		if len(text.EOSTokenID) == 0 {
+			text.EOSTokenID = raw.EOSTokenID
+		}
 		text.VisionConfig = raw.VisionConfig
 		if text.ModelType == "" {
 			text.ModelType = raw.ModelType
@@ -204,6 +207,15 @@ func LoadConfig(path string) (ModelConfig, error) {
 		ProjectorBias:       raw.ProjectorBias,
 		ProjectorHiddenAct:  raw.ProjectorHiddenAct,
 		ProjectorLNEps:      float32(raw.ProjectorLNEps),
+	}
+
+	// eos_token_id may list several terminators (Qwen4: <|im_end|> and
+	// <|endoftext|>). One becomes EOSTokenID; the rest still end
+	// generation through StopTokenIDs.
+	for _, id := range eosTokenIDs(raw.EOSTokenID) {
+		if id != cfg.EOSTokenID {
+			cfg.StopTokenIDs = append(cfg.StopTokenIDs, id)
+		}
 	}
 
 	// mRoPE parameters from the rope_parameters section. LFM3 keys the
@@ -428,33 +440,30 @@ func freeArr(a tensor.Array) {
 	}
 }
 
-// eosTokenID extracts a single EOS token ID from the raw JSON field, which
-// may be an int (e.g. 151643) or an array (e.g. [248046, 248044]). Takes the
-// first element of an array.
+// eosTokenID picks the terminator generation stops on. A list may name
+// several (MiniCPM5: [</s>, <|im_end|>]; Qwen4: [<|im_end|>, <|endoftext|>])
+// and the chat terminator is the one generation actually hits, so prefer the
+// largest id; Model load still prefers the tokenizer's EOS when it has one.
 func eosTokenID(raw json.RawMessage) int {
-	if len(raw) == 0 {
-		return 0
-	}
-	// Try as int first
-	var i int
-	if json.Unmarshal(raw, &i) == nil {
-		return i
-	}
-	// Try as array — take first element
-	var arr []int
-	if json.Unmarshal(raw, &arr) == nil && len(arr) > 0 {
-		// MiniCPM5-style arrays ([1, 130073]) list the plain </s> first and
-		// the chat terminator <|im_end|> second. The chat terminator is what
-		// generation actually hits, so prefer the largest element when the
-		// tokenizer doesn't override (Model load prefers tok.EOSID() when
-		// detected, which covers Qwen-style vocabs).
-		best := arr[0]
-		for _, v := range arr {
-			if v > best {
-				best = v
-			}
+	best := 0
+	for _, id := range eosTokenIDs(raw) {
+		if id > best {
+			best = id
 		}
-		return best
 	}
-	return 0
+	return best
+}
+
+// eosTokenIDs lists every terminator an eos_token_id names, in file order;
+// an absent or malformed field yields none.
+func eosTokenIDs(raw json.RawMessage) []int {
+	var one int
+	if json.Unmarshal(raw, &one) == nil {
+		return []int{one}
+	}
+	var many []int
+	if json.Unmarshal(raw, &many) == nil {
+		return many
+	}
+	return nil
 }

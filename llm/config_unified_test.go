@@ -76,3 +76,90 @@ func TestLoadConfigGemma4Unified(t *testing.T) {
 		t.Error("layer 4 should be sliding attention under pattern 6")
 	}
 }
+
+// TestLoadConfigEOSTokenList covers eos_token_id lists and the multimodal
+// wrapper: every listed terminator must stop generation, and a wrapper's
+// eos list survives the text_config unwrap.
+func TestLoadConfigEOSTokenList(t *testing.T) {
+	text := func(eos interface{}) map[string]interface{} {
+		tc := map[string]interface{}{
+			"model_type":          "qwen4_moe_text",
+			"hidden_size":         8,
+			"num_hidden_layers":   1,
+			"num_attention_heads": 1,
+			"vocab_size":          16,
+		}
+		if eos != nil {
+			tc["eos_token_id"] = eos
+		}
+		return tc
+	}
+	cases := []struct {
+		name  string
+		raw   map[string]interface{}
+		want  int
+		extra []int
+	}{
+		{
+			name:  "list splits into eos and stop tokens",
+			raw:   text([]int{248046, 248044}),
+			want:  248046,
+			extra: []int{248044},
+		},
+		{
+			name: "wrapper eos inherited when text_config has none",
+			raw: map[string]interface{}{
+				"model_type":   "qwen4_moe",
+				"eos_token_id": []int{248046, 248044},
+				"text_config":  text(nil),
+			},
+			want:  248046,
+			extra: []int{248044},
+		},
+		{
+			name: "text_config eos wins over the wrapper",
+			raw: map[string]interface{}{
+				"model_type":   "qwen4_moe",
+				"eos_token_id": []int{248046, 248044},
+				"text_config":  text(248044),
+			},
+			want: 248044,
+		},
+		{
+			name: "single id has no extra stops",
+			raw:  text(248046),
+			want: 248046,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			data, err := json.Marshal(tc.raw)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(dir, "config.json"), data, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadConfig(filepath.Join(dir, "config.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.EOSTokenID != tc.want {
+				t.Errorf("EOSTokenID = %d, want %d", cfg.EOSTokenID, tc.want)
+			}
+			if cfg.Arch != "qwen4_moe_text" {
+				t.Errorf("Arch = %q, want qwen4_moe_text", cfg.Arch)
+			}
+			got := cfg.StopTokenIDs
+			if len(got) != len(tc.extra) {
+				t.Fatalf("StopTokenIDs = %v, want %v", got, tc.extra)
+			}
+			for i := range got {
+				if got[i] != tc.extra[i] {
+					t.Fatalf("StopTokenIDs = %v, want %v", got, tc.extra)
+				}
+			}
+		})
+	}
+}
