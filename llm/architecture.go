@@ -255,6 +255,8 @@ func ArchVisionTowerKeys(arch string) []string {
 		return []string{"vision_tower.patchifier.weight"}
 	case "qwen3_5_text", "qwen3_5_moe_text":
 		return []string{"vision_tower.patch_embed.proj.weight", "model.visual.patch_embed.proj.weight"}
+	case "qwen4_moe_text":
+		return []string{"model.vision_tower.pos_embed.weight", "model.language_model.vision_tower.pos_embed.weight"}
 	case "inkling2_loop_text":
 		return []string{"model.vision_tower.embeddings.patch_embedding.weight"}
 	}

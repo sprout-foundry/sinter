@@ -1,0 +1,94 @@
+# Qwen4-35B-A3B native port — plan
+
+Target: run `mlx-community/Qwen4-35B-A3B-4bit-text` (~31 GB) in sinter with logit parity
+against the mlx-lm reference (`mlx_lm/models/qwen4_exp`, PR #2140).
+
+Architecture: `Qwen4MoeForConditionalGeneration`, text `model_type: qwen4_moe_text`.
+This is the Qwen3.8-Flash-Next (`qwen4_exp`) design at Qwen3.6-35B-A3B dims.
+
+## Shape
+
+| Aspect | Value |
+|---|---|
+| hidden / layers | 2048 / 40 (30 Gated DeltaNet + 10 full attention, interval 4) |
+| Full attention | 16 Q heads, 2 KV heads, head_dim 256, partial RoPE 0.25, theta 1e7 |
+| DeltaNet | 16 K heads x 128, 32 V heads x 128, conv kernel 4, sigmoid output gate |
+| MoE | 256 routed (top-8) + 1 shared, intermediate 512 |
+| Hyper-connections | 4 residual streams, low-rank 256 |
+| PLE | layer 1 (0-based), 16 hashed n-gram tables, n-gram 3, 8 heads per n-gram order |
+| QSA indexer | on the 10 attention layers, compress 4, budget 2048 |
+| Vocab | 248320, untied lm_head |
+| Norm eps | 1e-6 |
+
+## What is new relative to `llm/qwen35`
+
+- **Hyper-connections** replace the single residual stream and every layer norm.
+  Each layer has two `GatedResidual` blocks (`attn_hyper_connection`,
+  `mlp_hyper_connection`); a final `hyper_connection_mixer` replaces the final norm.
+- **PLE** (partial length extrapolation) adds an n-gram embedding lookup to layer 1.
+  Hashing runs on the host (token ids are known there) and feeds row gathers.
+- **QSA indexer** selects key blocks once the context exceeds the 2048 budget.
+- The DeltaNet output gate is `sigmoid`, not `silu`.
+
+DeltaNet, MoE and gated attention are ported from `qwen35` into a new `llm/qwen4`
+package. They are copied rather than shared: `qwen35` carries compiled, MTP and
+vision paths that a refactor would put at risk.
+
+## Status
+
+Text model and vision tower are implemented and verified against mlx-lm PR #2140
+(`mlx_lm.models.qwen4_exp`) on the 4-bit MLX export:
+
+- Text, layer by layer: per-layer relative error 0.028 (layer 1) rising to 0.12
+  (final norm), logits 0.114, argmax and 7 of the top 8 match the reference.
+- Vision tower against a float32 NumPy reference on the same weights: 2e-5 after
+  27 blocks and the 2x2 merge.
+- End to end through `llm.NewModel` + `GenerateMultimodal`: an image prompt
+  produces an accurate description (image_live_test.go, gated on
+  `SINTER_VISION_MODEL`).
+
+Porting bugs this parity work caught, worth re-checking on the next arch:
+
+- PLE n-gram hashing must give each head its own n-gram size; giving every head
+  the full hash looks plausible and is wrong.
+- `rmsEps` for QK-norm must carry the quantization scale squared.
+- The vision tower must not retain the load-time stream: the engine runs
+  inference on its own locked OS thread, where that stream is not registered.
+- `GatherAxis` sliceSizes needs one entry per dim of the source, not of the
+  index.
+
+Remaining: QSA sparse selection past 2048 (phase 2), chat template / thinking /
+tool parsing (phase 3), MTP and compiled decode (phase 4), catalog entry and
+README (phase 5).
+
+## Phases
+
+### Phase 1 — text model, exact up to 2048 context
+
+- `config.go`: text_config fields, layer types, PLE / hyper-connection / indexer settings.
+- `weights.go`: `model.` prefix, embedding, quantized linears, PLE tables, mixer.
+- `delta.go`, `delta_kernel.go`: Gated DeltaNet with sigmoid gate (fused Metal kernel).
+- `moe.go`: 256-expert top-8 router plus shared expert.
+- `hyper.go`: hyper-connections and the final mixer.
+- `ple.go`: n-gram hashing, tables, key/value projections, dilated short conv.
+- `attention.go`: gated attention with QK-norm, partial RoPE. Dense causal, which is
+  exact while the context fits the 2048 budget — the reference disables selection there.
+- Tests with synthetic weights; live parity against mlx-lm PR #2140.
+
+### Phase 2 — QSA sparse selection past 2048
+
+- Indexer (`index_qk_proj`, q/k norm, block-pooled keys with RoPE, ReLU scores, top-512 blocks).
+- Gather selected K/V, SDPA with a boolean mask.
+- Cache storage for indexer keys.
+
+### Phase 3 — tokenizer, chat template, thinking and tool-call parsing
+
+### Phase 4 — MTP head, vision tower, compiled decode
+
+### Phase 5 — catalog entry, README
+
+## Cache state
+
+Each layer needs one `llm.KVCache` slot. Linear layers keep the DeltaNet recurrent and
+conv state; the PLE layer also needs its n-gram context and conv state; attention
+layers keep K/V (plus indexer keys in phase 2).
