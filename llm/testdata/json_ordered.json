@@ -1,0 +1,66 @@
+[
+{
+"src": "{\"z\": 1, \"a\": 2, \"m\": 3}",
+"want": "{\"z\": 1, \"a\": 2, \"m\": 3}"
+},
+{
+"src": "{\"a\": [1, 2, 3], \"b\": {\"c\": []}, \"d\": {}}",
+"want": "{\"a\": [1, 2, 3], \"b\": {\"c\": []}, \"d\": {}}"
+},
+{
+"src": "[]",
+"want": "[]"
+},
+{
+"src": "{}",
+"want": "{}"
+},
+{
+"src": "{\"i\": 1, \"f\": 1.0, \"neg\": -2, \"exp\": 1e5, \"big\": 12345678901234567890, \"tiny\": 0.1}",
+"want": "{\"i\": 1, \"f\": 1.0, \"neg\": -2, \"exp\": 100000.0, \"big\": 12345678901234567890, \"tiny\": 0.1}"
+},
+{
+"src": "{\"s\": \"a<b>&\\\"\\\\\\n\\t\\u0001\\u00e9\\u4e2d\\ud83d\\ude00\"}",
+"want": "{\"s\": \"a<b>&\\\"\\\\\\n\\t\\u0001é中😀\"}"
+},
+{
+"src": "{\"html\": \"<tool_call>\", \"amp\": \"a & b\"}",
+"want": "{\"html\": \"<tool_call>\", \"amp\": \"a & b\"}"
+},
+{
+"src": "{\"t\": true, \"f\": false, \"n\": null, \"list\": [true, false, null]}",
+"want": "{\"t\": true, \"f\": false, \"n\": null, \"list\": [true, false, null]}"
+},
+{
+"src": "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather: temp < 100 & report °C\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"default\": 3}}, \"required\": [\"city\"]}}}",
+"want": "{\"type\": \"function\", \"function\": {\"name\": \"get_weather\", \"description\": \"Get weather: temp < 100 & report °C\", \"parameters\": {\"type\": \"object\", \"properties\": {\"city\": {\"type\": \"string\"}, \"days\": {\"type\": \"integer\", \"default\": 3}}, \"required\": [\"city\"]}}}"
+},
+{
+"src": "{\"k\": 1, \"k\": 2}",
+"want": "{\"k\": 2}"
+},
+{
+"src": "{ \"a\" : 1 ,\n  \"b\" : [ 2 , 3 ] }",
+"want": "{\"a\": 1, \"b\": [2, 3]}"
+},
+{
+"src": "[0, -0, 1.5e-3, 1E+2]",
+"want": "[0, 0, 0.0015, 100.0]"
+},
+{
+"src": "{\"bs\": \"a\\b\", \"ff\": \"b\\f\", \"vt\": \"c\\u000b\", \"del\": \"d\\u007f\"}",
+"want": "{\"bs\": \"a\\b\", \"ff\": \"b\\f\", \"vt\": \"c\\u000b\", \"del\": \"d\"}"
+},
+{
+"src": "{\"negzero\": -0.0, \"zero\": 0.0, \"intnegzero\": -0}",
+"want": "{\"negzero\": -0.0, \"zero\": 0.0, \"intnegzero\": 0}"
+},
+{
+"src": "{\"k\": 1, \"x\": 0, \"k\": 2, \"k\": 3}",
+"want": "{\"k\": 3, \"x\": 0}"
+},
+{
+"src": "{\"a\": 1, \"k\": \"FIRST\", \"b\": 2, \"k\": \"LAST\", \"c\": 3}",
+"want": "{\"a\": 1, \"k\": \"LAST\", \"b\": 2, \"c\": 3}"
+}
+]
