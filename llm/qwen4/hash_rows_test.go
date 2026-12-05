@@ -4,6 +4,7 @@ package qwen4
 
 import (
 	"math/rand"
+	"runtime"
 	"testing"
 
 	"github.com/sprout-foundry/sinter/mlx"
@@ -13,6 +14,8 @@ import (
 // window, including the EOS cases: an EOS in the n-gram makes every older
 // token read as EOS.
 func TestTensorHashMatchesHostHash(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
 	stream, err := mlx.DefaultGPUStream()
 	if err != nil {
 		t.Skipf("no GPU stream: %v", err)

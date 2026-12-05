@@ -65,12 +65,15 @@ Text model and vision tower are implemented and verified against mlx-lm PR #2140
   repetitive filler, so it shows the missing selection costs
   nothing here, not that long-context output matches the
   reference; `ContextLength` still reports the engine's 128K cap.
-- Decode speed: 42 tok/s steady, greedy, short prompt, first generation
-  of a session about 5% slower. Prefill of a 24K-token prompt is about
-  45 s. Prompt-lookup speculation does nothing here: the model does
-  not implement `ForwardPrefillArgmaxAll`, so every step falls back to
-  a plain decode. Compiled decode and the MTP head are the open
-  speed work.
+- Decode speed: 46 tok/s steady with compiled decode, 41 without
+  (+13.5%), greedy, short prompt. The first generation of a session is
+  about 5% slower on either path. Prefill of a 24K-token prompt is about
+  45 s. Prompt-lookup speculation does nothing here: the model does not
+  implement `ForwardPrefillArgmaxAll`, so every step falls back to a
+  plain decode. The MTP head is the remaining speed work, and on a MoE it
+  is not obviously a win: verifying k draft tokens routes each position
+  to its own experts, so one pass reads several times the expert weights
+  a single-token step reads.
 
 Porting bugs this parity work caught, worth re-checking on the next arch:
 
@@ -97,8 +100,8 @@ Chat-template details worth knowing:
   `", "` separators, non-ASCII as written), since the model reads the
   schema verbatim.
 
-Remaining: QSA sparse selection past 2048 (phase 2), MTP and compiled
-decode (phase 4), video inputs (phase 3).
+Remaining: QSA sparse selection past 2048 (phase 2), MTP (phase 4), video
+inputs (phase 3).
 
 ## Phases
 
@@ -129,6 +132,10 @@ tool calls and results through as structured messages for every
 architecture whose template declares tools itself.
 
 ### Phase 4 — MTP head, vision tower, compiled decode
+
+Done: the vision tower (`vision*.go`, exact against a numpy reference) and
+compiled decode (`compiled_*.go`, token-identical to eager over 64 tokens).
+Open: the MTP head.
 
 ### Phase 5 — catalog entry, README
 
