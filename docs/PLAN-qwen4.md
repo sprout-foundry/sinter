@@ -46,6 +46,12 @@ Text model and vision tower are implemented and verified against mlx-lm PR #2140
 - End to end through `llm.NewModel` + `GenerateMultimodal`: an image prompt
   produces an accurate description (image_live_test.go, gated on
   `SINTER_VISION_MODEL`).
+- Chat template: byte-for-byte against the model's own chat_template.jinja
+  as rendered by transformers, over 22 conversations (effort line, kept
+  reasoning, tool declarations, tool calls and results, both cues).
+- Tool calling through the OpenAI server with the real model: a weather
+  question with a `get_weather` tool comes back as a parsed tool call with
+  the right city (tool_call_live_test.go).
 
 Porting bugs this parity work caught, worth re-checking on the next arch:
 
@@ -57,9 +63,23 @@ Porting bugs this parity work caught, worth re-checking on the next arch:
 - `GatherAxis` sliceSizes needs one entry per dim of the source, not of the
   index.
 
-Remaining: QSA sparse selection past 2048 (phase 2), chat template / thinking /
-tool parsing (phase 3), MTP and compiled decode (phase 4), catalog entry and
-README (phase 5).
+Chat-template details worth knowing:
+
+- Qwen4's template also carries the `preserve_thinking` markers that
+  identify the Qwen3.8 family, so without a Qwen4-specific check it was
+  detected as 3.8 and prompted with the wrong cue. Detection keys on the
+  effort line's exact expression and is checked first.
+- Tools are declared inside the first system turn, so a cache-warming
+  prefix must be rendered with the tools (`FormatChatPrefixTools`) or it
+  never matches a tool-using prompt.
+- Tool results are rendered in call order when every result names a call
+  of the preceding assistant turn, and in arrival order otherwise.
+- Tool schemas are serialized the way a Jinja `tojson` does (key order,
+  `", "` separators, non-ASCII as written), since the model reads the
+  schema verbatim.
+
+Remaining: QSA sparse selection past 2048 (phase 2), MTP and compiled
+decode (phase 4), catalog entry and models README (phase 5).
 
 ## Phases
 
@@ -82,6 +102,12 @@ README (phase 5).
 - Cache storage for indexer keys.
 
 ### Phase 3 — tokenizer, chat template, thinking and tool-call parsing
+
+Done: `llm/qwen4_template.go` (detected from `chat_template.jinja`), the
+ordered-JSON renderer it needs for tool schemas (`llm/json_ordered.go`),
+and the OpenAI server's native tool path, which now carries a request's
+tool calls and results through as structured messages for every
+architecture whose template declares tools itself.
 
 ### Phase 4 — MTP head, vision tower, compiled decode
 

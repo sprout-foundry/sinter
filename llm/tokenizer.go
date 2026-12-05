@@ -59,6 +59,12 @@ type Tokenizer struct {
 	// regex drops \p{M} from the letter classes (3.5: [\p{L}\p{M}]+, 3.8:
 	// \p{L}+). See LoadTokenizer.
 	marksPreserveThinking bool
+	// qwen4Template marks Qwen4's chat template: a mandatory reasoning-effort
+	// system line, and a <think> cue without the newlines of the 3.5 and 3.8
+	// cues. Detected from chat_template.jinja's effort-line wording, which
+	// also carries preserve_thinking, so it is checked first. See
+	// detectQwen4Template.
+	qwen4Template bool
 }
 
 // BPEDecoder handles the BPE merge ranking
@@ -173,8 +179,11 @@ func LoadTokenizer(path string) (*Tokenizer, error) {
 	//     Qwen3.8 keep the 3.5-shaped regex — but the chat template is the
 	//     actual behavior being detected.
 	tok.nfcNormalize = raw.NormalizerType == "NFC"
-	tok.marksPreserveThinking = detectPreserveThinkingTemplate(
-		filepath.Join(filepath.Dir(path), "chat_template.jinja"))
+	tplPath := filepath.Join(filepath.Dir(path), "chat_template.jinja")
+	tok.qwen4Template = detectQwen4Template(tplPath)
+	if !tok.qwen4Template {
+		tok.marksPreserveThinking = detectPreserveThinkingTemplate(tplPath)
+	}
 
 	// Fallbacks
 	if tok.bosID == 0 {
@@ -719,6 +728,9 @@ func (t *Tokenizer) FormatChat(messages []ChatMessage) string {
 	if t.isMiniCPM5() {
 		return t.formatMiniCPM5Chat(messages)
 	}
+	if t.qwen4Template {
+		return t.formatQwen4Chat(messages, nil, true)
+	}
 	if t.marksPreserveThinking {
 		// Qwen3.8 family: thinking on by default (open <think>\n cue),
 		// reasoning traces preserved in history.
@@ -793,6 +805,9 @@ func (t *Tokenizer) FormatChatPrefix(messages []ChatMessage) string {
 	}
 	if t.isMiniCPM5() {
 		return t.formatMiniCPM5Body(messages)
+	}
+	if t.qwen4Template {
+		return t.formatQwen4Prefix(messages, nil, true)
 	}
 	if t.marksPreserveThinking {
 		return t.formatPreserveThinkingBody(messages)
@@ -1013,6 +1028,9 @@ func (t *Tokenizer) isLFM3() bool {
 func (t *Tokenizer) FormatChatThinking(messages []ChatMessage, enableThinking bool) string {
 	if t.isLFM3() {
 		return t.formatLFM3Chat(messages, enableThinking)
+	}
+	if t.isQwen4() {
+		return t.formatQwen4Chat(messages, nil, enableThinking)
 	}
 	return t.FormatChat(messages)
 }

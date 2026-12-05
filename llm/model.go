@@ -1621,6 +1621,9 @@ func (m *Model) FormatChatThinking(messages []ChatMessage, enableThinking bool) 
 	if m.tokenizer.isLFM3() {
 		return m.tokenizer.formatLFM3Chat(messages, enableThinking)
 	}
+	if m.tokenizer.isQwen4() {
+		return m.tokenizer.formatQwen4Chat(messages, nil, enableThinking)
+	}
 	if m.tokenizer.marksPreserveThinking {
 		return m.tokenizer.formatPreserveThinkingChat(messages, enableThinking)
 	}
@@ -1632,6 +1635,17 @@ func (m *Model) FormatChatThinking(messages []ChatMessage, enableThinking bool) 
 // identify a static prompt prefix (e.g. system message + tool definitions)
 // worth warming with WarmSystemPrefix.
 func (m *Model) FormatChatPrefix(messages []ChatMessage) string {
+	return m.tokenizer.FormatChatPrefix(messages)
+}
+
+// FormatChatPrefixTools is FormatChatPrefix with the tools the prompt will
+// declare. On a template that puts them inside its first system turn
+// (Qwen4), a prefix rendered without them never matches the real prompt,
+// so warming it would be wasted work.
+func (m *Model) FormatChatPrefixTools(messages []ChatMessage, tools []ToolSpec) string {
+	if m.tokenizer != nil && m.tokenizer.isQwen4() {
+		return m.tokenizer.formatQwen4Prefix(messages, tools, true)
+	}
 	return m.tokenizer.FormatChatPrefix(messages)
 }
 
@@ -1801,6 +1815,20 @@ type ToolSpec struct {
 // tool template. ok is false for architectures without one; the caller then
 // falls back to its text-injection path.
 func (m *Model) FormatChatTools(messages []ChatMessage, tools []ToolSpec) (string, bool) {
+	return m.formatChatTools(messages, tools, true)
+}
+
+// FormatChatToolsThinking is FormatChatTools with the thinking mode the
+// template's generation cue should carry, for models whose template
+// has one (Qwen4: an open or closed <think>).
+func (m *Model) FormatChatToolsThinking(messages []ChatMessage, tools []ToolSpec, enableThinking bool) (string, bool) {
+	return m.formatChatTools(messages, tools, enableThinking)
+}
+
+func (m *Model) formatChatTools(messages []ChatMessage, tools []ToolSpec, enableThinking bool) (string, bool) {
+	if m.tokenizer != nil && m.tokenizer.isQwen4() {
+		return m.tokenizer.formatQwen4Chat(messages, tools, enableThinking), true
+	}
 	if m.cfg.Arch != "inkling2_loop_text" {
 		return "", false
 	}

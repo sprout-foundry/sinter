@@ -221,7 +221,10 @@ func (s *Server) HandleChat(w http.ResponseWriter, r *http.Request) {
 	marker := s.imageMarker()
 	msgs := make([]llm.ChatMessage, len(req.Messages))
 	for i, m := range req.Messages {
-		msgs[i] = llm.ChatMessage{Role: m.Role, Content: m.Content.renderText(marker)}
+		msgs[i] = llm.ChatMessage{
+			Role: m.Role, Content: m.Content.renderText(marker),
+			ToolCalls: toChatToolCalls(m.ToolCalls), ToolCallID: m.ToolCallID,
+		}
 	}
 
 	// Decode any images before building the prompt, so an oversized or
@@ -233,18 +236,19 @@ func (s *Server) HandleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	log.Printf("HandleChat: %d messages, stream=%v, tools=%d, images=%d, prompt_tokens_est=%d", len(msgs), req.Stream, len(req.Tools), len(images), promptTokenEstimate(req.Messages))
 
-	// Architectures with a native tool template (inkling2) render the
-	// conversation themselves, tool calls and all; the others get the
-	// Qwen3.5 text-injection format the Qwen family was fine-tuned with.
-	var inklingFormat bool
+	// Architectures with a native tool template (inkling2, Qwen4) render
+	// the conversation themselves, tool calls and all, with the tools
+	// declared where their reference template puts them; the others get
+	// the Qwen3.5 text-injection format prepended to the prompt.
+	var nativeTools bool
 	var prompt string
-	if fmtModel, ok := s.model.(inklingFormatter); ok {
+	if fmtModel, ok := s.model.(nativeToolFormatter); ok {
 		if formatted, ok := fmtModel.FormatChatTools(msgs, toToolSpecs(req.Tools)); ok {
 			prompt = formatted
-			inklingFormat = true
+			nativeTools = true
 		}
 	}
-	if !inklingFormat {
+	if !nativeTools {
 		toolsJSON := ""
 		if len(req.Tools) > 0 {
 			toolsJSON = formatToolsPrompt(req.Tools)
@@ -493,9 +497,10 @@ func (s *Server) HandleHealth(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// inklingFormatter is implemented by models with the inkling2 native tool
-// template.
-type inklingFormatter interface {
+// nativeToolFormatter is implemented by models whose chat template
+// declares tools itself (inkling2, Qwen4); FormatChatTools reports whether
+// it rendered them.
+type nativeToolFormatter interface {
 	FormatChatTools(messages []llm.ChatMessage, tools []llm.ToolSpec) (string, bool)
 }
 

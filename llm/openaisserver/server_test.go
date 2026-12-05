@@ -24,6 +24,21 @@ type fakeModel struct {
 	genErr    error
 	chatOut   string // FormatChat output
 	ctxLen    int    // ContextLength report
+
+	// nativeTools makes the fake report a native tool template, like
+	// inkling2 and Qwen4. It then records what it was asked to render.
+	nativeTools    bool
+	nativeMessages []llm.ChatMessage
+	nativeToolsArg []llm.ToolSpec
+}
+
+func (f *fakeModel) FormatChatTools(messages []llm.ChatMessage, tools []llm.ToolSpec) (string, bool) {
+	if !f.nativeTools {
+		return "", false
+	}
+	f.nativeMessages = messages
+	f.nativeToolsArg = tools
+	return "<|im_start|>system\nReasoning effort is set to high.", true
 }
 
 func (f *fakeModel) ContextLength() int {
@@ -409,5 +424,78 @@ func TestHealth(t *testing.T) {
 	}
 	if body["model"] != "qwen3_5_text-local-2560-32" {
 		t.Errorf("model = %q", body["model"])
+	}
+}
+
+// TestNativeToolTemplateGetsStructuredHistory checks that a model with a
+// native tool template receives the conversation's tool history as
+// structured messages. A prior assistant tool call and its result must
+// arrive as ChatMessage.ToolCalls and a "tool" role message for the
+// template to render in the model's own format, not pre-flattened into
+// text the way the text-injection path does.
+func TestNativeToolTemplateGetsStructuredHistory(t *testing.T) {
+	f := newFake()
+	f.nativeTools = true
+	srv := newServer(t, f, 0)
+	defer srv.Close()
+
+	body := `{
+	  "model": "m",
+	  "messages": [
+	    {"role": "user", "content": "Weather in Paris?"},
+	    {"role": "assistant", "content": "", "tool_calls": [{"id": "call_1", "type": "function",
+	      "function": {"name": "get_weather", "arguments": "{\"city\": \"Paris\", \"unit\": \"c\"}"}}]},
+	    {"role": "tool", "tool_call_id": "call_1", "content": "{\"temp_c\": 18}"}
+	  ],
+	  "tools": [{"type": "function", "function": {"name": "get_weather",
+	    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}]
+	}`
+	resp := postChat(t, srv.URL, body)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("status %d: %s", resp.StatusCode, b)
+	}
+
+	if len(f.nativeToolsArg) != 1 || f.nativeToolsArg[0].Name != "get_weather" {
+		t.Fatalf("tools passed = %+v, want one get_weather spec", f.nativeToolsArg)
+	}
+	msgs := f.nativeMessages
+	if len(msgs) != 3 {
+		t.Fatalf("got %d messages, want 3", len(msgs))
+	}
+	if msgs[1].Role != "assistant" || len(msgs[1].ToolCalls) != 1 {
+		t.Fatalf("assistant turn = %+v, want one tool call", msgs[1])
+	}
+	tc := msgs[1].ToolCalls[0]
+	if tc.ID != "call_1" || tc.Name != "get_weather" || tc.Args != `{"city": "Paris", "unit": "c"}` {
+		t.Errorf("tool call = %+v, want the request's id, name and verbatim arguments", tc)
+	}
+	if msgs[2].Role != "tool" || msgs[2].ToolCallID != "call_1" {
+		t.Errorf("result turn = %+v, want role tool tied to call_1", msgs[2])
+	}
+	if msgs[2].Content != `{"temp_c": 18}` {
+		t.Errorf("result content = %q, want the result verbatim", msgs[2].Content)
+	}
+}
+
+// TestTextInjectionPathUnchanged checks that a model without a native tool
+// template still gets the text-injection form: the flattened history and
+// the tool block come back through FormatChat, and FormatChatTools is not
+// used.
+func TestTextInjectionPathUnchanged(t *testing.T) {
+	f := newFake()
+	srv := newServer(t, f, 0)
+	defer srv.Close()
+
+	body := `{"model": "m", "messages": [{"role": "user", "content": "hi"}],
+	  "tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]}`
+	resp := postChat(t, srv.URL, body)
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	if f.nativeMessages != nil {
+		t.Errorf("FormatChatTools was used for a model without a native template")
 	}
 }
