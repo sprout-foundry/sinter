@@ -338,3 +338,47 @@ func TestSelectModelForRAMPrefersTheMoE(t *testing.T) {
 		}
 	}
 }
+
+// TestQwen4InCatalog pins Qwen4-35B-A3B's placement: explicit only, and
+// needing 48GB — its weights are ~30 GiB resident (the n-gram embedding
+// tables are 20B parameters), so 32GB machines cannot run it.
+func TestQwen4InCatalog(t *testing.T) {
+	var m *CatalogModel
+	for i := range ModelCatalog {
+		if ModelCatalog[i].Name == "qwen4-35b-a3b" {
+			m = &ModelCatalog[i]
+		}
+	}
+	if m == nil {
+		t.Fatal("qwen4-35b-a3b not in catalog")
+	}
+	if !m.ExplicitOnly {
+		t.Error("want ExplicitOnly: the model has no agentic-battery score yet")
+	}
+	if m.MinRAMSelect != 48*gb {
+		t.Errorf("MinRAMSelect = %d, want 48GB", m.MinRAMSelect)
+	}
+	if m.HFRepo != "mlx-community/Qwen4-35B-A3B-4bit" {
+		t.Errorf("HFRepo = %q", m.HFRepo)
+	}
+	// The download is 32.18 decimal GB, so just under 30 GiB.
+	if want := uint64(31_000_000_000); m.DownloadBytes < want {
+		t.Errorf("DownloadBytes = %d, want at least %d", m.DownloadBytes, want)
+	}
+
+	if status, known := SelectableForRAM("qwen4-35b-a3b", 32*testGB); !known || status != TierBlocked {
+		t.Errorf("at 32GB: %v (known=%v), want blocked", status, known)
+	}
+	if status, known := SelectableForRAM("qwen4-35b-a3b", 48*testGB); !known || status != TierStretch {
+		t.Errorf("at 48GB: %v (known=%v), want stretch (selectable by name)", status, known)
+	}
+
+	// Never the unattended pick, even as the only installed model.
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, m.Dir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := SelectModelForRAM(root, 64*testGB); err == nil {
+		t.Fatalf("picked %s; an explicit-only model must not load unasked", got.Name)
+	}
+}

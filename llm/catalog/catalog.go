@@ -221,6 +221,25 @@ var ModelCatalog = []CatalogModel{
 		MinRAMSelect:    32 * gb,
 		MinRAMSuggested: math.MaxUint64,
 	},
+	{
+		// Qwen4-35B-A3B: a 256-expert MoE (8 active) with Gated DeltaNet
+		// linear attention, hyper-connections, per-layer n-gram embeddings
+		// and vision (llm/qwen4). It is about twice the size of the other
+		// 35B-A3B builds although everything but the 0.9 GB tower is 4-bit:
+		// the n-gram embedding tables are 20B parameters on their own (16
+		// tables of ~10M rows in each of two layers, 11.5 GB), so the
+		// checkpoint is ~56B parameters and ~30 GiB resident. It needs
+		// 48 GB. Explicit only until it has a score on the agentic
+		// battery, like qwen3.8-27b.
+		Name:            "qwen4-35b-a3b",
+		DownloadBytes:   32_179_115_760 + 20<<20,
+		Blurb:           "Qwen4 MoE with vision (3B active); a 32 GB download, and it needs 48 GB RAM",
+		Dir:             "qwen4-35b-a3b-4bit",
+		HFRepo:          "mlx-community/Qwen4-35B-A3B-4bit",
+		MinRAMSelect:    48 * gb,
+		MinRAMSuggested: math.MaxUint64,
+		ExplicitOnly:    true,
+	},
 }
 
 // TierStatus classifies a catalog model against a specific RAM budget.

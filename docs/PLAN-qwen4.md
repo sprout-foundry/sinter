@@ -1,7 +1,13 @@
 # Qwen4-35B-A3B native port — plan
 
-Target: run `mlx-community/Qwen4-35B-A3B-4bit-text` (~31 GB) in sinter with logit parity
-against the mlx-lm reference (`mlx_lm/models/qwen4_exp`, PR #2140).
+Target: run `mlx-community/Qwen4-35B-A3B-4bit` (32.2 GB of weights, ~30 GiB
+resident) in sinter with logit parity against the mlx-lm reference
+(`mlx_lm/models/qwen4_exp`, PR #2140).
+
+Size, despite the name and a 4-bit checkpoint: about 56B parameters. The
+routed experts are 32B (18.1 GB); the per-layer n-gram embedding tables are
+another 20B (11.5 GB — 16 tables of ~10M rows in each of two PLE layers);
+the bf16 vision tower is 0.9 GB.
 
 Architecture: `Qwen4MoeForConditionalGeneration`, text `model_type: qwen4_moe_text`.
 This is the Qwen3.8-Flash-Next (`qwen4_exp`) design at Qwen3.6-35B-A3B dims.

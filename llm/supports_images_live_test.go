@@ -34,6 +34,9 @@ func TestSupportsImagesMatchesEngine(t *testing.T) {
 		// Same architecture as the two above-ground cases, with the tower
 		// quantized into the checkpoint instead of left in bf16.
 		{"qwen3.5-4b-sprout-tuned-mlx-q5", true},
+		// Qwen4: the tower is bf16 in a 4-bit checkpoint, and the
+		// architecture gates on the tower key under either weight layout.
+		{"qwen4-35b-a3b-4bit", true},
 		// Text-only export of a multimodal architecture: vision_config is
 		// still in config.json, the tower weights are not.
 		{"qwen3.5-9b-sprout-tuned-mlx-q5", false},
