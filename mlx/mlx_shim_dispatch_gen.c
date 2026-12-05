@@ -104,6 +104,10 @@ int mlx_async_eval(const mlx_vector_array outputs) {
   if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return 1; }
   return mlx_dispatch.mlx_async_eval(outputs);
 }
+int mlx_bitwise_xor(mlx_array* res, const mlx_array a, const mlx_array b, const mlx_stream s) {
+  if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return 1; }
+  return mlx_dispatch.mlx_bitwise_xor(res, a, b, s);
+}
 int mlx_clear_cache(void) {
   if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return 1; }
   return mlx_dispatch.mlx_clear_cache();
@@ -353,6 +357,10 @@ int mlx_random_key(mlx_array* res, uint64_t seed) {
 int mlx_random_normal(mlx_array* res, const int* shape, size_t shape_num, mlx_dtype dtype, float loc, float scale, const mlx_array key , const mlx_stream s) {
   if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return 1; }
   return mlx_dispatch.mlx_random_normal(res, shape, shape_num, dtype, loc, scale, key, s);
+}
+int mlx_remainder(mlx_array* res, const mlx_array a, const mlx_array b, const mlx_stream s) {
+  if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return 1; }
+  return mlx_dispatch.mlx_remainder(res, a, b, s);
 }
 int mlx_repeat_axis(mlx_array* res, const mlx_array arr, int repeats, int axis, const mlx_stream s) {
   if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return 1; }

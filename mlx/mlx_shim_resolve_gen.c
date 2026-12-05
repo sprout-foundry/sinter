@@ -57,6 +57,8 @@ int mlx_shim_resolve_dispatch(void* handle, mlx_shim_dispatch_t* d) {
   if (!p) return 0; d->mlx_astype = (int (*)(mlx_array* res, const mlx_array a, mlx_dtype dtype, const mlx_stream s))p;
   p = dlsym(handle, "mlx_async_eval");
   if (!p) return 0; d->mlx_async_eval = (int (*)(const mlx_vector_array outputs))p;
+  p = dlsym(handle, "mlx_bitwise_xor");
+  if (!p) return 0; d->mlx_bitwise_xor = (int (*)(mlx_array* res, const mlx_array a, const mlx_array b, const mlx_stream s))p;
   p = dlsym(handle, "mlx_clear_cache");
   if (!p) return 0; d->mlx_clear_cache = (int (*)(void))p;
   p = dlsym(handle, "mlx_closure_apply");
@@ -183,6 +185,8 @@ int mlx_shim_resolve_dispatch(void* handle, mlx_shim_dispatch_t* d) {
   if (!p) return 0; d->mlx_random_key = (int (*)(mlx_array* res, uint64_t seed))p;
   p = dlsym(handle, "mlx_random_normal");
   if (!p) return 0; d->mlx_random_normal = (int (*)(mlx_array* res, const int* shape, size_t shape_num, mlx_dtype dtype, float loc, float scale, const mlx_array key , const mlx_stream s))p;
+  p = dlsym(handle, "mlx_remainder");
+  if (!p) return 0; d->mlx_remainder = (int (*)(mlx_array* res, const mlx_array a, const mlx_array b, const mlx_stream s))p;
   p = dlsym(handle, "mlx_repeat_axis");
   if (!p) return 0; d->mlx_repeat_axis = (int (*)(mlx_array* res, const mlx_array arr, int repeats, int axis, const mlx_stream s))p;
   p = dlsym(handle, "mlx_reset_peak_memory");

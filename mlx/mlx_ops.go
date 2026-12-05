@@ -74,6 +74,21 @@ func Divide(a, b *Array, s *Stream) (*Array, error) {
 	return wrapResult(out, rc, "divide")
 }
 
+// BitwiseXOR returns a ^ b (elementwise, integer and boolean types).
+func BitwiseXOR(a, b *Array, s *Stream) (*Array, error) {
+	out := newOutput()
+	rc := C.mlx_bitwise_xor(&out, a.cHandle(), b.cHandle(), s.cHandle())
+	return wrapResult(out, rc, "bitwise_xor")
+}
+
+// Remainder returns a - floor(a / b) * b (elementwise), so the result
+// has the sign of b rather than of a.
+func Remainder(a, b *Array, s *Stream) (*Array, error) {
+	out := newOutput()
+	rc := C.mlx_remainder(&out, a.cHandle(), b.cHandle(), s.cHandle())
+	return wrapResult(out, rc, "remainder")
+}
+
 // MatMul returns the matrix product a @ b.
 func MatMul(a, b *Array, s *Stream) (*Array, error) {
 	out := newOutput()
