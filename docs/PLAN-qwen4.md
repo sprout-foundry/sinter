@@ -65,6 +65,12 @@ Text model and vision tower are implemented and verified against mlx-lm PR #2140
   repetitive filler, so it shows the missing selection costs
   nothing here, not that long-context output matches the
   reference; `ContextLength` still reports the engine's 128K cap.
+- Decode speed: 42 tok/s steady, greedy, short prompt, first generation
+  of a session about 5% slower. Prefill of a 24K-token prompt is about
+  45 s. Prompt-lookup speculation does nothing here: the model does
+  not implement `ForwardPrefillArgmaxAll`, so every step falls back to
+  a plain decode. Compiled decode and the MTP head are the open
+  speed work.
 
 Porting bugs this parity work caught, worth re-checking on the next arch:
 
