@@ -58,6 +58,13 @@ Text model and vision tower are implemented and verified against mlx-lm PR #2140
 - Tool calling through the OpenAI server with the real model: a weather
   question with a `get_weather` tool comes back as a parsed tool call with
   the right city (tool_call_live_test.go).
+- Long context: a fact planted at the top, middle or end of 3K, 6K,
+  12K and 24K tokens of filler is returned exactly every time, and a
+  decoy planted just before the question is ignored. So dense
+  attention past 2048 retrieves on this test. It is one fact in
+  repetitive filler, so it shows the missing selection costs
+  nothing here, not that long-context output matches the
+  reference; `ContextLength` still reports the engine's 128K cap.
 
 Porting bugs this parity work caught, worth re-checking on the next arch:
 
@@ -85,7 +92,7 @@ Chat-template details worth knowing:
   schema verbatim.
 
 Remaining: QSA sparse selection past 2048 (phase 2), MTP and compiled
-decode (phase 4), catalog entry and models README (phase 5).
+decode (phase 4), video inputs (phase 3).
 
 ## Phases
 
