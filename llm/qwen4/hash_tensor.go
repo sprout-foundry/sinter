@@ -11,6 +11,7 @@ import "github.com/sprout-foundry/sinter/mlx"
 // their XOR are exact in int64.
 type tensorHash struct {
 	ngram      int
+	heads      int
 	sizes      []int64
 	shortHeads int
 	mults      *mlx.Array // [ngram] int64
@@ -22,7 +23,7 @@ type tensorHash struct {
 }
 
 func newTensorHash(h *ngramHash) (*tensorHash, error) {
-	th := &tensorHash{ngram: h.ngram, sizes: h.sizes, shortHeads: h.hpg}
+	th := &tensorHash{ngram: h.ngram, sizes: h.sizes, shortHeads: h.hpg, heads: len(h.sizes)}
 	mults := make([]int64, len(h.mults))
 	for i, m := range h.mults {
 		mults[i] = int64(m)

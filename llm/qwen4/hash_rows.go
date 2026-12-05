@@ -32,7 +32,7 @@ func (th *tensorHash) rows(tok *mlx.Array, s *mlx.Stream) (*mlx.Array, error) {
 	tokens := make([]*mlx.Array, 0, n)
 	defer freeMLX(tokens)
 	for i := 0; i < n; i++ {
-		t, err := mlx.Slice(tok, []int{i}, []int{i + 1}, []int{1}, s)
+		t, err := mlx.Slice(tok, []int{0, i}, []int{1, i + 1}, []int{1, 1}, s)
 		if err != nil {
 			return nil, err
 		}
@@ -129,7 +129,12 @@ func (th *tensorHash) rows(tok *mlx.Array, s *mlx.Stream) (*mlx.Array, error) {
 	rows, err := mlx.Where(isFull, fullRow, shortRow, s)
 	fullRow.Free()
 	shortRow.Free()
-	return rows, err
+	if err != nil {
+		return nil, err
+	}
+	flat, err := mlx.Reshape(rows, []int{th.heads}, s)
+	rows.Free()
+	return flat, err
 }
 
 // freeMLX frees every non-nil array in xs.

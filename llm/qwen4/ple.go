@@ -354,38 +354,7 @@ func (p *pleLayer) forward(hidden tensor.Array, ids []int64, cache *llm.KVCache,
 	}
 	defer gate.Free()
 
-	// sqrt(max(|g|, 1e-6)) * sign(g) == g / sqrt(max(|g|, 1e-6)) outside the clamp.
-	abs, err := b.Abs(gate, s)
-	if err != nil {
-		return nil, err
-	}
-	defer abs.Free()
-	clamp, err := b.NewArrayFromFloat32([]float32{1e-6}, []int{1})
-	if err != nil {
-		return nil, err
-	}
-	defer clamp.Free()
-	clampCast, err := b.AsType(clamp, abs.Dtype(), s)
-	if err != nil {
-		return nil, err
-	}
-	defer clampCast.Free()
-	clamped, err := b.Maximum(abs, clampCast, s)
-	if err != nil {
-		return nil, err
-	}
-	defer clamped.Free()
-	root, err := b.Sqrt(clamped, s)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Free()
-	signed, err := b.Divide(gate, root, s)
-	if err != nil {
-		return nil, err
-	}
-	defer signed.Free()
-	gateSig, err := b.Sigmoid(signed, s)
+	gateSig, err := sqrtSignSigmoid(gate, b, s)
 	if err != nil {
 		return nil, err
 	}
@@ -494,4 +463,40 @@ func tokenIDs(a tensor.Array) ([]int64, error) {
 	default:
 		return nil, fmt.Errorf("unsupported token dtype %d", a.Dtype())
 	}
+}
+
+// sqrtSignSigmoid returns sigmoid(g / sqrt(max(|g|, 1e-6))), the PLE gate:
+// sqrt(|g|) * sign(g) outside the clamp.
+func sqrtSignSigmoid(gate tensor.Array, b tensor.Backend, s tensor.Stream) (tensor.Array, error) {
+	abs, err := b.Abs(gate, s)
+	if err != nil {
+		return nil, err
+	}
+	defer abs.Free()
+	clamp, err := b.NewArrayFromFloat32([]float32{1e-6}, []int{1})
+	if err != nil {
+		return nil, err
+	}
+	defer clamp.Free()
+	clampCast, err := b.AsType(clamp, abs.Dtype(), s)
+	if err != nil {
+		return nil, err
+	}
+	defer clampCast.Free()
+	clamped, err := b.Maximum(abs, clampCast, s)
+	if err != nil {
+		return nil, err
+	}
+	defer clamped.Free()
+	root, err := b.Sqrt(clamped, s)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Free()
+	signed, err := b.Divide(gate, root, s)
+	if err != nil {
+		return nil, err
+	}
+	defer signed.Free()
+	return b.Sigmoid(signed, s)
 }

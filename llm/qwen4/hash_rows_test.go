@@ -54,7 +54,7 @@ func TestTensorHashMatchesHostHash(t *testing.T) {
 
 	for _, w := range windows {
 		want := host.rows(w[:2], w[2:])
-		tok, err := mlx.NewArrayFromInt64(w, []int{3})
+		tok, err := mlx.NewArrayFromInt64(w, []int{1, 3})
 		if err != nil {
 			t.Fatal(err)
 		}

@@ -99,6 +99,10 @@ type Model struct {
 	mrope              *llm.MRoPE
 	// posDelta shifts decode positions after a prompt containing images.
 	posDelta int
+
+	// cd is the compiled decode closure and its state, nil until
+	// PrepareCompiledDecode runs.
+	cd *compiledDecode
 }
 
 type decoderLayer struct {
