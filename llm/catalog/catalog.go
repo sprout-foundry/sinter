@@ -178,11 +178,13 @@ var ModelCatalog = []CatalogModel{
 		// choice: it out-scores qwen3.6-35b-a3b on quality at about 0.4x
 		// its decode speed (26 vs 61 tok/s on an M1 Max), and it is 1.6x
 		// faster than the dense qwen3.8-27b while beating it on quality
-		// too. Its cost is prefill: every prompt runs the full loop, so
-		// it prefills at ~370 tok/s against 16-43K for the Qwens — a 4K
-		// prompt waits ~11 s for its first token. Listed before qwen3.6
+		// too. Its cost is prefill: every token makes 48 layer visits (24
+		// layers, the 12 core ones run three passes), so it prefills at
+		// ~300 tok/s against 16-43K for the Qwens — a 4K prompt waits
+		// ~13 s for its first token. Listed before qwen3.6
 		// so the 48 GB tie makes it the default there; qwen3.6 is the
-		// speed pick as an eligible alternative.
+		// speed pick as an eligible alternative. Speculation does not
+		// help it: see docs/INKLING-speed.md.
 		Name:            "inkling-2-mini",
 		DownloadBytes:   17 * gb,
 		Blurb:           "High quality; faster than qwen3.8-27b, about half the decode speed of qwen3.6-35b-a3b, slow first token on long prompts",

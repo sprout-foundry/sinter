@@ -1,0 +1,65 @@
+# Inkling 2 Mini — speed findings
+
+Measured on an M1 Max / 64 GB, greedy, MLX backend, checkpoint in
+`~/.sprout-local/models/inkling-2-mini-4bit`.
+
+## Decode
+
+29.4 ms per compiled step (median of 56 steady-state steps), ~34 tok/s.
+Compiled decode is in place (`compiled_decode*.go`).
+
+## Speculation does not pay
+
+From `zz_specprobe_test.go` (`SCRATCH_SPEC=1`), against a 29.4 ms step:
+
+| drafts k | verify cost | tokens/round | plain decode | verdict |
+|---|---|---|---|---|
+| 2 | 2.81x (83 ms) | 1.47 | 43 ms | 1.9x slower |
+| 4 | 3.41x (100 ms) | 1.64 | 48 ms | 2.1x slower |
+| 8 | 5.19x (153 ms) | 1.76 | 52 ms | 2.9x slower |
+
+Verifying k tokens costs far more than one step, because each position routes
+to its own experts and the pass reads several times the expert weights. The
+n-gram drafter also finds no candidate on 69-89% of rounds. Even a perfect
+drafter would need the verify pass to cost under one step.
+
+This is why MTP would not help either, despite the checkpoint shipping
+`mtp.safetensors` (54 tensors, 606 MB bf16, with `_ctx` projections and a
+`fuse_weight`). The head would produce better drafts than the n-gram, but the
+draft quality is not the binding constraint — the verify cost is.
+
+## Prefill is the real cost, and it is structural
+
+~280-300 tok/s on a 2K prompt, on every run (four distinct prompts, 6.6-7.3 s
+each). The catalog's ~370 tok/s figure is the same order.
+
+Compiled prefill would be worse, not better. The compiled multi-row path
+already exists (`compiledVerify` runs the body at rows = k), and its cost
+curve says:
+
+| rows | ms | ms/token |
+|---|---|---|
+| 4 | 100 | 25.1 |
+| 8 | 153 | 19.1 |
+| 16 | 243 | 15.2 |
+
+Eager prefill is ~3.4 ms/token, so compiling the chunk costs 4-7x more. The
+compiled path wins at rows = 1 because per-step dispatch dominates there; at
+512 rows eager already amortises dispatch, and the closure's per-slot
+bookkeeping becomes pure overhead.
+
+The cost is the loop: every token makes 48 layer visits (24 layers, the 12
+core layers run three passes), each with its own KV and conv-state cache. A
+2K prompt is ~96K layer visits.
+
+## What vLLM does differently, and what transfers
+
+vLLM reaches 380 tok/s per user with CUDA graphs, per-pass caches, prefix
+caching and a DSpark speculator. We have the first three in some form. The
+DSpark speculator is not in the MLX export, and on the numbers above it would
+not help on this hardware anyway.
+
+The remaining difference is hardware: vLLM's targets (B200, H100) have far
+more memory bandwidth than an M1 Max, which is what a bandwidth-bound MoE
+prefill is limited by. Nothing in the vLLM implementation suggests a software
+change that closes that gap here.

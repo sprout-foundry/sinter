@@ -70,10 +70,8 @@ Text model and vision tower are implemented and verified against mlx-lm PR #2140
   about 5% slower on either path. Prefill of a 24K-token prompt is about
   45 s. Prompt-lookup speculation does nothing here: the model does not
   implement `ForwardPrefillArgmaxAll`, so every step falls back to a
-  plain decode. The MTP head is the remaining speed work, and on a MoE it
-  is not obviously a win: verifying k draft tokens routes each position
-  to its own experts, so one pass reads several times the expert weights
-  a single-token step reads.
+  plain decode. There is no MTP head to implement: the 4-bit export
+  carries no `mtp` tensors.
 
 Porting bugs this parity work caught, worth re-checking on the next arch:
 
@@ -100,8 +98,8 @@ Chat-template details worth knowing:
   `", "` separators, non-ASCII as written), since the model reads the
   schema verbatim.
 
-Remaining: QSA sparse selection past 2048 (phase 2), MTP (phase 4), video
-inputs (phase 3).
+Remaining: QSA sparse selection past 2048 (phase 2), video inputs
+(phase 3).
 
 ## Phases
 
@@ -131,11 +129,12 @@ and the OpenAI server's native tool path, which now carries a request's
 tool calls and results through as structured messages for every
 architecture whose template declares tools itself.
 
-### Phase 4 — MTP head, vision tower, compiled decode
+### Phase 4 — vision tower, compiled decode
 
 Done: the vision tower (`vision*.go`, exact against a numpy reference) and
 compiled decode (`compiled_*.go`, token-identical to eager over 64 tokens).
-Open: the MTP head.
+MTP is not available: the 4-bit export carries no `mtp` tensors, so there
+is no head to implement.
 
 ### Phase 5 — catalog entry, README
 
