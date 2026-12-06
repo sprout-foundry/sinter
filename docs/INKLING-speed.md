@@ -33,24 +33,26 @@ draft quality is not the binding constraint — the verify cost is.
 ~280-300 tok/s on a 2K prompt, on every run (four distinct prompts, 6.6-7.3 s
 each). The catalog's ~370 tok/s figure is the same order.
 
-Compiled prefill would be worse, not better. The compiled multi-row path
-already exists (`compiledVerify` runs the body at rows = k), and its cost
-curve says:
+Compiling prefill does not help, but not for the reason an earlier version of
+this doc gave. Measured on the same prompt, eager against the compiled
+multi-row path (`PrepareCompiledVerify` + `ForwardVerifyCompiled`):
 
-| rows | ms | ms/token |
+| rows | eager ms/token | compiled ms/token |
 |---|---|---|
-| 4 | 100 | 25.1 |
-| 8 | 153 | 19.1 |
-| 16 | 243 | 15.2 |
+| 16 | 36.5 | **13.2** |
+| 64 | 6.5 | 6.6 |
+| 128 | **3.8** | 5.8 |
+| 512 | **2.9** | 5.3 |
 
-Eager prefill is ~3.4 ms/token, so compiling the chunk costs 4-7x more. The
-compiled path wins at rows = 1 because per-step dispatch dominates there; at
-512 rows eager already amortises dispatch, and the closure's per-slot
-bookkeeping becomes pure overhead.
+The compiled path is nearly 3x faster at 16 rows and they cross over around
+64. Above that eager wins, because a 512-token chunk already amortises
+dispatch and the closure's per-slot bookkeeping becomes overhead. Prefill runs
+512-token chunks, so it is on the eager side of the crossover.
 
-The cost is the loop: every token makes 48 layer visits (24 layers, the 12
-core layers run three passes), each with its own KV and conv-state cache. A
-2K prompt is ~96K layer visits.
+Chunk size is at its sweet spot already: 512 rows costs 2.88 ms/token and
+1024 costs 2.95, so a larger chunk buys nothing. The cost is the loop: every
+token makes 48 layer visits (24 layers, the 12 core layers run three passes),
+each with its own KV and conv-state cache. A 2K prompt is ~96K layer visits.
 
 ## What vLLM does differently, and what transfers
 
