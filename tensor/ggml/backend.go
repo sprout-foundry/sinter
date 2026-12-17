@@ -2728,10 +2728,15 @@ func (g *GGMLBackend) Reshape(a tensor.Array, shape []int, s tensor.Stream) (ten
 			rev[i] = 1
 		}
 	}
-	// DEBUG: log reshape element counts.
+	// The ggml source tensor is always padded to 4 dims (ggml_n_dims
+	// collapses trailing 1s, but the underlying ne[] keeps them). Reshaping
+	// with nd = len(shape) < 4 would make ggml_reshape see a different
+	// element count than the source and trip its nelements assert. Build
+	// the target ne[] at full 4-D rank, padding trailing dims with 1.
+	target := C.ggml_new_tensor(ctx, t._type, 4, (*C.int64_t)(unsafe.Pointer(&rev[0])))
 	debugf("ggml: Reshape srcShape=%v -> target=%v srcNelements=%d targetNelements=%d\n",
 		a.Shape(), shape, int(C.tensor_nelements(t)), product(shape))
-	result := C.ggml_reshape(ctx, t, C.ggml_new_tensor(ctx, t._type, C.int(nd), (*C.int64_t)(unsafe.Pointer(&rev[0]))))
+	result := C.ggml_reshape(ctx, t, target)
 	out, err := g.evalOp(result)
 	if err != nil {
 		return nil, err

@@ -123,12 +123,20 @@ func (g *gatedDeltaNet) loadWeights(sf *llm.SafetensorsFile, name string, b tens
 	// Merge the four input projections into one wide matmul. They all read
 	// the same x, so one kernel replaces four at decode shape. MergeLinears
 	// declines (leaving the four in place) when they cannot share a kernel.
-	if merged, mErr := llm.MergeLinears(b, s, g.inProjQKV, g.inProjZ, g.inProjB, g.inProjA); mErr == nil {
-		g.inProj = merged
-		for _, l := range []*llm.Linear{g.inProjQKV, g.inProjZ, g.inProjB, g.inProjA} {
-			l.Free()
+	// The merged wide matmul is a decode-throughput optimization (+~3%) that
+	// concatenates the four quantized projections and slices the result back
+	// apart. The GGML backend's quantized concat/view path does not preserve
+	// logical shapes correctly (it promotes to 4-D and the slice view then
+	// trips ggml's nbytes assert), so skip the merge there and keep the four
+	// projections separate via the inProjections fallback. MLX keeps the merge.
+	if _, ggmlQuant := b.(llm.GGMLQuantizer); !ggmlQuant {
+		if merged, mErr := llm.MergeLinears(b, s, g.inProjQKV, g.inProjZ, g.inProjB, g.inProjA); mErr == nil {
+			g.inProj = merged
+			for _, l := range []*llm.Linear{g.inProjQKV, g.inProjZ, g.inProjB, g.inProjA} {
+				l.Free()
+			}
+			g.inProjQKV, g.inProjZ, g.inProjB, g.inProjA = nil, nil, nil, nil
 		}
-		g.inProjQKV, g.inProjZ, g.inProjB, g.inProjA = nil, nil, nil, nil
 	}
 
 	// conv1d.weight: [conv_dim, kernel, 1] (sanitized MLX layout, depthwise).
