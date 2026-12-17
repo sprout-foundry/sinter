@@ -126,6 +126,13 @@ type Model struct {
 	// never unlocks removes the hazard entirely.
 	gpuWorkerOnce sync.Once
 	gpuTasks      chan func()
+
+	// remote, when non-nil, means this Model is a thin client over a running
+	// llama.cpp server rather than an in-process safetensors load. Generation
+	// is streamed from the server's HTTP API; the in-process backend, arch,
+	// stream and tokenizer fields above stay nil. Set in NewModel when a
+	// reachable server is detected (Snapdragon X / SINTER_LLM_URL).
+	remote *remoteClient
 }
 
 // runOnGPUThread submits fn to the model's dedicated GPU thread (starting
@@ -227,6 +234,15 @@ func (m *Model) maxPrefixSlots() int {
 // config.json, model.safetensors, and tokenizer.json. The architecture is
 // auto-detected from config.json and the backend is auto-detected.
 func NewModel(modelDir string) (*Model, error) {
+	// On hardware where a llama.cpp server is the fast path (Snapdragon X),
+	// or when SINTER_LLM_URL points at one, delegate inference to that server
+	// instead of loading safetensors in-process. The returned Model is a thin
+	// client: FormatChat/Generate/DecodeToken talk to the server's HTTP API.
+	if rc := detectRemoteClient(); rc != nil {
+		log.Printf("llm: delegating inference to llama.cpp server at %s", rc.baseURL)
+		return rc.newModel(modelDir), nil
+	}
+
 	backend := tensor.DetectBackend()
 	if backend == nil || !backend.Available() {
 		return nil, fmt.Errorf("llm: no GPU backend available")
@@ -566,6 +582,9 @@ func (m *Model) isStopToken(tokenID int) bool {
 // request (28 -> 2.7 tok/s on Qwen3-0.6B) and never recovered. Pinning all
 // inference to one thread keeps exactly one team alive.
 func (m *Model) Generate(ctx context.Context, prompt string, genCfg GenerateConfig, onToken func(tokenID int)) error {
+	if m.remote != nil {
+		return m.remote.remoteGenerate(ctx, prompt, genCfg, onToken)
+	}
 	return m.onInferenceThread(func() error {
 		return m.generate(ctx, prompt, genCfg, onToken)
 	})
@@ -1527,11 +1546,20 @@ func (m *Model) GenerateText(ctx context.Context, prompt string, genCfg Generate
 	if err != nil {
 		return "", err
 	}
+	if m.remote != nil {
+		return m.remote.remoteDecode(tokenIDs), nil
+	}
 	return m.tokenizer.Decode(tokenIDs), nil
 }
 
 // Close releases all GPU resources.
 func (m *Model) Close() error {
+	if m.remote != nil {
+		// The remote Model holds no in-process GPU state; there is nothing to
+		// free and no GPU thread to shut down.
+		m.closed = true
+		return nil
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -1561,6 +1589,9 @@ func (m *Model) Close() error {
 
 // TokenizerEncode exposes the tokenizer for diagnostic purposes.
 func (m *Model) TokenizerEncode(text string) []int {
+	if m.remote != nil {
+		return m.remote.remoteEncode(text)
+	}
 	return m.tokenizer.Encode(text)
 }
 
@@ -1577,12 +1608,18 @@ func EncodeIDs(tokenizerPath, text string) ([]int, error) {
 
 // DecodeTokenIDs converts a token-ID slice back to text (diagnostics).
 func (m *Model) DecodeTokenIDs(ids []int) string {
+	if m.remote != nil {
+		return m.remote.remoteDecode(ids)
+	}
 	return m.tokenizer.Decode(ids)
 }
 
 // FormatChat applies the chat template to a list of messages, producing the
 // raw prompt string fed to the model.
 func (m *Model) FormatChat(messages []ChatMessage) string {
+	if m.remote != nil {
+		return remoteRenderChat(messages)
+	}
 	return m.tokenizer.FormatChat(messages)
 }
 
@@ -1615,6 +1652,12 @@ func (m *Model) FormatChatForModel(messages []ChatMessage) string {
 // This keeps "thinking off" as the universal default: a caller that never
 // asks about thinking gets today's behavior on every model.
 func (m *Model) FormatChatThinking(messages []ChatMessage, enableThinking bool) string {
+	if m.remote != nil {
+		// The remote server applies its own template; sinter renders the
+		// Qwen-style body. Thinking is off by default (closed empty block),
+		// matching the native path's universal default.
+		return remoteRenderChat(messages)
+	}
 	if m.tokenizer == nil {
 		return ""
 	}
@@ -1635,6 +1678,9 @@ func (m *Model) FormatChatThinking(messages []ChatMessage, enableThinking bool) 
 // identify a static prompt prefix (e.g. system message + tool definitions)
 // worth warming with WarmSystemPrefix.
 func (m *Model) FormatChatPrefix(messages []ChatMessage) string {
+	if m.remote != nil {
+		return remoteRenderChatBody(messages)
+	}
 	return m.tokenizer.FormatChatPrefix(messages)
 }
 
@@ -1643,6 +1689,9 @@ func (m *Model) FormatChatPrefix(messages []ChatMessage) string {
 // (Qwen4), a prefix rendered without them never matches the real prompt,
 // so warming it would be wasted work.
 func (m *Model) FormatChatPrefixTools(messages []ChatMessage, tools []ToolSpec) string {
+	if m.remote != nil {
+		return remoteRenderChatBody(messages)
+	}
 	if m.tokenizer != nil && m.tokenizer.isQwen4() {
 		return m.tokenizer.formatQwen4Prefix(messages, tools, true)
 	}
@@ -1663,6 +1712,11 @@ func (m *Model) FormatChatPrefixTools(messages []ChatMessage, tools []ToolSpec) 
 // bother caching or too long for maxPrefixLen, since either way the normal
 // per-conversation caching in Generate still works correctly on its own.
 func (m *Model) WarmSystemPrefix(prompt string) error {
+	if m.remote != nil {
+		// The server's cache_prompt handles KV caching; there is no local KV
+		// slot to warm. No-op (mirrors the native path's short-prefix no-op).
+		return nil
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -1867,6 +1921,9 @@ func inklingToolDeclare(tools []ToolSpec) string {
 }
 
 func (m *Model) DecodeToken(id int) string {
+	if m.remote != nil {
+		return m.remote.remoteDecode([]int{id})
+	}
 	return m.tokenizer.Decode([]int{id})
 }
 
@@ -1902,6 +1959,9 @@ func (m *Model) MTPAvailable() bool {
 // returns sees a consistent value because Generate releases m.mu before
 // returning.
 func (m *Model) LastPromptMs() int64 {
+	if m.remote != nil {
+		return m.remote.LastPromptMsRemote()
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.lastPromptMs
@@ -1923,6 +1983,9 @@ func (m *Model) LastPromptMs() int64 {
 // though DeltaNet layers don't. Worth revisiting the cap itself, not just
 // this comment, given what's been learned.
 func (m *Model) ContextLength() int {
+	if m.remote != nil {
+		return m.remote.ContextLengthRemote(m.cfg.MaxPosition)
+	}
 	const localModelContextCap = 128_000
 	if m.cfg.MaxPosition <= 0 {
 		return localModelContextCap
