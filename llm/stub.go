@@ -79,6 +79,9 @@ func LoadTokenizer(path string) (*Tokenizer, error) { return nil, errUnavailable
 // ModelMemoryGate is a no-op on stub builds (no MLX runtime to gate).
 func ModelMemoryGate(modelDir string) error { return nil }
 
+// RemoteInferenceActive is false on stub builds (no remote path).
+func RemoteInferenceActive() bool { return false }
+
 // ApplyMemoryLimits is a no-op on stub builds.
 func ApplyMemoryLimits() error { return nil }
 

@@ -530,6 +530,21 @@ func RecommendModelForRAM(ramBytes uint64) *CatalogModel {
 // A catalog entry whose dir is missing is skipped so a partial install
 // degrades gracefully to the next candidate instead of failing at load time.
 func SelectModelForRAM(modelsRoot string, ramBytes uint64) (*CatalogModel, error) {
+	// Remote inference (a llama.cpp server doing the work — Snapdragon X /
+	// Adreno): the MLX unified-memory gate and the conservative RAM tiers
+	// are tuned for in-process Metal loading and do not apply. The server
+	// owns its own memory budget, so the largest installed catalog model is
+	// the right default. This is what makes the 35B MoE the default on a
+	// 30GB Snapdragon box instead of the tier logic demoting it to the 9B.
+	if llm.RemoteInferenceActive() {
+		if m := largestInstalledCatalogModel(modelsRoot); m != nil {
+			return m, nil
+		}
+		// Nothing installed that the catalog knows: fall through to the
+		// tier walk (which may still find a non-catalog dir via the
+		// caller's BestInstalledModel fallback).
+	}
+
 	tiered := TieredCatalogForRAM(ramBytes)
 	suggestedIdx := 0
 	for i, tm := range tiered {
@@ -616,6 +631,45 @@ func findTunedVariantForModel(modelsRoot string, m CatalogModel) *CatalogModel {
 		MinRAMSelect:    m.MinRAMSelect,
 		MinRAMSuggested: m.MinRAMSuggested,
 	}
+}
+
+// largestInstalledCatalogModel returns the largest installed model that
+// maps to a catalog entry, for the remote-inference path where the MLX RAM
+// tiers and unified-memory gate do not apply. Installed dirs are matched to
+// catalog entries by param size (35b-a3b, 9b, …); ExplicitOnly entries are
+// skipped (they load only when a person names them). Returns nil when
+// nothing installed matches the catalog, so the caller can fall back to the
+// tier walk.
+func largestInstalledCatalogModel(modelsRoot string) *CatalogModel {
+	installed := ListInstalledModels(modelsRoot) // sorted largest-params first
+	for i := range installed {
+		im := &installed[i]
+		params := im.ParamSize
+		if params == "" {
+			continue
+		}
+		var best *CatalogModel
+		for j := range ModelCatalog {
+			m := &ModelCatalog[j]
+			if m.ExplicitOnly {
+				continue
+			}
+			if extractParamSize(m.Name) != params {
+				continue
+			}
+			// Prefer the largest catalog match; among same-size entries the
+			// first (list order) wins, consistent with tier tie-breaks.
+			if best == nil || paramOrder(extractParamSize(m.Name)) > paramOrder(extractParamSize(best.Name)) {
+				best = m
+			}
+		}
+		if best != nil {
+			out := *best
+			out.Dir = im.Dir // resolve to the installed absolute dir
+			return &out
+		}
+	}
+	return nil
 }
 
 // preferTunedQuant returns true if a is a better quantization than b for

@@ -94,6 +94,24 @@ func remoteServerUp(baseURL string) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
+// RemoteInferenceActive reports whether inference would be delegated to a
+// llama.cpp server rather than run in-process. Catalog selection uses this:
+// when a server does the work, the MLX unified-memory gate and the
+// conservative RAM tiers (tuned for in-process Metal loading) do not apply,
+// so the largest installed model becomes a fine default. It mirrors
+// NewModel's delegation decision but does not start a server as a side
+// effect — it only reports whether one is reachable or this hardware would
+// use one.
+func RemoteInferenceActive() bool {
+	if os.Getenv("SINTER_LLM_URL") != "" {
+		return true
+	}
+	if remoteServerUp(defaultRemoteURL) {
+		return true
+	}
+	return isSnapdragonXHardware()
+}
+
 // isSnapdragonXHardware reports whether we're on the Snapdragon X box
 // (linux/arm64 with an Adreno/Turnip Vulkan device visible to llama.cpp).
 func isSnapdragonXHardware() bool {
