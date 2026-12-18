@@ -350,12 +350,17 @@ func (rc *remoteClient) propsNCTX() int {
 	return p.DefaultGenerationSettings.NCTX
 }
 
-// stopTokenIDs resolves the server's generation-terminator token IDs. The
-// server reports its stop strings (eos_token, bos_token) on /props; each is
-// mapped to a token ID via /tokenize. The result is cached for the client's
-// lifetime. An empty result means "filter nothing" — the native stop:true
-// flag still ends the stream, so a resolution failure degrades to today's
-// behavior rather than breaking generation.
+// stopTokenIDs resolves the server's generation-terminator token ID. The
+// server reports its EOS token on /props; it is mapped to a token ID via
+// /tokenize. The result is cached for the client's lifetime. An empty result
+// means "filter nothing" — the native stop:true flag still ends the stream,
+// so a resolution failure degrades to today's behavior rather than breaking
+// generation.
+//
+// Only the EOS token is filtered. The native path's isStopToken stops on EOS
+// and architecture-specific stop IDs, never on BOS — BOS marks the start of a
+// sequence, not the end. Filtering BOS here would delete legitimate content
+// (this server's bos_token is ",", which normal commas also tokenize to).
 func (rc *remoteClient) stopTokenIDs() []int {
 	rc.stopIDsOnce.Do(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -373,13 +378,11 @@ func (rc *remoteClient) stopTokenIDs() []int {
 		if err := json.NewDecoder(resp.Body).Decode(&p); err != nil {
 			return
 		}
-		for _, s := range []string{p.EOSToken, p.BOSToken} {
-			if s == "" {
-				continue
-			}
-			if id, ok := rc.encodeOne(s); ok {
-				rc.stopIDs = append(rc.stopIDs, id)
-			}
+		if p.EOSToken == "" {
+			return
+		}
+		if id, ok := rc.encodeOne(p.EOSToken); ok {
+			rc.stopIDs = append(rc.stopIDs, id)
 		}
 	})
 	return rc.stopIDs
@@ -541,10 +544,13 @@ func (rc *remoteClient) remoteGenerate(ctx context.Context, prompt string, genCf
 	// Thinking-block boundary tracker for ReasoningFn (see thinkFeed).
 	var thinkSt thinkState
 	thinkSt.inBlock = true // the remote prompt opens the block with an unclosed cue
-	// The SSE stream emits the EOS token as a regular token (stop:false,
-	// empty content); the native path stops on EOS without emitting it.
-	// Filter the server's terminator IDs so onToken only ever sees content
-	// tokens, matching the native contract callers rely on.
+	// The SSE stream emits the EOS token as a regular token (stop:false);
+	// the native path filters EOS unconditionally (shouldFilterToken returns
+	// true for isStopToken before any IgnoreEOS check), so the remote path
+	// must never surface it either. We simply drop any stop ID we see: the
+	// terminator arrives as an empty stop:true chunk, and a held stop ID at
+	// that point was the EOS. No mid-stream stop ID is legitimate content,
+	// because stopSet holds only the EOS token (see stopTokenIDs).
 	stopIDs := rc.stopTokenIDs()
 	stopSet := make(map[int]bool, len(stopIDs))
 	for _, id := range stopIDs {
@@ -570,7 +576,7 @@ func (rc *remoteClient) remoteGenerate(ctx context.Context, prompt string, genCf
 		}
 		for _, id := range chunk.Tokens {
 			if stopSet[id] {
-				continue
+				continue // EOS: never surfaced, matching the native contract
 			}
 			onToken(id)
 		}
