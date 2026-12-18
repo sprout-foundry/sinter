@@ -82,6 +82,15 @@ func ModelMemoryGate(modelDir string) error { return nil }
 // RemoteInferenceActive is false on stub builds (no remote path).
 func RemoteInferenceActive() bool { return false }
 
+// RemoteServerURL is "" on stub builds (no remote path).
+func RemoteServerURL() string { return "" }
+
+// RemoteServedModel is "" on stub builds (no remote path).
+func RemoteServedModel() string { return "" }
+
+// SwapServerModel is unavailable on stub builds (no remote path).
+func SwapServerModel(model string) error { return errUnavailable }
+
 // ApplyMemoryLimits is a no-op on stub builds.
 func ApplyMemoryLimits() error { return nil }
 

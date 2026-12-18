@@ -32,6 +32,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -41,18 +42,31 @@ const defaultRemoteURL = "http://127.0.0.1:8399"
 type remoteClient struct {
 	baseURL string
 	http    *http.Client
+
+	// stopIDs are token IDs the server treats as generation terminators
+	// (its eos/bos stop strings). The SSE stream emits the EOS token as a
+	// regular token with stop:false, so remoteGenerate filters them out to
+	// mirror the native path's contract: stop on EOS, never emit it.
+	// Resolved once from /props + /tokenize and cached.
+	stopIDs     []int
+	stopIDsOnce sync.Once
 }
 
 // detectRemoteClient reports whether inference should be delegated to a
 // llama.cpp server. It returns nil when no server should be used.
 //
 // Resolution order:
+//  0. SINTER_NO_REMOTE set -> never delegate (force in-process). An escape
+//     hatch for tests and for forcing the local backend on a server box.
 //  1. SINTER_LLM_URL set -> always use it (explicit override).
 //  2. A server already answering at SINTER_LLM_URL or the default :8399 ->
 //     use it (the operator started snap-x-llm).
 //  3. Snapdragon X hardware with a reachable snap-x-llm launcher -> start the
 //     server and use it.
 func detectRemoteClient() *remoteClient {
+	if os.Getenv("SINTER_NO_REMOTE") != "" {
+		return nil
+	}
 	if u := os.Getenv("SINTER_LLM_URL"); u != "" {
 		return &remoteClient{baseURL: strings.TrimRight(u, "/"), http: remoteHTTPClient()}
 	}
@@ -94,6 +108,130 @@ func remoteServerUp(baseURL string) bool {
 	return resp.StatusCode == http.StatusOK
 }
 
+// RemoteServedModel reports the model the reachable llama.cpp server is
+// actually serving, or "" when no server answers or it won't say. This is the
+// source of truth for "what will inference run on" when a server is in the
+// loop: the server may be serving a different model than the largest one
+// installed locally, so catalog selection must ask the server rather than
+// guess from the installed dirs. Reads /props (model_path, falling back to
+// model_alias), best-effort with a short timeout.
+func RemoteServedModel() string {
+	u := remoteBaseURL()
+	if !remoteServerUp(u) {
+		return ""
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Get(strings.TrimRight(u, "/") + "/props")
+	if err != nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	var p struct {
+		ModelPath string `json:"model_path"`
+		ModelAlias string `json:"model_alias"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&p); err != nil {
+		return ""
+	}
+	if p.ModelPath != "" {
+		return p.ModelPath
+	}
+	return p.ModelAlias
+}
+
+// remoteBaseURL is the server URL RemoteServedModel and RemoteServerURL
+// probe: SINTER_LLM_URL when set, else the default port.
+func remoteBaseURL() string {
+	if u := os.Getenv("SINTER_LLM_URL"); u != "" {
+		return strings.TrimRight(u, "/")
+	}
+	return defaultRemoteURL
+}
+
+// RemoteServerURL reports the URL of the llama.cpp server remote inference
+// would use ("" when no server is reachable and none would be started).
+// Callers use it to tell "a server owns inference" from "no server".
+func RemoteServerURL() string {
+	if u := os.Getenv("SINTER_LLM_URL"); u != "" {
+		return strings.TrimRight(u, "/")
+	}
+	if remoteServerUp(defaultRemoteURL) {
+		return defaultRemoteURL
+	}
+	return ""
+}
+
+// swapMu serializes SwapServerModel: two concurrent swaps would race on
+// pkill + relaunch and could leave the port unbound.
+var swapMu sync.Mutex
+
+// SwapServerModel stops the llama.cpp server at the remote URL and starts a
+// new one serving model (a path or llm.sh short name) via the snap-x-llm
+// launcher, waiting until it is healthy. It is the model-swap path for
+// machines where a server owns inference: the server loads one model at a
+// time, so switching models means restarting it.
+//
+// The launcher always serves the default port; a SINTER_LLM_URL pointing
+// elsewhere is reported as un-swappable (that server's lifecycle belongs to
+// whoever started it). model is passed to `llm.sh serve`, which resolves
+// short names (lfm3, qwen36, …), plain basenames, and absolute paths alike.
+func SwapServerModel(model string) error {
+	if u := os.Getenv("SINTER_LLM_URL"); u != "" {
+		return fmt.Errorf("SINTER_LLM_URL=%s is set: inference is pinned to that server; restart it with the model you want", u)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	llmSh := filepath.Join(home, "dev/snap-x-llm/llm.sh")
+	if _, err := os.Stat(llmSh); err != nil {
+		return fmt.Errorf("snap-x-llm launcher not found at %s", llmSh)
+	}
+
+	swapMu.Lock()
+	defer swapMu.Unlock()
+
+	if remoteServerUp(defaultRemoteURL) {
+		// Stop the running server. pkill -f matches the full command line;
+		// the pattern names the launcher's exec'd llama-server plus its
+		// port, specific enough to never catch unrelated processes. No
+		// match (already dead) is not an error.
+		stop := exec.Command("pkill", "-f", "llama-server .*--port 8399")
+		_ = stop.Run()
+		// Wait for the port to actually free before relaunching, so the
+		// new server does not fail to bind.
+		for i := 0; i < 30; i++ {
+			if !remoteServerUp(defaultRemoteURL) {
+				break
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+	}
+	return startLlmShServe(llmSh, model)
+}
+
+// startLlmShServe launches `llm.sh serve <model>` detached and waits for the
+// server to become healthy (same budget as startSnapxServer: 180s).
+func startLlmShServe(llmSh, model string) error {
+	log.Printf("llm: starting snap-x-llm server with %s (may take ~30s)...", model)
+	cmd := exec.Command("bash", llmSh, "serve", model)
+	cmd.Stdout = nil
+	cmd.Stderr = nil
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("could not start snap-x-llm serve: %w", err)
+	}
+	go func() { _ = cmd.Wait() }()
+
+	for i := 0; i < 90; i++ {
+		if remoteServerUp(defaultRemoteURL) {
+			log.Printf("llm: server is up serving %s", model)
+			return nil
+		}
+		time.Sleep(2 * time.Second)
+	}
+	return fmt.Errorf("server did not become healthy within 180s after starting with %s", model)
+}
+
 // RemoteInferenceActive reports whether inference would be delegated to a
 // llama.cpp server rather than run in-process. Catalog selection uses this:
 // when a server does the work, the MLX unified-memory gate and the
@@ -103,6 +241,9 @@ func remoteServerUp(baseURL string) bool {
 // effect — it only reports whether one is reachable or this hardware would
 // use one.
 func RemoteInferenceActive() bool {
+	if os.Getenv("SINTER_NO_REMOTE") != "" {
+		return false
+	}
 	if os.Getenv("SINTER_LLM_URL") != "" {
 		return true
 	}
@@ -186,6 +327,8 @@ type propsResponse struct {
 	DefaultGenerationSettings struct {
 		NCTX int `json:"n_ctx"`
 	} `json:"default_generation_settings"`
+	EOSToken string `json:"eos_token"`
+	BOSToken string `json:"bos_token"`
 }
 
 func (rc *remoteClient) propsNCTX() int {
@@ -205,6 +348,68 @@ func (rc *remoteClient) propsNCTX() int {
 		return 0
 	}
 	return p.DefaultGenerationSettings.NCTX
+}
+
+// stopTokenIDs resolves the server's generation-terminator token IDs. The
+// server reports its stop strings (eos_token, bos_token) on /props; each is
+// mapped to a token ID via /tokenize. The result is cached for the client's
+// lifetime. An empty result means "filter nothing" — the native stop:true
+// flag still ends the stream, so a resolution failure degrades to today's
+// behavior rather than breaking generation.
+func (rc *remoteClient) stopTokenIDs() []int {
+	rc.stopIDsOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, rc.baseURL+"/props", nil)
+		if err != nil {
+			return
+		}
+		resp, err := rc.http.Do(req)
+		if err != nil {
+			return
+		}
+		defer resp.Body.Close()
+		var p propsResponse
+		if err := json.NewDecoder(resp.Body).Decode(&p); err != nil {
+			return
+		}
+		for _, s := range []string{p.EOSToken, p.BOSToken} {
+			if s == "" {
+				continue
+			}
+			if id, ok := rc.encodeOne(s); ok {
+				rc.stopIDs = append(rc.stopIDs, id)
+			}
+		}
+	})
+	return rc.stopIDs
+}
+
+// encodeOne tokenizes a single string and returns its sole token ID, or
+// ok=false when the server is unreachable or the string is not a single token
+// (stop strings always are; anything else is not a safe terminator to filter).
+func (rc *remoteClient) encodeOne(s string) (int, bool) {
+	body, _ := json.Marshal(tokenizeRequest{Content: s})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, rc.baseURL+"/tokenize", bytes.NewReader(body))
+	if err != nil {
+		return 0, false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := rc.http.Do(req)
+	if err != nil {
+		return 0, false
+	}
+	defer resp.Body.Close()
+	var tr tokenizeResponse
+	if err := json.NewDecoder(resp.Body).Decode(&tr); err != nil {
+		return 0, false
+	}
+	if len(tr.Tokens) != 1 {
+		return 0, false
+	}
+	return tr.Tokens[0], true
 }
 
 // ---------------------------------------------------------------------------
@@ -228,6 +433,56 @@ type completionChunk struct {
 	Content string `json:"content"`
 	Tokens  []int  `json:"tokens"`
 	Stop    bool   `json:"stop"`
+}
+
+// thinkState tracks the <think>…</think> block boundary across the SSE
+// text chunks of one remote generation. The remote prompt opens the block
+// with an unclosed "<think>" cue, so generation starts inside the trace;
+// the model emits "</think>" when it is done reasoning. inBlock starts
+// true for that reason. hold keeps back a marker-sized tail so a marker
+// split across chunks is still detected.
+type thinkState struct {
+	inBlock bool
+	hold    string
+}
+
+// thinkFeed routes one SSE content chunk to the reasoning callback: text
+// inside the thinking block goes to onReasoning, the answer text after
+// </think> is dropped here (the token stream still carries every token;
+// callers filter the display themselves). hold back a marker-sized tail
+// so markers split across chunks are still seen.
+func thinkFeed(onReasoning func(string), content string, st *thinkState) {
+	st.hold += content
+	for {
+		if st.inBlock {
+			i := strings.Index(st.hold, "</think>")
+			if i >= 0 {
+				if i > 0 {
+					onReasoning(st.hold[:i])
+				}
+				st.hold = st.hold[i+len("</think>"):]
+				st.inBlock = false
+				continue
+			}
+			// No close yet: stream everything except a marker-sized tail.
+			if len(st.hold) > len("</think>") {
+				safe := len(st.hold) - len("</think>")
+				onReasoning(st.hold[:safe])
+				st.hold = st.hold[safe:]
+			}
+			return
+		}
+		// After the trace: an answer re-opening a block (rare) or plain
+		// answer text — nothing to surface, but keep scanning for a
+		// re-opened block so a second trace is not mislabeled as answer.
+		if i := strings.Index(st.hold, "<think>"); i >= 0 {
+			st.hold = st.hold[i+len("<think>"):]
+			st.inBlock = true
+			continue
+		}
+		st.hold = ""
+		return
+	}
 }
 
 // remoteGenerate streams a completion for prompt, calling onToken for each
@@ -283,6 +538,18 @@ func (rc *remoteClient) remoteGenerate(ctx context.Context, prompt string, genCf
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	prefillStart := time.Now()
 	var firstToken = true
+	// Thinking-block boundary tracker for ReasoningFn (see thinkFeed).
+	var thinkSt thinkState
+	thinkSt.inBlock = true // the remote prompt opens the block with an unclosed cue
+	// The SSE stream emits the EOS token as a regular token (stop:false,
+	// empty content); the native path stops on EOS without emitting it.
+	// Filter the server's terminator IDs so onToken only ever sees content
+	// tokens, matching the native contract callers rely on.
+	stopIDs := rc.stopTokenIDs()
+	stopSet := make(map[int]bool, len(stopIDs))
+	for _, id := range stopIDs {
+		stopSet[id] = true
+	}
 
 	for scanner.Scan() {
 		line := scanner.Text()
@@ -302,7 +569,18 @@ func (rc *remoteClient) remoteGenerate(ctx context.Context, prompt string, genCf
 			firstToken = false
 		}
 		for _, id := range chunk.Tokens {
+			if stopSet[id] {
+				continue
+			}
 			onToken(id)
+		}
+		// Surface the thinking trace to ReasoningFn. The remote path has no
+		// tokenizer, so the block boundary is tracked on the server's text
+		// chunks (chunk.Content) rather than token IDs. chunk.Content is the
+		// concatenation of this chunk's token contents, so the boundary stays
+		// aligned with the token stream onToken receives.
+		if genCfg.ReasoningFn != nil && chunk.Content != "" {
+			thinkFeed(genCfg.ReasoningFn, chunk.Content, &thinkSt)
 		}
 		if chunk.Stop {
 			break
@@ -310,6 +588,9 @@ func (rc *remoteClient) remoteGenerate(ctx context.Context, prompt string, genCf
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+	}
+	if genCfg.ReasoningFn != nil {
+		genCfg.ReasoningFn("") // end-of-generation marker (mirrors native path)
 	}
 	if err := scanner.Err(); err != nil && ctx.Err() == nil {
 		return fmt.Errorf("llm: remote completion stream: %w", err)
@@ -413,9 +694,14 @@ func remoteRenderChatBody(messages []ChatMessage) string {
 		sb.WriteString(msg.Role)
 		sb.WriteString("\n")
 		if msg.Role == "assistant" {
-			// Close the thinking block so the model answers directly rather
-			// than opening a <think> the raw /completion endpoint won't cue.
-			sb.WriteString("<think>\n\n</think>\n\n")
+			// Past assistant turns carry an empty think block, matching the
+			// native path's template (formatLFM3Body/formatQwen4Body use the
+			// compact "<think></think>" form). A newline-laden empty block
+			// ("<think>\n\n</think>\n\n") taught the model to emit a stray
+			// leading "</think>" at the start of later generations in a
+			// multi-generation tool turn, desyncing the caller's trace/answer
+			// split and leaking reasoning into the answer.
+			sb.WriteString("<think></think>")
 		}
 		sb.WriteString(msg.Content)
 		sb.WriteString("<|im_end|>\n")
@@ -423,12 +709,14 @@ func remoteRenderChatBody(messages []ChatMessage) string {
 	return sb.String()
 }
 
-// remoteRenderChat renders the full prompt: the chat body plus the same
-// generation cue the native Qwen path appends — a closed, empty <think>
-// block, which tells the model to answer directly instead of opening a
-// reasoning trace.
+// remoteRenderChat renders the full prompt: the chat body plus the
+// generation cue that opens a thinking block. Thinking is on by default:
+// the model reasons before answering (verified: raw /completion emits the
+// trace, then </think>, then the answer). Callers that need the answer
+// only must strip the <think>…</think> block (sprout-local does this in
+// its hygiene pass and delta filter).
 func remoteRenderChat(messages []ChatMessage) string {
-	return remoteRenderChatBody(messages) + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+	return remoteRenderChatBody(messages) + "<|im_start|>assistant\n<think>\n"
 }
 
 // LastPromptMsRemote is the remote implementation of LastPromptMs.

@@ -9,6 +9,21 @@ import (
 
 const testGB = 1024 * 1024 * 1024
 
+// TestMain makes the selection tests hermetic against a live llama.cpp
+// server. SelectModelForRAM's remote-inference branch asks the server what
+// it is serving (llm.RemoteServedModel) before falling back to the
+// installed-model scan these tests install into a temp dir. On a machine
+// with a server running on the default port, that query would return the
+// served model and short-circuit the scan. Pointing SINTER_LLM_URL at a
+// dead port makes RemoteServedModel return "" (no server there) while
+// RemoteInferenceActive stays true (it still probes the default port), so
+// the tests exercise the remote branch + installed-scan fallthrough
+// deterministically regardless of machine state.
+func TestMain(m *testing.M) {
+	os.Setenv("SINTER_LLM_URL", "http://127.0.0.1:1")
+	os.Exit(m.Run())
+}
+
 // TestSelectModelForRAM checks auto-selection picks the largest installed,
 // fitting SUGGESTED model — never a risky stretch pick. Stretch models are
 // only reachable via explicit user selection (SelectableForRAM), not
@@ -380,5 +395,31 @@ func TestQwen4InCatalog(t *testing.T) {
 	}
 	if got, err := SelectModelForRAM(root, 64*testGB); err == nil {
 		t.Fatalf("picked %s; an explicit-only model must not load unasked", got.Name)
+	}
+}
+
+// TestServedModelCatalogModel pins the remote-server model->catalog mapping
+// used to label what inference actually runs on. The matching is by
+// case-insensitive substring of the served path, so several entries share a
+// prefix ("qwen3.5-4b" vs "qwen3.5-9b"); the matcher must prefer the longest
+// (most specific) candidate rather than the first in catalog order.
+func TestServedModelCatalogModel(t *testing.T) {
+	cases := []struct{ served, want string }{
+		{"/home/u/dev/models/Qwen3.5-4B-Q4_K_M.gguf", "qwen3.5-4b"},
+		{"/home/u/dev/models/Qwen3.5-9B-Q4_K_M.gguf", "qwen3.5-9b"},
+		{"/home/u/dev/models/LFM3-VL-2B-Q8_0.gguf", "lfm3-vl-2b"},
+		{"/home/u/dev/models/qwen3.6-35b-a3b-4bit/Qwen3.6-35B-A3B.gguf", "qwen3.6-35b-a3b"},
+		{"", ""},
+		{"/nonexistent/unknown-model.gguf", ""},
+	}
+	for _, tc := range cases {
+		got := servedModelCatalogModel(tc.served)
+		var name string
+		if got != nil {
+			name = got.Name
+		}
+		if name != tc.want {
+			t.Errorf("servedModelCatalogModel(%q) = %q, want %q", tc.served, name, tc.want)
+		}
 	}
 }

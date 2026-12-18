@@ -537,6 +537,16 @@ func SelectModelForRAM(modelsRoot string, ramBytes uint64) (*CatalogModel, error
 	// the right default. This is what makes the 35B MoE the default on a
 	// 30GB Snapdragon box instead of the tier logic demoting it to the 9B.
 	if llm.RemoteInferenceActive() {
+		// The server is the source of truth for what inference runs on — it
+		// may be serving a different model than the largest one installed
+		// locally. Ask it first so the label matches reality; fall back to
+		// the installed-model scan only when the served model isn't in the
+		// catalog (or the server won't say).
+		if served := llm.RemoteServedModel(); served != "" {
+			if m := servedModelCatalogModel(served); m != nil {
+				return m, nil
+			}
+		}
 		if m := largestInstalledCatalogModel(modelsRoot); m != nil {
 			return m, nil
 		}
@@ -631,6 +641,53 @@ func findTunedVariantForModel(modelsRoot string, m CatalogModel) *CatalogModel {
 		MinRAMSelect:    m.MinRAMSelect,
 		MinRAMSuggested: m.MinRAMSuggested,
 	}
+}
+
+// servedModelCatalogModel maps a model path/name reported by a remote
+// llama.cpp server (via llm.RemoteServedModel) to the catalog entry whose
+// model it is, so the label sprout-local shows matches what inference
+// actually runs on. Matching is by canonical name or HF repo appearing in
+// the served path (case-insensitive); the GGUF/MLX filename usually contains
+// the model name (e.g. ".../LFM3-VL-2B-Q4_K_M.gguf" -> lfm3-vl-2b). Returns
+// nil when the served model isn't in the catalog, so the caller can fall
+// back to the installed-model scan.
+func servedModelCatalogModel(served string) *CatalogModel {
+	if served == "" {
+		return nil
+	}
+	needle := strings.ToLower(filepath.Base(served))
+	if needle == "" {
+		needle = strings.ToLower(served)
+	}
+	// Prefer the longest (most specific) candidate that matches: several
+	// entries share a prefix ("qwen3.5-4b" vs "qwen3.5-9b", tuned Dir vs
+	// base Name), so first-match in catalog order can pick the wrong model.
+	best := (*CatalogModel)(nil)
+	bestLen := 0
+	for j := range ModelCatalog {
+		m := &ModelCatalog[j]
+		if m.ExplicitOnly {
+			continue
+		}
+		cands := []string{m.Name, m.Dir}
+		if m.HFRepo != "" {
+			parts := strings.Split(m.HFRepo, "/")
+			cands = append(cands, parts[len(parts)-1])
+		}
+		for _, cand := range cands {
+			lc := strings.ToLower(cand)
+			if lc == "" || !strings.Contains(needle, lc) {
+				continue
+			}
+			if len(lc) > bestLen {
+				bestLen = len(lc)
+				out := *m
+				best = &out
+			}
+			break // one matching candidate per entry is enough
+		}
+	}
+	return best
 }
 
 // largestInstalledCatalogModel returns the largest installed model that
