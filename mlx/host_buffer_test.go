@@ -3,6 +3,7 @@
 package mlx
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math"
 	"os"
@@ -91,5 +92,34 @@ func TestNewArrayFromFileNotInheritedByChildren(t *testing.T) {
 	}
 	if inherited {
 		t.Fatal("weight mapping is inherited by child processes")
+	}
+}
+
+func TestReadAtParallelSpansChunks(t *testing.T) {
+	const off = 7
+	n := 3*readChunk + 123
+	data := make([]byte, off+n)
+	for i := range data {
+		data[i] = byte(i * 31)
+	}
+	path := filepath.Join(t.TempDir(), "w.bin")
+	if err := os.WriteFile(path, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { f.Close() })
+
+	buf := make([]byte, n)
+	if err := readAtParallel(f, buf, off); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf, data[off:]) {
+		t.Fatal("bytes differ from the file")
+	}
+	if err := readAtParallel(f, make([]byte, n+1), off); err == nil {
+		t.Fatal("read past the end succeeded")
 	}
 }
