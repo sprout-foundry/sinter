@@ -1630,7 +1630,7 @@ func (m *Model) DecodeTokenIDs(ids []int) string {
 // raw prompt string fed to the model.
 func (m *Model) FormatChat(messages []ChatMessage) string {
 	if m.remote != nil {
-		return remoteRenderChat(messages, false)
+		return m.remote.renderChat(messages, true, false)
 	}
 	return m.tokenizer.FormatChat(messages)
 }
@@ -1649,7 +1649,7 @@ func (m *Model) Tokenizer() *Tokenizer { return m.tokenizer }
 // don't have a model instance yet can use Tokenizer.FormatChat.
 func (m *Model) FormatChatForModel(messages []ChatMessage) string {
 	if m.remote != nil {
-		return remoteRenderChat(messages, false)
+		return m.remote.renderChat(messages, true, false)
 	}
 	if m.tokenizer != nil && m.tokenizer.isMiniCPM5() {
 		return m.tokenizer.formatMiniCPM5Chat(messages)
@@ -1668,7 +1668,7 @@ func (m *Model) FormatChatForModel(messages []ChatMessage) string {
 // asks about thinking gets today's behavior on every model.
 func (m *Model) FormatChatThinking(messages []ChatMessage, enableThinking bool) string {
 	if m.remote != nil {
-		return remoteRenderChat(messages, enableThinking)
+		return m.remote.renderChat(messages, true, enableThinking)
 	}
 	if m.tokenizer == nil {
 		return ""
@@ -1691,7 +1691,7 @@ func (m *Model) FormatChatThinking(messages []ChatMessage, enableThinking bool) 
 // worth warming with WarmSystemPrefix.
 func (m *Model) FormatChatPrefix(messages []ChatMessage) string {
 	if m.remote != nil {
-		return remoteRenderChatBody(messages)
+		return m.remote.renderChat(messages, false, false)
 	}
 	return m.tokenizer.FormatChatPrefix(messages)
 }
@@ -1702,7 +1702,7 @@ func (m *Model) FormatChatPrefix(messages []ChatMessage) string {
 // so warming it would be wasted work.
 func (m *Model) FormatChatPrefixTools(messages []ChatMessage, tools []ToolSpec) string {
 	if m.remote != nil {
-		return remoteRenderChatBody(messages)
+		return m.remote.renderChat(messages, false, false)
 	}
 	if m.tokenizer != nil && m.tokenizer.isQwen4() {
 		return m.tokenizer.formatQwen4Prefix(messages, tools, true)
@@ -1977,6 +1977,25 @@ func (m *Model) LastPromptMs() int64 {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.lastPromptMs
+}
+
+// GenerationStats describes the most recent Generate call's prompt work.
+type GenerationStats struct {
+	PromptTokens    int // prompt tokens processed (not served from cache)
+	CachedTokens    int // prompt tokens reused from the KV cache
+	PromptMs        int64
+	GeneratedTokens int
+	DecodeMs        int64
+}
+
+// LastGenerationStats returns the most recent Generate call's stats as the
+// llama.cpp server reported them. ok is false on the in-process path,
+// which reports prefill time only, through LastPromptMs.
+func (m *Model) LastGenerationStats() (stats GenerationStats, ok bool) {
+	if m.remote == nil {
+		return GenerationStats{}, false
+	}
+	return m.remote.generationStats(), true
 }
 
 // ContextLength returns the effective context window the model can handle.

@@ -58,6 +58,16 @@ func (m *Model) FormatChatTools(messages []ChatMessage, tools []ToolSpec) (strin
 
 func (m *Model) ThinkingBudgetExhausted() bool { return false }
 
+type GenerationStats struct {
+	PromptTokens    int
+	CachedTokens    int
+	PromptMs        int64
+	GeneratedTokens int
+	DecodeMs        int64
+}
+
+func (m *Model) LastGenerationStats() (GenerationStats, bool) { return GenerationStats{}, false }
+
 func NewModel(modelDir string) (*Model, error) { return nil, errUnavailable }
 func NewModelWithBackend(modelDir string, backend tensor.Backend) (*Model, error) {
 	return nil, errUnavailable

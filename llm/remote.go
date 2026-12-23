@@ -15,6 +15,8 @@ package llm
 //                             onToken(tokenID) contract is honored exactly.
 //   - POST /tokenize          text -> token ids (TokenizerEncode / metrics).
 //   - POST /detokenize        token ids -> text (DecodeToken).
+//   - POST /apply-template    messages -> prompt, with the model's own chat
+//                             template (FormatChat and friends).
 //   - GET  /props             n_ctx for ContextLength.
 
 import (
@@ -22,6 +24,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -33,6 +36,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -55,6 +59,14 @@ type remoteClient struct {
 	// streaming caller decoding every token pays one round trip per
 	// distinct token instead of one per generated token.
 	tokenText sync.Map
+
+	// noServerTemplate is set once the server reports it has no
+	// /apply-template, so later renders skip straight to the built-in
+	// format.
+	noServerTemplate atomic.Bool
+
+	statsMu   sync.Mutex
+	lastStats GenerationStats
 }
 
 // detectRemoteClient reports whether inference should be delegated to a
@@ -440,9 +452,18 @@ type completionRequest struct {
 }
 
 type completionChunk struct {
-	Content string `json:"content"`
-	Tokens  []int  `json:"tokens"`
-	Stop    bool   `json:"stop"`
+	Content string             `json:"content"`
+	Tokens  []int              `json:"tokens"`
+	Stop    bool               `json:"stop"`
+	Timings *completionTimings `json:"timings"`
+}
+
+type completionTimings struct {
+	CacheN      int     `json:"cache_n"`
+	PromptN     int     `json:"prompt_n"`
+	PromptMs    float64 `json:"prompt_ms"`
+	PredictedN  int     `json:"predicted_n"`
+	PredictedMs float64 `json:"predicted_ms"`
 }
 
 // thinkState tracks the <think>…</think> block boundary across the SSE
@@ -580,8 +601,21 @@ func (rc *remoteClient) remoteGenerate(ctx context.Context, prompt string, genCf
 			continue
 		}
 		if firstToken {
-			rc.setLastPromptMs(time.Since(prefillStart))
+			rc.statsMu.Lock()
+			rc.lastStats = GenerationStats{PromptMs: time.Since(prefillStart).Milliseconds()}
+			rc.statsMu.Unlock()
 			firstToken = false
+		}
+		if t := chunk.Timings; t != nil && chunk.Stop {
+			rc.statsMu.Lock()
+			rc.lastStats = GenerationStats{
+				PromptTokens:    t.PromptN,
+				CachedTokens:    t.CacheN,
+				PromptMs:        int64(t.PromptMs),
+				GeneratedTokens: t.PredictedN,
+				DecodeMs:        int64(t.PredictedMs),
+			}
+			rc.statsMu.Unlock()
 		}
 		for _, id := range chunk.Tokens {
 			if stopSet[id] {
@@ -613,14 +647,11 @@ func (rc *remoteClient) remoteGenerate(ctx context.Context, prompt string, genCf
 	return nil
 }
 
-func (rc *remoteClient) setLastPromptMs(d time.Duration) {
-	// Stored on the Model via a package-level hook to avoid a data race with
-	// LastPromptMs; the remote path is single-conversation in practice.
-	remoteLastPromptMs = d.Milliseconds()
+func (rc *remoteClient) generationStats() GenerationStats {
+	rc.statsMu.Lock()
+	defer rc.statsMu.Unlock()
+	return rc.lastStats
 }
-
-// remoteLastPromptMs mirrors Model.lastPromptMs for the remote path.
-var remoteLastPromptMs int64
 
 // ---------------------------------------------------------------------------
 // Tokenizer bridge: the server owns the tokenizer; sinter proxies it.
@@ -717,55 +748,119 @@ func (rc *remoteClient) detokenize(ids []int) (string, error) {
 // ---------------------------------------------------------------------------
 // Chat rendering for the remote path.
 //
-// The remote Model has no local tokenizer, so FormatChat/FormatChatPrefix
-// render messages to a prompt string here. sprout-local feeds this string to
-// the server's raw /completion endpoint, which continues it. The rendering
-// follows the Qwen chat format (the target model's family) so the server's
-// continuation matches what it was trained on.
+// The remote Model has no local tokenizer. The server renders prompts with
+// the loaded model's own chat template via /apply-template; sinter then
+// feeds the result to the raw /completion endpoint. A server without that
+// endpoint gets sinter's built-in Qwen rendering instead.
 // ---------------------------------------------------------------------------
 
-// remoteRenderChatBody renders the message history into the Qwen chat body,
-// WITHOUT the trailing "generate now" cue. This is the true static prefix of
-// the prompt, matching the native path's FormatChatPrefix contract (callers
-// rely on FormatChatPrefix being a prefix of FormatChat).
-func remoteRenderChatBody(messages []ChatMessage) string {
+type applyTemplateMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type applyTemplateRequest struct {
+	Messages            []applyTemplateMessage `json:"messages"`
+	AddGenerationPrompt bool                   `json:"add_generation_prompt"`
+	ChatTemplateKwargs  map[string]any         `json:"chat_template_kwargs"`
+}
+
+// renderChat renders messages for a raw completion. addGenerationPrompt
+// appends the assistant cue; without it the result is the history alone,
+// a prefix of the rendering with it.
+func (rc *remoteClient) renderChat(messages []ChatMessage, addGenerationPrompt, enableThinking bool) string {
+	if !rc.noServerTemplate.Load() {
+		prompt, err := rc.applyTemplate(messages, addGenerationPrompt, enableThinking)
+		if err == nil {
+			return prompt
+		}
+		if errors.Is(err, errNoServerTemplate) {
+			rc.noServerTemplate.Store(true)
+			log.Printf("llm: server has no /apply-template; using sinter's built-in Qwen chat format")
+		}
+	}
+	return remoteRenderChatBuiltin(messages, addGenerationPrompt, enableThinking)
+}
+
+var errNoServerTemplate = errors.New("llm: server has no /apply-template endpoint")
+
+func (rc *remoteClient) applyTemplate(messages []ChatMessage, addGenerationPrompt, enableThinking bool) (string, error) {
+	req := applyTemplateRequest{
+		Messages:            make([]applyTemplateMessage, len(messages)),
+		AddGenerationPrompt: addGenerationPrompt,
+		ChatTemplateKwargs:  map[string]any{"enable_thinking": enableThinking},
+	}
+	for i, m := range messages {
+		req.Messages[i] = applyTemplateMessage{Role: m.Role, Content: m.Content}
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, rc.baseURL+"/apply-template", bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	resp, err := rc.http.Do(httpReq)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	switch {
+	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusNotImplemented:
+		return "", errNoServerTemplate
+	case resp.StatusCode != http.StatusOK:
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return "", fmt.Errorf("llm: remote apply-template: status %d: %s", resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	var out struct {
+		Prompt *string `json:"prompt"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+		return "", err
+	}
+	if out.Prompt == nil {
+		return "", errNoServerTemplate
+	}
+	return *out.Prompt, nil
+}
+
+const remoteThinkOpenCue = "<|im_start|>assistant\n<think>\n"
+
+// remoteRenderChatBuiltin is the Qwen chat format for servers that cannot
+// render their own template. With thinking off it is the native Qwen
+// rendering, which matches the reference template: history turns and the
+// cue share the closed "<think>\n\n</think>\n\n" block, so a reply
+// re-renders exactly as it was generated. With thinking on, history turns
+// carry the compact "<think></think>" instead: after the newline form, the
+// model tended to emit a stray leading "</think>" in later generations of
+// a multi-step tool turn.
+func remoteRenderChatBuiltin(messages []ChatMessage, addGenerationPrompt, enableThinking bool) string {
+	if !enableThinking {
+		qwen := &Tokenizer{}
+		if addGenerationPrompt {
+			return qwen.FormatChat(messages)
+		}
+		return qwen.FormatChatPrefix(messages)
+	}
 	var sb strings.Builder
 	for _, msg := range messages {
 		sb.WriteString("<|im_start|>")
 		sb.WriteString(msg.Role)
 		sb.WriteString("\n")
 		if msg.Role == "assistant" {
-			// Past assistant turns carry an empty think block, matching the
-			// native path's template (formatLFM3Body/formatQwen4Body use the
-			// compact "<think></think>" form). A newline-laden empty block
-			// ("<think>\n\n</think>\n\n") taught the model to emit a stray
-			// leading "</think>" at the start of later generations in a
-			// multi-generation tool turn, desyncing the caller's trace/answer
-			// split and leaking reasoning into the answer.
 			sb.WriteString("<think></think>")
 		}
 		sb.WriteString(msg.Content)
 		sb.WriteString("<|im_end|>\n")
 	}
-	return sb.String()
-}
-
-const (
-	remoteThinkOpenCue   = "<|im_start|>assistant\n<think>\n"
-	remoteThinkClosedCue = "<|im_start|>assistant\n<think>\n\n</think>\n\n"
-)
-
-// remoteRenderChat renders the full prompt: the chat body plus the
-// generation cue. With thinking off (the default, matching the native
-// FormatChat) the cue is the closed empty block and the model answers
-// directly; with it on, the cue opens a block the model closes itself.
-// The server's --reasoning flag cannot do this for sinter: it applies
-// only to the chat endpoints, and sinter uses the raw /completion.
-func remoteRenderChat(messages []ChatMessage, enableThinking bool) string {
-	if enableThinking {
-		return remoteRenderChatBody(messages) + remoteThinkOpenCue
+	if addGenerationPrompt {
+		sb.WriteString(remoteThinkOpenCue)
 	}
-	return remoteRenderChatBody(messages) + remoteThinkClosedCue
+	return sb.String()
 }
 
 // promptOpensThink reports whether prompt ends inside an open thinking
@@ -775,7 +870,7 @@ func promptOpensThink(prompt string) bool {
 }
 
 // LastPromptMsRemote is the remote implementation of LastPromptMs.
-func (rc *remoteClient) LastPromptMsRemote() int64 { return remoteLastPromptMs }
+func (rc *remoteClient) LastPromptMsRemote() int64 { return rc.generationStats().PromptMs }
 
 // ContextLengthRemote is the remote implementation of ContextLength.
 func (rc *remoteClient) ContextLengthRemote(maxPosition int) int {
