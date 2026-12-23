@@ -189,6 +189,11 @@ type prefixSlot struct {
 	// place the one token it re-prefills after a cache hit, because that
 	// position depends on the images, not just the token count.
 	posDelta int
+
+	// partner links a prompt slot and the generated slot stored after its
+	// decode (see storeGeneratedSlot). The next request matches at most one
+	// of them, and the other is dropped then.
+	partner *prefixSlot
 }
 
 // minPrefixReuse is the smallest shared token prefix worth reusing.
@@ -828,6 +833,7 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 			}
 		}
 	}
+	slotIdx = m.settlePartner(slotIdx)
 	if os.Getenv("SINTER_LOCAL_DEBUG") == "1" {
 		log.Printf("llm: prefix cache: shared=%d slots=%d matchedSlot=%d newPromptLen=%d images=%d",
 			shared, len(m.prefixSlots), slotIdx, len(tokenIDs), len(parts))
@@ -989,8 +995,10 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 	// hash for the match to be safe, and the slot now carries the last
 	// position's hidden state, so a repeated prompt skips the prefill
 	// entirely instead of re-running it for no gain.
+	var promptSlot *prefixSlot
 	if hold > 0 && skippedPrefill {
 		// The restored slot already is this prefix; keep it as is.
+		promptSlot = m.prefixSlots[slotIdx]
 	} else if len(tokenIDs) <= m.maxPrefixLenTokens() {
 		snap, snapErr := cache.SnapshotForSlot()
 		if snapErr != nil {
@@ -998,6 +1006,7 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 		}
 		logGenMem("after-SnapshotPrefix")
 		newIdx := m.storePrefixSlot(m.storeIndexFor(slotIdx), append([]int(nil), tokenIDs...), imageKey, m.posDelta, snap)
+		promptSlot = m.prefixSlots[newIdx]
 		logGenMem("after-storePrefixSlot")
 		// Only the conversation that just generated needs to stay
 		// GPU-resident; every other remembered conversation gets spilled to
@@ -1567,6 +1576,9 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 		}
 	}
 
+	if !imagePrompt {
+		m.storeGeneratedSlot(promptSlot, cache, tokenIDs, generated)
+	}
 	return nil
 }
 
@@ -2273,8 +2285,12 @@ func (m *Model) releaseSlotStorage(slot *prefixSlot) {
 // entirely (releaseSlotStorage via the next store/evict) rather than risk
 // leaving it stranded in an inconsistent state.
 func (m *Model) spillIdleSlots(keepIdx int) {
+	var keepPartner *prefixSlot
+	if keepIdx >= 0 {
+		keepPartner = m.prefixSlots[keepIdx].partner
+	}
 	for i, slot := range m.prefixSlots {
-		if i == keepIdx || slot.cache == nil {
+		if i == keepIdx || slot == keepPartner || slot.cache == nil {
 			continue
 		}
 		path, err := m.newSpillPath()

@@ -306,6 +306,18 @@ func (c *KVCache) CachedLen() int {
 	return l.offset + l.stored()
 }
 
+// SeqLen returns the absolute length of the sequence the attention layers
+// hold, or 0 when none has K/V yet. Unlike CachedLen it skips layers that
+// carry only recurrent state, which come first in hybrid models.
+func (c *KVCache) SeqLen() int {
+	for _, l := range c.layers {
+		if l != nil && l.K != nil {
+			return l.offset + l.stored()
+		}
+	}
+	return 0
+}
+
 // stored returns how many positions a layer's K/V hold.
 func (l *KVCacheLayer) stored() int {
 	if l.capacity > 0 {
