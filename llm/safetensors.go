@@ -41,6 +41,14 @@ type SafetensorsFile struct {
 	// allocation.
 	mmapData []byte
 
+	// file and dataStart serve tensor reads: Get preads each tensor into
+	// readBuf instead of faulting it in through the mapping, which on macOS
+	// costs a page fault per 16KB page and ran ~10x slower than a read even
+	// with the whole file in the page cache.
+	file      *os.File
+	dataStart int64
+	readBuf   []byte
+
 	// meta is the file's __metadata__ map (nil when absent). Populated by the
 	// single-file reader; sharded readers leave it nil (each shard has its own
 	// header, consulted lazily). LoRA adapter scale/alpha are carried here.
@@ -69,7 +77,12 @@ func (sf *SafetensorsFile) Release() {
 		_ = unix.Munmap(sf.mmapData)
 		sf.mmapData = nil
 	}
+	if sf.file != nil {
+		_ = sf.file.Close()
+		sf.file = nil
+	}
 	sf.rawData = nil
+	sf.readBuf = nil
 	for _, shard := range sf.shards {
 		shard.Release()
 	}
@@ -126,7 +139,12 @@ func openSingleSafetensors(path string) (*SafetensorsFile, error) {
 	if err != nil {
 		return nil, fmt.Errorf("open safetensors: %w", err)
 	}
-	defer f.Close()
+	keepFile := false
+	defer func() {
+		if !keepFile {
+			f.Close()
+		}
+	}()
 
 	stat, err := f.Stat()
 	if err != nil {
@@ -169,7 +187,8 @@ func openSingleSafetensors(path string) (*SafetensorsFile, error) {
 	_ = json.Unmarshal(mapped[8:dataStart], &rawHeader)
 	delete(headerMap, "__metadata__")
 
-	return &SafetensorsFile{header: headerMap, rawData: mapped[dataStart:], mmapData: mapped, meta: rawHeader.Metadata}, nil
+	keepFile = true
+	return &SafetensorsFile{header: headerMap, rawData: mapped[dataStart:], mmapData: mapped, meta: rawHeader.Metadata, file: f, dataStart: dataStart}, nil
 }
 
 // HeaderMetadata returns the file's __metadata__ map (empty when absent).
@@ -238,9 +257,10 @@ func (sf *SafetensorsFile) Get(name string, b tensor.Backend, s tensor.Stream) (
 		return nil, fmt.Errorf("safetensors: key %q not found", name)
 	}
 
-	start := entry.DataOffsets[0]
-	end := entry.DataOffsets[1]
-	rawBytes := sf.rawData[start:end]
+	rawBytes, err := sf.tensorBytes(entry)
+	if err != nil {
+		return nil, fmt.Errorf("safetensors: read %q: %w", name, err)
+	}
 
 	var dtype tensor.Dtype
 	switch entry.DType {
@@ -316,7 +336,29 @@ func (sf *SafetensorsFile) GetReshaped(name string, shape []int, b tensor.Backen
 		return nil, fmt.Errorf("safetensors: %q has unsupported dtype %s", name, entry.DType)
 	}
 
-	return b.NewArrayFromBytes(sf.rawData[entry.DataOffsets[0]:entry.DataOffsets[1]], shape, dtype)
+	rawBytes, err := sf.tensorBytes(entry)
+	if err != nil {
+		return nil, fmt.Errorf("safetensors: read %q: %w", name, err)
+	}
+	return b.NewArrayFromBytes(rawBytes, shape, dtype)
+}
+
+// tensorBytes returns entry's data. The slice is only valid until the next
+// call: backends copy it into their own storage.
+func (sf *SafetensorsFile) tensorBytes(entry safetensorEntry) ([]byte, error) {
+	start, end := entry.DataOffsets[0], entry.DataOffsets[1]
+	if sf.file == nil {
+		return sf.rawData[start:end], nil
+	}
+	n := end - start
+	if cap(sf.readBuf) < n {
+		sf.readBuf = make([]byte, n)
+	}
+	buf := sf.readBuf[:n]
+	if _, err := sf.file.ReadAt(buf, sf.dataStart+int64(start)); err != nil {
+		return nil, err
+	}
+	return buf, nil
 }
 
 // Has reports whether a tensor exists in the file (or any shard).
