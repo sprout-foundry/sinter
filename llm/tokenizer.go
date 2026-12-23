@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 )
 
 // Tokenizer is a BPE tokenizer for Qwen3 models. It loads the HuggingFace
@@ -65,6 +66,10 @@ type Tokenizer struct {
 	// also carries preserve_thinking, so it is checked first. See
 	// detectQwen4Template.
 	qwen4Template bool
+
+	encodeInit     sync.Once
+	specialByFirst [256][]string
+	words          wordCache
 }
 
 // BPEDecoder handles the BPE merge ranking
@@ -235,41 +240,43 @@ func (t *Tokenizer) Encode(text string) []int {
 	if t.nfcNormalize {
 		text = nfcNormalize(text)
 	}
+	t.encodeInit.Do(t.indexSpecialTokens)
 
-	// Split text on special tokens, keeping them
+	// One left-to-right pass: the first position where a special token
+	// starts splits the text, the longest token winning at that position.
 	var tokenIDs []int
-	remaining := text
-	for len(remaining) > 0 {
-		// Find the earliest special token
-		bestIdx := -1
-		bestTok := ""
-		bestID := -1
-		for tok, id := range t.specialTokens {
-			idx := strings.Index(remaining, tok)
-			if idx >= 0 && (bestIdx == -1 || idx < bestIdx) {
-				bestIdx = idx
-				bestTok = tok
-				bestID = id
+	start := 0
+	for i := 0; i < len(text); i++ {
+		for _, tok := range t.specialByFirst[text[i]] {
+			if strings.HasPrefix(text[i:], tok) {
+				if i > start {
+					tokenIDs = append(tokenIDs, t.encodeBPE(text[start:i])...)
+				}
+				tokenIDs = append(tokenIDs, t.specialTokens[tok])
+				i += len(tok) - 1
+				start = i + 1
+				break
 			}
 		}
-
-		if bestIdx == -1 {
-			// No more special tokens — BPE encode the rest
-			tokenIDs = append(tokenIDs, t.encodeBPE(remaining)...)
-			break
-		}
-
-		// BPE encode text before the special token
-		if bestIdx > 0 {
-			tokenIDs = append(tokenIDs, t.encodeBPE(remaining[:bestIdx])...)
-		}
-		// Add the special token
-		tokenIDs = append(tokenIDs, bestID)
-		// Continue after the special token
-		remaining = remaining[bestIdx+len(bestTok):]
 	}
-
+	if start < len(text) {
+		tokenIDs = append(tokenIDs, t.encodeBPE(text[start:])...)
+	}
 	return tokenIDs
+}
+
+// indexSpecialTokens buckets the special tokens by first byte, longest first.
+func (t *Tokenizer) indexSpecialTokens() {
+	for tok := range t.specialTokens {
+		if tok != "" {
+			t.specialByFirst[tok[0]] = append(t.specialByFirst[tok[0]], tok)
+		}
+	}
+	for i := range t.specialByFirst {
+		sort.Slice(t.specialByFirst[i], func(a, b int) bool {
+			return len(t.specialByFirst[i][a]) > len(t.specialByFirst[i][b])
+		})
+	}
 }
 
 // encodeBPE applies BPE to regular (non-special) text.
@@ -286,14 +293,58 @@ func (t *Tokenizer) encodeBPE(text string) []int {
 	words := qwenPreTokenizeMode(text, t.digitGroup)
 	var tokenIDs []int
 	for _, word := range words {
-		tokens := t.bpe(word)
-		for _, tokStr := range tokens {
-			if id, ok := t.vocab[tokStr]; ok {
-				tokenIDs = append(tokenIDs, id)
-			}
-		}
+		tokenIDs = append(tokenIDs, t.words.lookup(word, t.bpeWordIDs)...)
 	}
 	return tokenIDs
+}
+
+// encodeBPEUncached is encodeBPE without the word cache.
+func (t *Tokenizer) encodeBPEUncached(text string) []int {
+	if t.sentencePiece {
+		return t.encodeGemma(text)
+	}
+	var tokenIDs []int
+	for _, word := range qwenPreTokenizeMode(text, t.digitGroup) {
+		tokenIDs = append(tokenIDs, t.bpeWordIDs(word)...)
+	}
+	return tokenIDs
+}
+
+func (t *Tokenizer) bpeWordIDs(word string) []int {
+	var ids []int
+	for _, tokStr := range t.bpe(word) {
+		if id, ok := t.vocab[tokStr]; ok {
+			ids = append(ids, id)
+		}
+	}
+	return ids
+}
+
+// wordCache memoizes BPE results per pre-tokenized word. Agent prompts
+// re-encode the same system prompt, tool schemas and history every turn, so
+// nearly every word is a hit after the first encode.
+type wordCache struct {
+	mu sync.RWMutex
+	m  map[string][]int
+}
+
+const wordCacheMax = 1 << 16
+
+func (c *wordCache) lookup(word string, encode func(string) []int) []int {
+	c.mu.RLock()
+	ids, ok := c.m[word]
+	c.mu.RUnlock()
+	if ok {
+		return ids
+	}
+	ids = encode(word)
+	c.mu.Lock()
+	if c.m == nil || len(c.m) >= wordCacheMax {
+		c.m = make(map[string][]int, 1024)
+	}
+	c.m[word] = ids
+	c.mu.Unlock()
+	return ids
 }
 
 // encodeGemma handles Gemma/SentencePiece-style tokenization where spaces
