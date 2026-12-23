@@ -5,7 +5,9 @@ package mlx
 // cgo flags live in mlx_cgo.go only; cgo applies them package-wide.
 
 /*
+#include <mlx/c/device.h>
 #include <mlx/c/memory.h>
+#include <stdlib.h>
 #include <sys/types.h>
 #include <sys/sysctl.h>
 
@@ -64,6 +66,35 @@ func MemoryLimit() (uint64, error) {
 func SetMemoryLimit(limit uint64) error {
 	var res C.size_t
 	return checkRC(C.mlx_set_memory_limit(&res, C.size_t(limit)), "mlx_set_memory_limit")
+}
+
+// SetWiredLimit lets MLX keep up to limit bytes of its buffers wired
+// (resident in a Metal residency set). 0 turns residency off.
+func SetWiredLimit(limit uint64) error {
+	var res C.size_t
+	return checkRC(C.mlx_set_wired_limit(&res, C.size_t(limit)), "mlx_set_wired_limit")
+}
+
+// MaxWorkingSetSize returns the GPU's recommended maximum working set in
+// bytes, the most SetWiredLimit accepts, or 0 when it can't be read.
+func MaxWorkingSetSize() uint64 {
+	dev := C.mlx_device_new_type(C.MLX_GPU, 0)
+	if dev.ctx == nil {
+		return 0
+	}
+	defer C.mlx_device_free(dev)
+	info := C.mlx_device_info_new()
+	defer C.mlx_device_info_free(info)
+	if C.mlx_device_info_get(&info, dev) != 0 {
+		return 0
+	}
+	key := C.CString("max_recommended_working_set_size")
+	defer C.free(unsafe.Pointer(key))
+	var size C.size_t
+	if C.mlx_device_info_get_size(&size, info, key) != 0 {
+		return 0
+	}
+	return uint64(size)
 }
 
 // SetCacheLimit bounds the allocator's pooled-buffer cache (0 = unlimited).

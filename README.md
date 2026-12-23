@@ -50,6 +50,7 @@ Model catalog with RAM tiers and auto-selection lives in `llm/catalog`
 | `SINTER_PIPELINE_DECODE` | Pipelined decode: opt-in (`=1`); measured slower than compiled decode on every MLX model tried |
 | `SINTER_LOCAL_DEBUG` / `SINTER_GEN_MEM` | Engine + generation memory debug logging |
 | `SINTER_MOE_SORT=0` | Disable expert-sorted MoE prefill (on by default for chunks of 64+ token-expert pairs) |
+| `SINTER_WIRED_LIMIT=0` | Don't wire model buffers in GPU memory after `ApplyMemoryLimits` (wired by default, capped at the GPU's recommended working set) |
 | `SINTER_SNAPSHOT_COPY=1` | Copy prefix-slot snapshots through host memory on MLX instead of retaining them |
 | `SINTER_COMPILED_DECODE`, `SINTER_MTP_*` | Experimental decode-path opt-ins (parity-tested, MLX only) |
 | `SINTER_GGML_BATCH=0` | Disable GGML batched eval (on by default; restores eager per-op eval) |

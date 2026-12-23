@@ -151,6 +151,31 @@ func ApplyMemoryLimits() error {
 	if err := backend.SetCacheLimit(cacheCap); err != nil {
 		return fmt.Errorf("set cache limit: %w", err)
 	}
+	return applyWiredLimit(backend, active)
+}
+
+type wiredLimiter interface {
+	SetWiredLimit(bytes uint64) error
+	MaxWorkingSetSize() uint64
+}
+
+// applyWiredLimit keeps the model's buffers wired, up to the active limit
+// or the GPU's recommended working set, whichever is smaller. Unwired
+// weights are mapped in on the GPU's first touch of each page, which costs
+// seconds on the first forward pass after a load, and can be paged out
+// between requests. SINTER_WIRED_LIMIT=0 turns this off.
+func applyWiredLimit(backend tensor.Backend, active uint64) error {
+	w, ok := backend.(wiredLimiter)
+	if !ok || os.Getenv("SINTER_WIRED_LIMIT") == "0" {
+		return nil
+	}
+	limit := min(active, w.MaxWorkingSetSize())
+	if limit == 0 {
+		return nil
+	}
+	if err := w.SetWiredLimit(limit); err != nil {
+		return fmt.Errorf("set wired limit: %w", err)
+	}
 	return nil
 }
 

@@ -160,6 +160,22 @@ int mlx_device_get_type(mlx_device_type* type, mlx_device dev) {
   if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return 1; }
   return mlx_dispatch.mlx_device_get_type(type, dev);
 }
+int mlx_device_info_free(mlx_device_info info) {
+  if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return 1; }
+  return mlx_dispatch.mlx_device_info_free(info);
+}
+int mlx_device_info_get(mlx_device_info* info, mlx_device dev) {
+  if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return 1; }
+  return mlx_dispatch.mlx_device_info_get(info, dev);
+}
+int mlx_device_info_get_size(size_t* value, mlx_device_info info, const char* key) {
+  if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return 1; }
+  return mlx_dispatch.mlx_device_info_get_size(value, info, key);
+}
+mlx_device_info mlx_device_info_new(void) {
+  if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return (mlx_device_info){0}; }
+  return mlx_dispatch.mlx_device_info_new();
+}
 int mlx_device_is_available(bool* avail, mlx_device dev) {
   if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return 1; }
   return mlx_dispatch.mlx_device_is_available(avail, dev);
@@ -392,6 +408,10 @@ void mlx_set_error_handler(mlx_error_handler_func handler, void* data, void (*dt
 int mlx_set_memory_limit(size_t* res, size_t limit) {
   if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return 1; }
   return mlx_dispatch.mlx_set_memory_limit(res, limit);
+}
+int mlx_set_wired_limit(size_t* res, size_t limit) {
+  if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return 1; }
+  return mlx_dispatch.mlx_set_wired_limit(res, limit);
 }
 int mlx_sigmoid(mlx_array* res, const mlx_array a, const mlx_stream s) {
   if (!mlx_shim_ready()) { mlx_shim_report_notloaded(); return 1; }

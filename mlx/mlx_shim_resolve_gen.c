@@ -85,6 +85,14 @@ int mlx_shim_resolve_dispatch(void* handle, mlx_shim_dispatch_t* d) {
   if (!p) return 0; d->mlx_device_free = (int (*)(mlx_device dev))p;
   p = dlsym(handle, "mlx_device_get_type");
   if (!p) return 0; d->mlx_device_get_type = (int (*)(mlx_device_type* type, mlx_device dev))p;
+  p = dlsym(handle, "mlx_device_info_free");
+  if (!p) return 0; d->mlx_device_info_free = (int (*)(mlx_device_info info))p;
+  p = dlsym(handle, "mlx_device_info_get");
+  if (!p) return 0; d->mlx_device_info_get = (int (*)(mlx_device_info* info, mlx_device dev))p;
+  p = dlsym(handle, "mlx_device_info_get_size");
+  if (!p) return 0; d->mlx_device_info_get_size = (int (*)(size_t* value, mlx_device_info info, const char* key))p;
+  p = dlsym(handle, "mlx_device_info_new");
+  if (!p) return 0; d->mlx_device_info_new = (mlx_device_info (*)(void))p;
   p = dlsym(handle, "mlx_device_is_available");
   if (!p) return 0; d->mlx_device_is_available = (int (*)(bool* avail, mlx_device dev))p;
   p = dlsym(handle, "mlx_device_new_type");
@@ -203,6 +211,8 @@ int mlx_shim_resolve_dispatch(void* handle, mlx_shim_dispatch_t* d) {
   if (!p) return 0; d->mlx_set_error_handler = (void (*)(mlx_error_handler_func handler, void* data, void (*dtor)(void*)))p;
   p = dlsym(handle, "mlx_set_memory_limit");
   if (!p) return 0; d->mlx_set_memory_limit = (int (*)(size_t* res, size_t limit))p;
+  p = dlsym(handle, "mlx_set_wired_limit");
+  if (!p) return 0; d->mlx_set_wired_limit = (int (*)(size_t* res, size_t limit))p;
   p = dlsym(handle, "mlx_sigmoid");
   if (!p) return 0; d->mlx_sigmoid = (int (*)(mlx_array* res, const mlx_array a, const mlx_stream s))p;
   p = dlsym(handle, "mlx_sin");

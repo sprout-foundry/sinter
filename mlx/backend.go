@@ -398,6 +398,8 @@ func (b *MetalBackend) Dequantize(w, scales, biases tensor.Array, groupSize, bit
 func (b *MetalBackend) SetCacheLimit(bytes uint64) error  { return SetCacheLimit(bytes) }
 func (b *MetalBackend) SetMemoryLimit(bytes uint64) error { return SetMemoryLimit(bytes) }
 func (b *MetalBackend) ClearCache() error                 { return ClearCache() }
+func (b *MetalBackend) SetWiredLimit(bytes uint64) error  { return SetWiredLimit(bytes) }
+func (b *MetalBackend) MaxWorkingSetSize() uint64         { return MaxWorkingSetSize() }
 func (b *MetalBackend) TotalSystemRAM() uint64            { return TotalSystemRAM() }
 
 func (b *MetalBackend) AsyncEvalBatch(arrays []tensor.Array) error {
