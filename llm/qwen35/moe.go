@@ -426,6 +426,17 @@ func (m *sparseMoeBlock) forward(x tensor.Array, q *Qwen35) (tensor.Array, error
 	}
 
 	// --- Routed experts via gather_qmm ---
+	if BS*k >= moeSortMinPairs && os.Getenv("SINTER_MOE_SORT") != "0" && !moeVariant("nosum") {
+		downSorted, err := m.routedSorted(xFlat, inds, BS, k, lastDim, b, s)
+		if err != nil {
+			return nil, err
+		}
+		if downSorted != nil {
+			defer downSorted.Free()
+			return m.combineRouted(downSorted, scores, sharedOut, xShape, BS, k, lastDim, b, s)
+		}
+	}
+
 	// x must be [BS, 1, 1, H]: the lhs batch dims [BS, 1] broadcast against
 	// the rhs_indices [BS, k] to produce per-token-per-expert outputs
 	// [BS, k, 1, ...] (mlx-lm SwitchGLU does mx.expand_dims(x, (-2, -3))).
@@ -517,6 +528,12 @@ func (m *sparseMoeBlock) forward(x tensor.Array, q *Qwen35) (tensor.Array, error
 		return result, nil
 	}
 
+	return m.combineRouted(downOut, scores, sharedOut, xShape, BS, k, lastDim, b, s)
+}
+
+// combineRouted weights the per-expert outputs downOut [BS, k, 1, H] by their
+// router scores, sums over the experts and adds the shared expert.
+func (m *sparseMoeBlock) combineRouted(downOut, scores, sharedOut tensor.Array, xShape []int, BS, k, lastDim int, b tensor.Backend, s tensor.Stream) (tensor.Array, error) {
 	// Weight by scores: scores [BS, k] → [BS, k, 1, 1] to broadcast over H
 	scoreWeights, err := b.Reshape(scores, []int{BS, k, 1, 1}, s)
 	if err != nil {
@@ -554,4 +571,110 @@ func (m *sparseMoeBlock) forward(x tensor.Array, q *Qwen35) (tensor.Array, error
 		return b.Reshape(result, xShape, s)
 	}
 	return result, nil
+}
+
+// moeSortMinPairs is mlx-lm SwitchGLU's threshold (indices.size >= 64) for
+// sorting the routed (token, expert) pairs: below it — decode — the sort costs
+// more than it saves.
+const moeSortMinPairs = 64
+
+// routedSorted runs the routed experts with the (token, expert) pairs sorted
+// by expert, as mlx-lm's SwitchGLU does for prefill. With sorted indices,
+// gather_qmm walks each expert's rows as one contiguous matmul instead of a
+// matvec per pair that re-reads the expert's weights. Returns [BS, k, 1, H]
+// in the original pair order, or nil when the backend cannot sort.
+func (m *sparseMoeBlock) routedSorted(xFlat, inds tensor.Array, BS, k, H int, b tensor.Backend, s tensor.Stream) (tensor.Array, error) {
+	sorter, ok := b.(interface {
+		ArgSortAxis(tensor.Array, int, tensor.Stream) (tensor.Array, error)
+	})
+	if !ok {
+		return nil, nil
+	}
+	n := BS * k
+	var owned []tensor.Array
+	defer func() {
+		for _, a := range owned {
+			a.Free()
+		}
+	}()
+	keep := func(a tensor.Array, err error) (tensor.Array, error) {
+		if err == nil {
+			owned = append(owned, a)
+		}
+		return a, err
+	}
+
+	flat, err := keep(b.Reshape(inds, []int{n}, s))
+	if err != nil {
+		return nil, fmt.Errorf("moe sort flatten: %w", err)
+	}
+	order, err := keep(sorter.ArgSortAxis(flat, 0, s))
+	if err != nil {
+		return nil, fmt.Errorf("moe sort order: %w", err)
+	}
+	inverse, err := keep(sorter.ArgSortAxis(order, 0, s))
+	if err != nil {
+		return nil, fmt.Errorf("moe sort inverse: %w", err)
+	}
+	sortedInds, err := keep(b.TakeAlongAxis(flat, order, 0, s))
+	if err != nil {
+		return nil, fmt.Errorf("moe sort take: %w", err)
+	}
+	// Pair p belongs to token p / k: repeat each token index k times and
+	// permute it like the pairs.
+	tokens, err := keep(b.Arange(0, float64(BS), 1, tensor.UInt32, s))
+	if err != nil {
+		return nil, fmt.Errorf("moe sort arange: %w", err)
+	}
+	pairTokens, err := keep(b.RepeatAxis(tokens, k, 0, s))
+	if err != nil {
+		return nil, fmt.Errorf("moe sort repeat: %w", err)
+	}
+	tokenIdx, err := keep(b.TakeAlongAxis(pairTokens, order, 0, s))
+	if err != nil {
+		return nil, fmt.Errorf("moe sort token index: %w", err)
+	}
+	xs, err := keep(b.GatherAxis(xFlat, tokenIdx, 0, []int{1, H}, s))
+	if err != nil {
+		return nil, fmt.Errorf("moe sort gather x: %w", err)
+	}
+
+	gather := func(x tensor.Array, l *llm.Linear) (tensor.Array, error) {
+		return keep(b.GatherQuantizedMatMul(x, l.QW(), l.QScales(), l.QBiases(), nil, nil, sortedInds, true, l.QGroupSize(), l.QBits(), l.QMode(), true, s))
+	}
+	var gateOut, upOut tensor.Array
+	if m.switchInProj != nil {
+		both, err := gather(xs, m.switchInProj)
+		if err != nil {
+			return nil, fmt.Errorf("moe sorted gate_up: %w", err)
+		}
+		shape := both.Shape()
+		strides := []int{1, 1, 1}
+		if gateOut, err = keep(b.Slice(both, []int{0, 0, 0}, []int{shape[0], shape[1], m.interSize}, strides, s)); err != nil {
+			return nil, fmt.Errorf("moe sorted split gate: %w", err)
+		}
+		if upOut, err = keep(b.Slice(both, []int{0, 0, m.interSize}, shape, strides, s)); err != nil {
+			return nil, fmt.Errorf("moe sorted split up: %w", err)
+		}
+	} else {
+		if gateOut, err = gather(xs, m.switchGateProj); err != nil {
+			return nil, fmt.Errorf("moe sorted gate_proj: %w", err)
+		}
+		if upOut, err = gather(xs, m.switchUpProj); err != nil {
+			return nil, fmt.Errorf("moe sorted up_proj: %w", err)
+		}
+	}
+	act, err := keep(llm.SwiGLU(upOut, gateOut, b, s))
+	if err != nil {
+		return nil, fmt.Errorf("moe sorted swiglu: %w", err)
+	}
+	down, err := gather(act, m.switchDownProj)
+	if err != nil {
+		return nil, fmt.Errorf("moe sorted down_proj: %w", err)
+	}
+	unsorted, err := keep(b.GatherAxis(down, inverse, 0, []int{1, 1, H}, s))
+	if err != nil {
+		return nil, fmt.Errorf("moe sort unsort: %w", err)
+	}
+	return b.Reshape(unsorted, []int{BS, k, 1, H}, s)
 }
