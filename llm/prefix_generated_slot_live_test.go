@@ -14,12 +14,21 @@ import (
 // SINTER_MTP_PARITY_MODEL isn't set.
 func TestGeneratedSlotServesNextTurnLiveModel(t *testing.T) {
 	t.Setenv("SINTER_PREFIX_DISK", "0")
-	// Only eager decode stores the slot; a prompt this short would decode compiled.
+	// A prompt this short would decode compiled, which stores no slot.
 	t.Setenv("SINTER_COMPILED_DECODE", "0")
 	dir := os.Getenv("SINTER_MTP_PARITY_MODEL")
 	if dir == "" {
 		t.Skip("SINTER_MTP_PARITY_MODEL not set")
 	}
+	for _, pipeline := range []string{"0", "1"} {
+		t.Run("pipeline="+pipeline, func(t *testing.T) {
+			t.Setenv("SINTER_PIPELINE_DECODE", pipeline)
+			generatedSlotServesNextTurn(t, dir)
+		})
+	}
+}
+
+func generatedSlotServesNextTurn(t *testing.T, dir string) {
 	m, err := NewModel(dir)
 	if err != nil {
 		t.Fatalf("NewModel: %v", err)

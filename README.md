@@ -47,7 +47,7 @@ Model catalog with RAM tiers and auto-selection lives in `llm/catalog`
 | `SINTER_GGML_CPU` | Force GGML to CPU device (testing on any platform) |
 | `SINTER_ALLOW_OVERWEIGHT` | Skip the RAM gate for power users |
 | `SINTER_PREFIX_CACHE_MAX` | Override prefix-cache slot sizing |
-| `SINTER_PIPELINE_DECODE` | Pipelined decode: opt-in (`=1`); measured slower than compiled decode on every MLX model tried |
+| `SINTER_PIPELINE_DECODE` | Pipelined decode runs on Metal wherever compiled decode doesn't (above its context limit); `=1` forces it everywhere, `=0` turns it off |
 | `SINTER_LOCAL_DEBUG` / `SINTER_GEN_MEM` | Engine + generation memory debug logging |
 | `SINTER_MOE_SORT=0` | Disable expert-sorted MoE prefill (on by default for chunks of 64+ token-expert pairs) |
 | `SINTER_WIRED_LIMIT=0` | Don't wire model buffers in GPU memory after `ApplyMemoryLimits` (wired by default, capped at the GPU's recommended working set) |

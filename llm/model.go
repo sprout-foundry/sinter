@@ -1059,29 +1059,19 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 	// synchronously to search for n-gram candidates, defeating pipelining's
 	// whole point of NOT reading back every step.
 	pipelinedArch, pipelinedOK := m.arch.(PipelinedGreedyArchitecture)
-	// Pipelined decode is OPT-IN (SINTER_PIPELINE_DECODE=1). It was default
-	// ON, but measured slower than compiled decode on every MLX model tried
-	// — qwen3.6-35b-a3b-4bit 52.6/53.0 vs 58.8/59.1 tok/s, Qwen3.5-2B-4bit
-	// 112.3/116.3 vs 140.9/141.9, qwen3.5-4b-4bit 75.3/75.3 vs 77.8/79.2
-	// (decode-only, greedy, two to four runs each). The overlap it buys is
-	// not additive on MLX: the two in-flight steps contend for the same
-	// bandwidth rather than filling each other's gaps. On GGML it was a wash
-	// (19.6 vs 20.3 tok/s on qwen2.5-0.5b-4bit, Termux aarch64), so the
-	// eager path is no worse there either.
-	//
-	// While it was default-ON it also preempted compiled decode entirely
-	// (useCompiled requires !usePipelined), which is why the compiled path
-	// measured as dead code.
-	//
-	// History worth keeping: the MLX pipelined loop used to duplicate the
-	// first token (fixed — see the seeding comment in the usePipelined
-	// branch) and on GGML it read garbage embedding ids because argmax
-	// yields I32 while the gather treated ids as I64 (fixed in
-	// tensor/ggml AsType/Int64Data). TestPipelinedDecodeParityLiveModel and
-	// its GGML twin cover both.
+	// Pipelined decode runs where compiled decode doesn't: above
+	// compiledCtxLimit, or when compiled decode is unavailable (see below).
+	// At ~10K context on qwen3.6-35b-a3b-4bit it decodes at 72 tok/s against
+	// eager's 57; under the limit it matches compiled (85.5 vs 84.5 at 931
+	// tokens). SINTER_PIPELINE_DECODE=1 forces it everywhere, =0 turns it
+	// off. Off by default on GGML, where it measured a wash.
+	// TestPipelinedDecodeParityLiveModel and its GGML twin pin byte parity
+	// with eager decode.
 	usePipelined := false
-	if os.Getenv("SINTER_PIPELINE_DECODE") == "1" {
-		usePipelined = !imagePrompt && useGPUArgmax && !useMTP && pipelinedOK && genCfg.MaxTokens > 1
+	pipelineEnv := os.Getenv("SINTER_PIPELINE_DECODE")
+	canPipeline := !imagePrompt && useGPUArgmax && !useMTP && pipelinedOK && genCfg.MaxTokens > 1
+	if pipelineEnv == "1" {
+		usePipelined = canPipeline
 	}
 	// Compiled decode (CompiledGreedyArchitecture): the whole step runs as
 	// one MLX-compiled graph closure, replaying a cached execution plan
@@ -1096,10 +1086,6 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 	// step stages all 30 DeltaNet recurrent states (2MB fp32 each) plus the
 	// full-attention K/V buffers in and out — so the staging cost scales
 	// with context and is what compiledCtxLimit exists to bound.
-	//
-	// This path only runs because pipelined decode is now opt-in: while
-	// pipelined was default-ON it preempted compiled entirely, which is why
-	// SINTER_COMPILED_DECODE=0 used to change nothing.
 	compiledArch, compiledOK := m.arch.(CompiledGreedyArchitecture)
 	compiledCtxLimit := 4096
 	if lim, ok := m.arch.(CompiledDecodeContextLimiter); ok {
@@ -1131,6 +1117,9 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 			}
 			useCompiled = false
 		}
+	}
+	if !useCompiled && !usePromptLookup && pipelineEnv != "0" && m.backend.Name() == "metal" {
+		usePipelined = canPipeline
 	}
 	defer func() {
 		if compiledOK {
@@ -1378,6 +1367,7 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 			pending = next
 			iterStart = time.Now()
 		}
+		m.storeGeneratedSlot(promptSlot, cache, tokenIDs, generated)
 		return nil
 	}
 

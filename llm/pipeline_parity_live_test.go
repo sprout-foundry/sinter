@@ -11,8 +11,7 @@ import (
 )
 
 // TestPipelinedDecodeParityLiveModel checks that PipelinedGreedyArchitecture's
-// decode path (opted into via SINTER_PIPELINE_DECODE=1 — see
-// Model.generateLocked's usePipelined branch, off by default) produces
+// decode path (see Model.generateLocked's usePipelined branch) produces
 // byte-identical output to the plain per-token path for the same prompt
 // under greedy decoding. Pipelining is only supposed to change
 // AsyncEval/readback timing, not the computation itself, so any divergence
@@ -59,6 +58,7 @@ func TestPipelinedDecodeParityLiveModel(t *testing.T) {
 		// any divergence is a pipelining bug). The compiled path has its own
 		// near-parity test with different (determinism) assertions.
 		os.Setenv("SINTER_COMPILED_DECODE", "0")
+		os.Setenv("SINTER_PIPELINE_DECODE", "0")
 		plain := runOne(t, prompt)
 
 		t.Setenv("SINTER_PIPELINE_DECODE", "1")
