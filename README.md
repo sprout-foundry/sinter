@@ -47,8 +47,10 @@ Model catalog with RAM tiers and auto-selection lives in `llm/catalog`
 | `SINTER_GGML_CPU` | Force GGML to CPU device (testing on any platform) |
 | `SINTER_ALLOW_OVERWEIGHT` | Skip the RAM gate for power users |
 | `SINTER_PREFIX_CACHE_MAX` | Override prefix-cache slot sizing |
-| `SINTER_PIPELINE_DECODE` | Pipelined decode: default ON (GGML fixed; MLX parity verified with mlx-c 0.8.0+). `=0` opts out |
+| `SINTER_PIPELINE_DECODE` | Pipelined decode: opt-in (`=1`); measured slower than compiled decode on every MLX model tried |
 | `SINTER_LOCAL_DEBUG` / `SINTER_GEN_MEM` | Engine + generation memory debug logging |
+| `SINTER_MOE_SORT=0` | Disable expert-sorted MoE prefill (on by default for chunks of 64+ token-expert pairs) |
+| `SINTER_SNAPSHOT_COPY=1` | Copy prefix-slot snapshots through host memory on MLX instead of retaining them |
 | `SINTER_COMPILED_DECODE`, `SINTER_MTP_*` | Experimental decode-path opt-ins (parity-tested, MLX only) |
 | `SINTER_GGML_BATCH=0` | Disable GGML batched eval (on by default; restores eager per-op eval) |
 | `MLX_C_LIB` | Path to `libmlxc.dylib` for the MLX backend. Default: `<exe>/lib/`, then `/opt/homebrew/opt/mlx-c/lib/` (`brew install mlx-c`). MLX is optional — without it the binary runs and `mlx.Available()` is false |
