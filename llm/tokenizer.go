@@ -1162,20 +1162,26 @@ func (t *Tokenizer) formatQwenChat(messages []ChatMessage) string {
 // formatPreserveThinkingBody renders messages per the Qwen3.8 reference
 // template (preserve_thinking=true, its default): history assistant turns
 // carry "<think>\n" + reasoning + "\n</think>\n\n" before the content —
-// the full reasoning trace stays in the prompt. Tool declarations/tools
-// prompt injection is the caller's (provider's) job, same as formatQwenBody.
+// the full reasoning trace stays in the prompt. The content is trimmed as
+// the reference template does: a model's raw reply starts with the
+// "\n\n" it emitted after </think>, and replaying it untrimmed doubles the
+// blank line, so the history stops matching the tokens the model generated.
+// Tool declarations/tools prompt injection is the caller's (provider's)
+// job, same as formatQwenBody.
 func (t *Tokenizer) formatPreserveThinkingBody(messages []ChatMessage) string {
 	var sb strings.Builder
 	for _, msg := range messages {
 		sb.WriteString("<|im_start|>")
 		sb.WriteString(msg.Role)
 		sb.WriteString("\n")
+		content := msg.Content
 		if msg.Role == "assistant" {
 			sb.WriteString("<think>\n")
 			sb.WriteString(strings.TrimSpace(msg.ReasoningContent))
 			sb.WriteString("\n</think>\n\n")
+			content = strings.TrimSpace(content)
 		}
-		sb.WriteString(msg.Content)
+		sb.WriteString(content)
 		sb.WriteString("<|im_end|>\n")
 	}
 	return sb.String()
@@ -1198,10 +1204,12 @@ func (t *Tokenizer) formatQwenBody(messages []ChatMessage) string {
 		sb.WriteString("<|im_start|>")
 		sb.WriteString(msg.Role)
 		sb.WriteString("\n")
+		content := msg.Content
 		if msg.Role == "assistant" {
 			sb.WriteString("<think>\n\n</think>\n\n")
+			content = strings.TrimSpace(content)
 		}
-		sb.WriteString(msg.Content)
+		sb.WriteString(content)
 		sb.WriteString("<|im_end|>\n")
 	}
 	return sb.String()

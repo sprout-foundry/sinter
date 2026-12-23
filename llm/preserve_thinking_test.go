@@ -146,6 +146,15 @@ func TestPreserveThinkingTemplate(t *testing.T) {
 		t.Fatal("turn-2 prompt does not extend turn-1 prompt (breaks KV prefix-cache reuse)")
 	}
 
+	// A raw reply replayed as content keeps the "\n\n" the model emitted
+	// after </think>; the template trims it, as the reference does.
+	raw := tok.formatPreserveThinkingBody([]ChatMessage{
+		{Role: "assistant", ReasoningContent: "Run the tests.\n", Content: "\n\n<tool_call>\n<function=sh>\n</function>\n</tool_call>\n"},
+	})
+	if want := "<|im_start|>assistant\n<think>\nRun the tests.\n</think>\n\n<tool_call>\n<function=sh>\n</function>\n</tool_call><|im_end|>\n"; raw != want {
+		t.Fatalf("raw reply replay:\n got %q\nwant %q", raw, want)
+	}
+
 	// An assistant turn with no reasoning content renders an empty (but
 	// present) trace — matches the reference template's '' default.
 	turn3 := []ChatMessage{
