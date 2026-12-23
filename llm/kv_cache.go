@@ -429,6 +429,23 @@ func (c *KVCache) SnapshotPrefix() *KVCache {
 	return snap
 }
 
+// SnapshotForSlot returns a snapshot that stays valid across later forwards
+// on the working cache. MLX arrays are immutable values — an op never writes
+// into a buffer another handle still references — so retaining is enough
+// there and skips SnapshotPrefixCopy's read-back through host memory. Other
+// backends recycle buffers and need the copy; SINTER_SNAPSHOT_COPY=1 forces
+// it on MLX too.
+func (c *KVCache) SnapshotForSlot() (*KVCache, error) {
+	if c.backend == nil || c.backend.Name() != "metal" || os.Getenv("SINTER_SNAPSHOT_COPY") == "1" {
+		return c.SnapshotPrefixCopy()
+	}
+	snap := c.SnapshotPrefix()
+	if c.lastHidden != nil {
+		snap.lastHidden = c.backend.RetainArray(c.lastHidden)
+	}
+	return snap, nil
+}
+
 // SnapshotPrefixCopy returns a new KVCache holding its own copies of this
 // cache's arrays. Unlike SnapshotPrefix the result shares no storage with the
 // working cache, so it survives any number of later forwards and can be

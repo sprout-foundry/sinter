@@ -979,7 +979,7 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 	if hold > 0 && skippedPrefill {
 		// The restored slot already is this prefix; keep it as is.
 	} else if len(tokenIDs) <= m.maxPrefixLenTokens() {
-		snap, snapErr := cache.SnapshotPrefixCopy()
+		snap, snapErr := cache.SnapshotForSlot()
 		if snapErr != nil {
 			return fmt.Errorf("snapshot prefix: %w", snapErr)
 		}
@@ -1814,7 +1814,7 @@ func (m *Model) WarmSystemPrefix(prompt string) error {
 			return
 		}
 
-		snap, snapErr := cache.SnapshotPrefixCopy()
+		snap, snapErr := cache.SnapshotForSlot()
 		if snapErr != nil {
 			warmErr = fmt.Errorf("snapshot system prefix: %w", snapErr)
 			return
