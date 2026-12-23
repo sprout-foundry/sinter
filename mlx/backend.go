@@ -8,6 +8,8 @@
 package mlx
 
 import (
+	"os"
+
 	"github.com/sprout-foundry/sinter/tensor"
 )
 
@@ -62,6 +64,10 @@ func (b *MetalBackend) NewArrayFromInt32(data []int32, shape []int) (tensor.Arra
 
 func (b *MetalBackend) NewArrayFromBytes(data []byte, shape []int, dtype tensor.Dtype) (tensor.Array, error) {
 	return NewArrayFromBytes(data, shape, mlxDtype(dtype))
+}
+
+func (b *MetalBackend) NewArrayFromFile(f *os.File, off int64, n int, shape []int, dtype tensor.Dtype) (tensor.Array, error) {
+	return NewArrayFromFile(f, off, n, shape, mlxDtype(dtype))
 }
 
 func (b *MetalBackend) NewScalarInt32(v int) (tensor.Array, error) {

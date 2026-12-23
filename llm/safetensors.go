@@ -257,11 +257,6 @@ func (sf *SafetensorsFile) Get(name string, b tensor.Backend, s tensor.Stream) (
 		return nil, fmt.Errorf("safetensors: key %q not found", name)
 	}
 
-	rawBytes, err := sf.tensorBytes(entry)
-	if err != nil {
-		return nil, fmt.Errorf("safetensors: read %q: %w", name, err)
-	}
-
 	var dtype tensor.Dtype
 	switch entry.DType {
 	case "BF16":
@@ -280,7 +275,11 @@ func (sf *SafetensorsFile) Get(name string, b tensor.Backend, s tensor.Stream) (
 		return nil, fmt.Errorf("safetensors: %q has unsupported dtype %s", name, entry.DType)
 	}
 
-	return b.NewArrayFromBytes(rawBytes, entry.Shape, dtype)
+	arr, err := sf.newArray(entry, entry.Shape, dtype, b)
+	if err != nil {
+		return nil, fmt.Errorf("safetensors: read %q: %w", name, err)
+	}
+	return arr, nil
 }
 
 // GetReshaped loads a tensor as an array with the given element shape,
@@ -336,9 +335,27 @@ func (sf *SafetensorsFile) GetReshaped(name string, shape []int, b tensor.Backen
 		return nil, fmt.Errorf("safetensors: %q has unsupported dtype %s", name, entry.DType)
 	}
 
-	rawBytes, err := sf.tensorBytes(entry)
+	arr, err := sf.newArray(entry, shape, dtype, b)
 	if err != nil {
 		return nil, fmt.Errorf("safetensors: read %q: %w", name, err)
+	}
+	return arr, nil
+}
+
+type fileArrayMaker interface {
+	NewArrayFromFile(f *os.File, off int64, n int, shape []int, dtype tensor.Dtype) (tensor.Array, error)
+}
+
+// newArray reads entry straight into backend-owned memory when the backend
+// can adopt it, saving a copy of every weight byte.
+func (sf *SafetensorsFile) newArray(entry safetensorEntry, shape []int, dtype tensor.Dtype, b tensor.Backend) (tensor.Array, error) {
+	if fm, ok := b.(fileArrayMaker); ok && sf.file != nil && os.Getenv("SINTER_LOAD_NOCOPY") != "0" {
+		start, end := entry.DataOffsets[0], entry.DataOffsets[1]
+		return fm.NewArrayFromFile(sf.file, sf.dataStart+int64(start), end-start, shape, dtype)
+	}
+	rawBytes, err := sf.tensorBytes(entry)
+	if err != nil {
+		return nil, err
 	}
 	return b.NewArrayFromBytes(rawBytes, shape, dtype)
 }
