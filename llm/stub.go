@@ -25,6 +25,7 @@ type GenerateConfig struct {
 	ThinkingTokens    bool
 	EnableThinking    bool
 	ReasoningFn       func(chunk string)
+	StablePrefix      string
 }
 type ChatMessage struct {
 	Role             string

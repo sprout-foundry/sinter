@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -539,6 +540,12 @@ type GenerateConfig struct {
 	// thinking model that degenerates into a repetition loop never emits
 	// its close marker, so without this it runs to MaxTokens in silence.
 	MaxThinkingTokens int
+	// StablePrefix, when set to a prefix of the prompt that ends on a token
+	// boundary, is where the prefix cache is snapshotted instead of the end
+	// of the prompt. Callers pass the prompt up to any one-shot trailing
+	// messages the next turn will not repeat; the tail is prefilled after
+	// the snapshot, so the next turn still extends the cached prefix.
+	StablePrefix string
 }
 
 // DefaultGenerateConfig returns sensible defaults for concise generation.
@@ -799,6 +806,9 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 	hold := 0
 	if len(parts) == 0 {
 		hold = m.tokenizer.snapshotHoldback(tokenIDs)
+		if n := m.stablePrefixTokens(genCfg.StablePrefix, prompt, tokenIDs); n > 0 {
+			hold = max(hold, len(tokenIDs)-n)
+		}
 	}
 	tokenIDs = tokenIDs[:len(tokenIDs)-hold]
 
@@ -1001,8 +1011,7 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 	}
 
 	if hold > 0 {
-		tail := fullIDs[len(tokenIDs):]
-		logits, err = m.arch.ForwardPrefillFrom(m.makeIDsArray(tail), len(tail), len(tokenIDs), cache)
+		logits, err = m.prefillText(fullIDs[len(tokenIDs):], len(tokenIDs), cache)
 		if err != nil {
 			return fmt.Errorf("held-back prefill: %w", err)
 		}
@@ -2131,6 +2140,23 @@ func (m *Model) prefillText(tokenIDs []int, startPos int, cache *KVCache) ([]flo
 // promptEndsInsideThink reports whether the token stream ends inside an open
 // <think> block: the last <think> comes after the last </think> (or there is
 // no close at all). Used to seed inThinkBlock for the generation run.
+// stablePrefixTokens returns how many of ids encode stable, or 0 when stable
+// is empty, not a strict prefix of prompt, or does not end on a token
+// boundary of ids.
+func (m *Model) stablePrefixTokens(stable, prompt string, ids []int) int {
+	if stable == "" || len(stable) >= len(prompt) || !strings.HasPrefix(prompt, stable) {
+		return 0
+	}
+	sids := m.tokenizer.Encode(stable)
+	if m.cfg.BOSTokenID > 0 && (len(sids) == 0 || sids[0] != m.cfg.BOSTokenID) {
+		sids = append([]int{m.cfg.BOSTokenID}, sids...)
+	}
+	if len(sids) == 0 || len(sids) >= len(ids) || longestCommonPrefix(sids, ids) != len(sids) {
+		return 0
+	}
+	return len(sids)
+}
+
 func promptEndsInsideThink(tokenIDs []int, thinkID, endThinkID int) bool {
 	lastThink := -1
 	lastEnd := -1
