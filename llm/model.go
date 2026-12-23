@@ -457,8 +457,11 @@ func (m *Model) warmupAndPreCache() {
 		m.stream = s
 		m.arch.SetStream(s)
 
-		// Warmup: run a tiny prefill + decode to compile all Metal kernels.
-		dummyTokens := m.tokenizer.Encode("Hello")
+		// Warmup: run a short prefill + decode to compile all Metal kernels.
+		// 32 tokens rather than a word: prefill-only paths (the sorted MoE
+		// gather) switch on with the token count, and their kernels would
+		// otherwise compile inside the first real request.
+		dummyTokens := m.tokenizer.Encode(strings.Repeat("Hello world. ", 16))
 		if m.cfg.BOSTokenID > 0 {
 			dummyTokens = append([]int{m.cfg.BOSTokenID}, dummyTokens...)
 		}
