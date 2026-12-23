@@ -66,6 +66,7 @@ type Model struct {
 	// generation at the next loop check (see isStopToken).
 	thinkTokens    int
 	thinkBudgetHit bool
+	genTokens      int // tokens produced by the current Generate, for the decode debug log
 	// lastThinkBudgetHit is thinkBudgetHit as of the end of the most recent
 	// generation, copied under mu so ThinkingBudgetExhausted stays valid
 	// after the lock is released (a concurrent Generate resets the live flag).
@@ -715,6 +716,7 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 	m.inThinkBlock = false
 	m.thinkTokens = 0
 	m.thinkBudgetHit = false
+	m.genTokens = 0
 
 	tokenIDs := m.tokenizer.Encode(prompt)
 	if len(tokenIDs) == 0 {
@@ -956,6 +958,13 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 	// prefill-vs-decode split; written here while m.mu is held (Generate
 	// locks it for the whole call) and read under the same mutex.
 	m.lastPromptMs = time.Since(prefillStart).Milliseconds()
+	if os.Getenv("SINTER_LOCAL_DEBUG") == "1" {
+		decodeStart := time.Now()
+		defer func() {
+			secs := time.Since(decodeStart).Seconds()
+			log.Printf("llm: decode: tokens=%d elapsed=%.2fs tok/s=%.1f ctx=%d", m.genTokens, secs, float64(m.genTokens)/max(secs, 1e-9), len(fullIDs))
+		}()
+	}
 
 	logGenMem("before-prefix-slot-bookkeeping")
 	// Snapshot the prompt-only K/V for the next request BEFORE decoding
@@ -1761,6 +1770,13 @@ func (m *Model) WarmSystemPrefix(prompt string) error {
 	}
 
 	var warmErr error
+	warmStart := time.Now()
+	source := "prefill"
+	defer func() {
+		if warmErr == nil && os.Getenv("SINTER_LOCAL_DEBUG") == "1" {
+			log.Printf("llm: warm system prefix: source=%s tokens=%d elapsed=%.2fs", source, len(warmIDs), time.Since(warmStart).Seconds())
+		}
+	}()
 	m.runOnGPUThread(func() {
 		s, err := m.backend.DefaultGPUStream()
 		if err != nil {
@@ -1781,6 +1797,7 @@ func (m *Model) WarmSystemPrefix(prompt string) error {
 					newIdx := m.storePrefixSlot(-1, entry.tokens, entry.imageKey, entry.posDelta, restored)
 					m.prefixSlots[newIdx].protected = true
 					m.spillIdleSlots(newIdx)
+					source = "disk"
 					return
 				}
 			}
@@ -2391,6 +2408,7 @@ func findPromptLookupCandidates(tokens []int, nGramSize, maxDraft int) []int {
 // dropped. State (inThinkBlock) lives on the Model, which Generate owns for the
 // whole run under mu.
 func (m *Model) shouldFilterToken(tokenID int, genCfg GenerateConfig) bool {
+	m.genTokens++
 	// Never surface the EOS token to callbacks: it terminates generation and
 	// decoding it would inject <|im_end|> (or similar) into the output text.
 	if m.isStopToken(tokenID) {
