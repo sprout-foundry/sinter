@@ -288,10 +288,40 @@ func NewModelWithBackend(modelDir string, backend tensor.Backend) (*Model, error
 		return nil, err
 	}
 
-	tok, err := LoadTokenizer(tokPath)
-	if err != nil {
-		return nil, fmt.Errorf("load tokenizer: %w", err)
+	// The tokenizer parses on its own goroutine while the weights load.
+	type tokResult struct {
+		tok *Tokenizer
+		err error
 	}
+	tokCh := make(chan tokResult, 1)
+	go func() {
+		tok, err := LoadTokenizer(tokPath)
+		tokCh <- tokResult{tok, err}
+	}()
+
+	// Weights are loaded using the default stream; actual inference creates
+	// a fresh GPU stream on the calling thread (MLX streams are thread-local).
+	// Pin to this OS thread for the whole load so lazy transpose evals (and
+	// the thread-local default stream) stay consistent.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	loadStream, err := backend.DefaultStream()
+	if err != nil {
+		return nil, fmt.Errorf("create load stream: %w", err)
+	}
+
+	if err := arch.InitWeights(weightsPath, loadStream); err != nil {
+		loadStream.Free()
+		<-tokCh
+		return nil, fmt.Errorf("load weights: %w", err)
+	}
+	tr := <-tokCh
+	if tr.err != nil {
+		arch.FreeWeights()
+		loadStream.Free()
+		return nil, fmt.Errorf("load tokenizer: %w", tr.err)
+	}
+	tok := tr.tok
 
 	// Chat-style Qwen models terminate with <|im_end|>, which the tokenizer
 	// detects even when config.json's eos_token_id is the raw <|endoftext|>
@@ -313,22 +343,6 @@ func NewModelWithBackend(modelDir string, backend tensor.Backend) (*Model, error
 	// <|end_message|> cut every tool-calling turn off at the end of the
 	// thought, before the call was ever generated.
 	log.Printf("llm: resolved EOSTokenID=%d (tokenizer EOSID=%d, config.json eos_token_id raw pre-fallback logged above if mismatched)", cfg.EOSTokenID, tok.EOSID())
-
-	// Weights are loaded using the default stream; actual inference creates
-	// a fresh GPU stream on the calling thread (MLX streams are thread-local).
-	// Pin to this OS thread for the whole load so lazy transpose evals (and
-	// the thread-local default stream) stay consistent.
-	runtime.LockOSThread()
-	defer runtime.UnlockOSThread()
-	loadStream, err := backend.DefaultStream()
-	if err != nil {
-		return nil, fmt.Errorf("create load stream: %w", err)
-	}
-
-	if err := arch.InitWeights(weightsPath, loadStream); err != nil {
-		loadStream.Free()
-		return nil, fmt.Errorf("load weights: %w", err)
-	}
 
 	// See NewModelFromFiles: one explicit GC reclaims the released safetensors
 	// file blob so it doesn't inflate the first generation's GC threshold.
