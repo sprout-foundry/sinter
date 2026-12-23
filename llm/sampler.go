@@ -199,3 +199,16 @@ func applyRepetitionPenalty(logits []float32, recentTokens []int, penalty float3
 		}
 	}
 }
+
+// applyPresencePenalty subtracts penalty once from the logit of each
+// distinct token in recentTokens.
+func applyPresencePenalty(logits []float32, recentTokens []int, penalty float32) {
+	seen := make(map[int]bool)
+	for _, id := range recentTokens {
+		if id < 0 || id >= len(logits) || seen[id] {
+			continue
+		}
+		seen[id] = true
+		logits[id] -= penalty
+	}
+}

@@ -483,6 +483,12 @@ type GenerateConfig struct {
 	TopP              float32
 	TopK              int
 	RepetitionPenalty float32
+	// PresencePenalty is subtracted from the logit of every token already
+	// in the recent window (the repetition-penalty window), whatever its
+	// count or sign. 0 disables it. Unlike RepetitionPenalty it is a flat
+	// shift, so it discourages re-emitting earlier text without scaling
+	// down tokens the model is confident in.
+	PresencePenalty float32
 	// MaxMTPDrafts enables MTP-assisted self-speculative decoding on the
 	// greedy path when the architecture has a multi-token prediction head
 	// (raw Qwen3.5 HF exports). 0 disables it. The MTP head drafts up to
@@ -1003,10 +1009,10 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 		posBase += m.posDelta
 	}
 
-	// Fast greedy path: no repetition penalty means we can sample on the GPU
+	// Fast greedy path: no penalties means we can sample on the GPU
 	// (argmax) and avoid transferring the full [vocab] logits vector each step.
 	greedyArch, greedyOK := m.arch.(GreedyArchitecture)
-	useGPUArgmax := greedyOK && genCfg.Temperature <= 0 && genCfg.RepetitionPenalty == 0
+	useGPUArgmax := greedyOK && genCfg.Temperature <= 0 && genCfg.RepetitionPenalty == 0 && genCfg.PresencePenalty == 0
 	// Image prompts step aside from the speculative and compiled paths.
 	// Each derives absolute positions from the token count — compiled sizes
 	// its buffers from promptLen, prompt-lookup's verify batch reuses one
@@ -1108,6 +1114,9 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 	} else {
 		if genCfg.RepetitionPenalty != 0 {
 			applyRepetitionPenalty(logits, tokenIDs, genCfg.RepetitionPenalty)
+		}
+		if genCfg.PresencePenalty != 0 {
+			applyPresencePenalty(logits, repetitionPenaltyWindow(tokenIDs, nil), genCfg.PresencePenalty)
 		}
 		nextToken = sample(logits, genCfg)
 	}
@@ -1522,6 +1531,9 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 			if genCfg.RepetitionPenalty != 0 {
 				applyRepetitionPenalty(logits, recent, genCfg.RepetitionPenalty)
 			}
+			if genCfg.PresencePenalty != 0 {
+				applyPresencePenalty(logits, recent, genCfg.PresencePenalty)
+			}
 
 			nextToken = sample(logits, genCfg)
 		}
@@ -1618,7 +1630,7 @@ func (m *Model) DecodeTokenIDs(ids []int) string {
 // raw prompt string fed to the model.
 func (m *Model) FormatChat(messages []ChatMessage) string {
 	if m.remote != nil {
-		return remoteRenderChat(messages)
+		return remoteRenderChat(messages, false)
 	}
 	return m.tokenizer.FormatChat(messages)
 }
@@ -1636,6 +1648,9 @@ func (m *Model) Tokenizer() *Tokenizer { return m.tokenizer }
 // block makes it answer with nothing (first token = <|im_end|>). Callers that
 // don't have a model instance yet can use Tokenizer.FormatChat.
 func (m *Model) FormatChatForModel(messages []ChatMessage) string {
+	if m.remote != nil {
+		return remoteRenderChat(messages, false)
+	}
 	if m.tokenizer != nil && m.tokenizer.isMiniCPM5() {
 		return m.tokenizer.formatMiniCPM5Chat(messages)
 	}
@@ -1653,10 +1668,7 @@ func (m *Model) FormatChatForModel(messages []ChatMessage) string {
 // asks about thinking gets today's behavior on every model.
 func (m *Model) FormatChatThinking(messages []ChatMessage, enableThinking bool) string {
 	if m.remote != nil {
-		// The remote server applies its own template; sinter renders the
-		// Qwen-style body. Thinking is off by default (closed empty block),
-		// matching the native path's universal default.
-		return remoteRenderChat(messages)
+		return remoteRenderChat(messages, enableThinking)
 	}
 	if m.tokenizer == nil {
 		return ""
@@ -1922,7 +1934,7 @@ func inklingToolDeclare(tools []ToolSpec) string {
 
 func (m *Model) DecodeToken(id int) string {
 	if m.remote != nil {
-		return m.remote.remoteDecode([]int{id})
+		return m.remote.remoteDecodeToken(id)
 	}
 	return m.tokenizer.Decode([]int{id})
 }

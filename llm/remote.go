@@ -50,6 +50,11 @@ type remoteClient struct {
 	// Resolved once from /props + /tokenize and cached.
 	stopIDs     []int
 	stopIDsOnce sync.Once
+
+	// tokenText memoizes /detokenize per token ID (int -> string), so a
+	// streaming caller decoding every token pays one round trip per
+	// distinct token instead of one per generated token.
+	tokenText sync.Map
 }
 
 // detectRemoteClient reports whether inference should be delegated to a
@@ -127,7 +132,7 @@ func RemoteServedModel() string {
 	}
 	defer resp.Body.Close()
 	var p struct {
-		ModelPath string `json:"model_path"`
+		ModelPath  string `json:"model_path"`
 		ModelAlias string `json:"model_alias"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&p); err != nil {
@@ -420,16 +425,18 @@ func (rc *remoteClient) encodeOne(s string) (int, bool) {
 // ---------------------------------------------------------------------------
 
 type completionRequest struct {
-	Prompt             string   `json:"prompt"`
-	NPredict           int      `json:"n_predict"`
-	Temperature        float32  `json:"temperature"`
-	TopP               float32  `json:"top_p"`
-	TopK               int      `json:"top_k"`
-	RepeatPenalty      float32  `json:"repeat_penalty"`
-	Stream             bool     `json:"stream"`
-	CachePrompt        bool     `json:"cache_prompt"`
-	IgnoreEOS          bool     `json:"ignore_eos"`
-	Stop               []string `json:"stop,omitempty"`
+	Prompt          string   `json:"prompt"`
+	NPredict        int      `json:"n_predict"`
+	Temperature     float32  `json:"temperature"`
+	TopP            float32  `json:"top_p"`
+	TopK            int      `json:"top_k"`
+	RepeatPenalty   float32  `json:"repeat_penalty"`
+	RepeatLastN     int      `json:"repeat_last_n"`
+	PresencePenalty float32  `json:"presence_penalty"`
+	Stream          bool     `json:"stream"`
+	CachePrompt     bool     `json:"cache_prompt"`
+	IgnoreEOS       bool     `json:"ignore_eos"`
+	Stop            []string `json:"stop,omitempty"`
 }
 
 type completionChunk struct {
@@ -440,9 +447,9 @@ type completionChunk struct {
 
 // thinkState tracks the <think>…</think> block boundary across the SSE
 // text chunks of one remote generation. The remote prompt opens the block
-// with an unclosed "<think>" cue, so generation starts inside the trace;
-// the model emits "</think>" when it is done reasoning. inBlock starts
-// true for that reason. hold keeps back a marker-sized tail so a marker
+// with an unclosed "<think>" cue when thinking is on, so generation starts
+// inside the trace and the model emits "</think>" when it is done
+// reasoning; inBlock starts true then. hold keeps back a marker-sized tail so a marker
 // split across chunks is still detected.
 type thinkState struct {
 	inBlock bool
@@ -512,9 +519,12 @@ func (rc *remoteClient) remoteGenerate(ctx context.Context, prompt string, genCf
 		TopP:          genCfg.TopP,
 		TopK:          genCfg.TopK,
 		RepeatPenalty: repeatPenalty,
-		Stream:        true,
-		CachePrompt:   true,
-		IgnoreEOS:     genCfg.IgnoreEOS,
+		// The server's default window is 64 tokens; match the native one.
+		RepeatLastN:     repetitionPenaltyWindowTokens,
+		PresencePenalty: genCfg.PresencePenalty,
+		Stream:          true,
+		CachePrompt:     true,
+		IgnoreEOS:       genCfg.IgnoreEOS,
 	}
 	body, err := json.Marshal(reqBody)
 	if err != nil {
@@ -542,8 +552,7 @@ func (rc *remoteClient) remoteGenerate(ctx context.Context, prompt string, genCf
 	prefillStart := time.Now()
 	var firstToken = true
 	// Thinking-block boundary tracker for ReasoningFn (see thinkFeed).
-	var thinkSt thinkState
-	thinkSt.inBlock = true // the remote prompt opens the block with an unclosed cue
+	thinkSt := thinkState{inBlock: promptOpensThink(prompt)}
 	// The SSE stream emits the EOS token as a regular token (stop:false);
 	// the native path filters EOS unconditionally (shouldFilterToken returns
 	// true for isStopToken before any IgnoreEOS check), so the remote path
@@ -651,27 +660,53 @@ type detokenizeRequest struct {
 }
 
 func (rc *remoteClient) remoteDecode(ids []int) string {
-	if len(ids) == 0 {
-		return ""
+	text, _ := rc.detokenize(ids)
+	return text
+}
+
+// remoteDecodeToken decodes one token ID. A failed lookup is not cached,
+// so a transient server error costs that token's text once rather than
+// for the rest of the session.
+func (rc *remoteClient) remoteDecodeToken(id int) string {
+	if v, ok := rc.tokenText.Load(id); ok {
+		return v.(string)
 	}
-	body, _ := json.Marshal(detokenizeRequest{Tokens: ids})
-	httpReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, rc.baseURL+"/detokenize", bytes.NewReader(body))
+	text, err := rc.detokenize([]int{id})
 	if err != nil {
 		return ""
+	}
+	rc.tokenText.Store(id, text)
+	return text
+}
+
+func (rc *remoteClient) detokenize(ids []int) (string, error) {
+	if len(ids) == 0 {
+		return "", nil
+	}
+	body, err := json.Marshal(detokenizeRequest{Tokens: ids})
+	if err != nil {
+		return "", err
+	}
+	httpReq, err := http.NewRequestWithContext(context.Background(), http.MethodPost, rc.baseURL+"/detokenize", bytes.NewReader(body))
+	if err != nil {
+		return "", err
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	resp, err := rc.http.Do(httpReq)
 	if err != nil {
-		return ""
+		return "", err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("llm: remote detokenize: status %d", resp.StatusCode)
+	}
 	var dr struct {
 		Content string `json:"content"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&dr); err != nil {
-		return ""
+		return "", err
 	}
-	return dr.Content
+	return dr.Content, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -715,14 +750,28 @@ func remoteRenderChatBody(messages []ChatMessage) string {
 	return sb.String()
 }
 
+const (
+	remoteThinkOpenCue   = "<|im_start|>assistant\n<think>\n"
+	remoteThinkClosedCue = "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+)
+
 // remoteRenderChat renders the full prompt: the chat body plus the
-// generation cue that opens a thinking block. Thinking is on by default:
-// the model reasons before answering (verified: raw /completion emits the
-// trace, then </think>, then the answer). Callers that need the answer
-// only must strip the <think>…</think> block (sprout-local does this in
-// its hygiene pass and delta filter).
-func remoteRenderChat(messages []ChatMessage) string {
-	return remoteRenderChatBody(messages) + "<|im_start|>assistant\n<think>\n"
+// generation cue. With thinking off (the default, matching the native
+// FormatChat) the cue is the closed empty block and the model answers
+// directly; with it on, the cue opens a block the model closes itself.
+// The server's --reasoning flag cannot do this for sinter: it applies
+// only to the chat endpoints, and sinter uses the raw /completion.
+func remoteRenderChat(messages []ChatMessage, enableThinking bool) string {
+	if enableThinking {
+		return remoteRenderChatBody(messages) + remoteThinkOpenCue
+	}
+	return remoteRenderChatBody(messages) + remoteThinkClosedCue
+}
+
+// promptOpensThink reports whether prompt ends inside an open thinking
+// block, so generation starts in the trace.
+func promptOpensThink(prompt string) bool {
+	return strings.HasSuffix(strings.TrimRight(prompt, " \n"), "<think>")
 }
 
 // LastPromptMsRemote is the remote implementation of LastPromptMs.

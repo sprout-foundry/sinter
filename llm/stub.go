@@ -21,6 +21,7 @@ type GenerateConfig struct {
 	TopP              float32
 	TopK              int
 	RepetitionPenalty float32
+	PresencePenalty   float32
 	ThinkingTokens    bool
 	EnableThinking    bool
 	ReasoningFn       func(chunk string)
