@@ -53,6 +53,7 @@ Model catalog with RAM tiers and auto-selection lives in `llm/catalog`
 | `SINTER_WIRED_LIMIT=0` | Don't wire model buffers in GPU memory after `ApplyMemoryLimits` (wired by default, capped at the GPU's recommended working set) |
 | `SINTER_LOAD_NOCOPY=0` | Copy safetensors weights into MLX instead of reading them straight into memory MLX adopts |
 | `SINTER_PERSIST_CONVERSATION=0` | Do not save the latest conversation's prefix slot to the prefix store at Close |
+| `SINTER_PREFILL_CHUNK=<n>` | Prefill in chunks of n tokens (default: 2048 for qwen35, 512 otherwise) |
 | `SINTER_SNAPSHOT_COPY=1` | Copy prefix-slot snapshots through host memory on MLX instead of retaining them |
 | `SINTER_COMPILED_DECODE`, `SINTER_MTP_*` | Experimental decode-path opt-ins (parity-tested, MLX only) |
 | `SINTER_GGML_BATCH=0` | Disable GGML batched eval (on by default; restores eager per-op eval) |

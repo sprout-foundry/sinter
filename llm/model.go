@@ -2088,19 +2088,36 @@ func (m *Model) makeIDsArray(ids []int) tensor.Array {
 }
 
 // prefillChunkTokens bounds how many prompt tokens one prefill forward
-// processes. Peak memory scales with chunk length, not just prompt length:
-// MLX evaluates a whole forward as one lazy graph, so every layer's
-// intermediates for the chunk are live at once, and the fused SDPA kernel's
-// scratch scales with the query length too. Measured on LFM3-VL-2B with a
-// 30K prompt: one pass peaked at 16.5 GB; 2048-token chunks with the pool
-// cleared between them peak far lower, at no throughput cost. mlx-lm uses
-// 2048; qwen35's own chunking measured 512 as the point of diminishing
-// returns and this follows it. SINTER_PREFILL_CHUNK overrides; 0 disables.
+// processes. Peak memory scales with chunk length: MLX evaluates a whole
+// forward as one lazy graph, and the fused SDPA kernel's scratch scales with
+// the query length. An architecture whose forward bounds its own transient
+// memory can ask for longer chunks (PrefillChunkSizer).
+// SINTER_PREFILL_CHUNK overrides both; 0 disables chunking.
 const prefillChunkTokens = 512
 
-func prefillChunk() int {
+// PrefillChunkSizer is implemented by architectures that prefer a prefill
+// chunk length other than prefillChunkTokens.
+type PrefillChunkSizer interface {
+	PrefillChunkTokens() int
+}
+
+// PrefillChunkOverride returns SINTER_PREFILL_CHUNK when it is set to a
+// valid length, so architectures that chunk internally follow it too.
+func PrefillChunkOverride() (int, bool) {
 	if v := os.Getenv("SINTER_PREFILL_CHUNK"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func (m *Model) prefillChunk() int {
+	if n, ok := PrefillChunkOverride(); ok {
+		return n
+	}
+	if cs, ok := m.arch.(PrefillChunkSizer); ok {
+		if n := cs.PrefillChunkTokens(); n > 0 {
 			return n
 		}
 	}
@@ -2121,7 +2138,7 @@ func prefillChunk() int {
 // agent loop — every turn after the first is "cached system prompt + new
 // tool output" — and its tool output is exactly what grows without bound.
 func (m *Model) prefillText(tokenIDs []int, startPos int, cache *KVCache) ([]float32, error) {
-	chunk := prefillChunk()
+	chunk := m.prefillChunk()
 	if chunk <= 0 || len(tokenIDs) <= chunk {
 		ids := m.makeIDsArray(tokenIDs)
 		defer ids.Free()

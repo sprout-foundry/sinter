@@ -591,27 +591,26 @@ func (q *Qwen35) prefillAt(ids tensor.Array, seqLen, startPos int, cache *llm.KV
 	return q.logitsToFloat32(logits)
 }
 
+// PrefillChunkTokens is the prefill chunk length. The prefill forward
+// evaluates layer by layer, which bounds its transient memory, so it can run
+// chunks four times llm's default. Measured against 512-token chunks with a
+// lazy whole-chunk graph: qwen3.6-35b-a3b-4bit prefills 7.9K tokens in
+// 11.4-11.6 s vs 14.7-15.0 s and peaks at 23.7 GB vs 28.5 GB; at 24K tokens
+// 41.6 s vs 49.3 s. qwen3.5-4b and -9b take as long as before (44 s, 78 s
+// at 24K) and peak at 6.6 GB vs 11.0 GB and 9.8 GB vs 14.4 GB.
+func (q *Qwen35) PrefillChunkTokens() int { return 2048 }
+
+// layerEvalMinTokens is the shortest prefill chunk evaluated layer by layer.
+const layerEvalMinTokens = 256
+
 func (q *Qwen35) prefillInternal(ids tensor.Array, seqLen, startPos int, cache *llm.KVCache) (tensor.Array, error) {
-	// Chunked prefill: process large sequences in segments to avoid
-	// exceeding Metal's maximum buffer size (~9.5GB on 16GB machines).
-	// Each chunk runs through all layers, attending to itself + cached K/V.
-	//
-	// The original 1024-vs-4096 test (see git history) found smaller chunks
-	// made peak slightly worse and concluded chunk length didn't matter —
-	// that read was confounded by two real leaks active at the time (an
-	// unfreed swiglu output, and an unfreed logits array on every
-	// cache-building chunk). With both fixed, re-running the same sweep
-	// shows the opposite: peak scales cleanly with chunk length (20K-token
-	// prefill, same 4B model): 4096->12.4GB, 2048->8.3GB, 1024->6.0GB,
-	// 512->4.8GB, 256->4.2GB, 128->4.0GB, all at ~65-78s wall time (flat,
-	// i.e. no throughput cost). This confirms the fused SDPA kernel's own
-	// scratch scales with query chunk length even under an identical
-	// causal-mask call to mlx-lm's, and matches mlx-lm's smaller default
-	// (2048) pointing the same direction. Picked 512: past that point
-	// returns diminish fast (256/128 only shave another 12%/5%) for 4x/8x
-	// more chunk-loop iterations, which isn't validated across the other
-	// architectures (LFM2, Gemma4) sharing this chunking path.
-	const prefillChunkSize = 512
+	// Chunked prefill: each chunk runs through all layers, attending to
+	// itself plus the cached K/V. Peak memory scales with the chunk length;
+	// see PrefillChunkTokens.
+	prefillChunkSize := q.PrefillChunkTokens()
+	if n, ok := llm.PrefillChunkOverride(); ok && n > 0 {
+		prefillChunkSize = n
+	}
 
 	if seqLen <= prefillChunkSize || cache == nil {
 		return q.prefillInternalChunk(ids, seqLen, startPos, cache, true)
@@ -709,14 +708,16 @@ func (q *Qwen35) prefillInternalChunk(ids tensor.Array, seqLen, startPos int, ca
 		}
 		h.Free()
 		h = out
-		// Neither per-layer h.Eval() nor per-layer s.Synchronize() (full
-		// stream barrier) fixed the long-context memory blowup — both only
-		// reduced it (32GB -> 27-29GB at 20K tokens), while costing real
-		// prefill latency. Per-chunk tracing (see the after-layer-loop
-		// checkpoint below) showed the growth tracks each chunk's
-		// *cumulative* attended context, not per-layer state — pointing at
-		// the full-attention kernel's own scratch memory, not anything an
-		// eval boundary here can fix. Left debug-only; see prefillChunkSize.
+		// Evaluate layer by layer. Left lazy, the whole chunk is one graph
+		// whose intermediates stay live together: at 2048-token chunks on
+		// qwen3.6-35b-a3b-4bit that peaked 19 GB above the weights; per
+		// layer it stays within 2-3 GB, and prefill runs faster. A short
+		// chunk's graph is small, and the per-layer waits cost it ~40 ms.
+		if seqLen >= layerEvalMinTokens {
+			if err := h.Eval(); err != nil {
+				return nil, fmt.Errorf("layer %d eval: %w", i, err)
+			}
+		}
 		if debugMem {
 			if err := s.Synchronize(); err != nil {
 				return nil, fmt.Errorf("debug sync layer %d: %w", i, err)
