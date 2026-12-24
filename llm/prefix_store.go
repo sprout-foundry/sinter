@@ -21,11 +21,13 @@ import (
 // prefixSlots) already make later turns cheap, but they die with the
 // process: a restarted agent pays the full system-prompt prefill again.
 //
-// Only the warm system prefix is persisted — the static prompt prefix that
-// WarmSystemPrefix computes and that every conversation shares. Persisting
-// each conversation's own slot would rewrite hundreds of megabytes per turn
-// for a hit the in-memory slots already serve, so the store holds the
-// protected slot and nothing else.
+// It holds the warm system prefix — the static prompt prefix that
+// WarmSystemPrefix computes and that every conversation shares — and, under
+// conv-* names, the most recent conversations' slots as they stood when
+// their Model closed (see persistConversation), so a resumed session skips
+// re-prefilling its history. Conversations are written once at Close rather
+// than per turn, which would rewrite hundreds of megabytes for hits the
+// in-memory slots already serve.
 //
 // Safety is the whole design constraint. A slot is only served when the
 // model fingerprint, the image key and the exact token sequence all match,
@@ -143,6 +145,10 @@ func modelFingerprint(modelDir string) (string, error) {
 // from the entry's content, so re-warming the same system prefix overwrites
 // nothing and never grows the directory.
 func (s *prefixStore) path(e prefixStoreEntry) string {
+	return filepath.Join(s.dir, "prefix-"+s.entryHash(e)+".bin")
+}
+
+func (s *prefixStore) entryHash(e prefixStoreEntry) string {
 	h := sha256.New()
 	fmt.Fprintf(h, "%s\x00%s\x00%d\x00", s.fingerprint, e.imageKey, e.posDelta)
 	for _, tok := range e.tokens {
@@ -150,18 +156,25 @@ func (s *prefixStore) path(e prefixStoreEntry) string {
 		binary.LittleEndian.PutUint32(b[:], uint32(tok))
 		h.Write(b[:])
 	}
-	return filepath.Join(s.dir, "prefix-"+hex.EncodeToString(h.Sum(nil))[:16]+".bin")
+	return hex.EncodeToString(h.Sum(nil))[:16]
 }
 
 // Save writes cache to the store under entry, atomically (temp file plus
 // rename) so a concurrent reader never sees a half-written slot and a crash
 // cannot leave a truncated one. An existing file with the same content is
 // left alone: the name is content-derived, so the bytes would be identical.
-func (s *prefixStore) Save(e prefixStoreEntry, cache *KVCache) (err error) {
+func (s *prefixStore) Save(e prefixStoreEntry, cache *KVCache) error {
+	if err := s.write(s.path(e), e, cache); err != nil {
+		return err
+	}
+	s.evict()
+	return nil
+}
+
+func (s *prefixStore) write(dst string, e prefixStoreEntry, cache *KVCache) (err error) {
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
 		return fmt.Errorf("prefix store: mkdir: %w", err)
 	}
-	dst := s.path(e)
 	if _, statErr := os.Stat(dst); statErr == nil {
 		// The name is content-derived, so an existing file holds these exact
 		// bytes. Verify it is actually readable before trusting it: a file
@@ -201,7 +214,6 @@ func (s *prefixStore) Save(e prefixStoreEntry, cache *KVCache) (err error) {
 	if err = os.Rename(tmp.Name(), dst); err != nil {
 		return fmt.Errorf("prefix store: rename: %w", err)
 	}
-	s.evict()
 	return nil
 }
 
@@ -214,6 +226,8 @@ func (s *prefixStore) Find(tokenIDs []int, imageKey string) (prefixStoreEntry, s
 	if err != nil {
 		return prefixStoreEntry{}, "", false
 	}
+	convs, _ := filepath.Glob(filepath.Join(s.dir, "conv-*.bin"))
+	matches = append(matches, convs...)
 	var best prefixStoreEntry
 	bestPath := ""
 	for _, path := range matches {
@@ -270,21 +284,32 @@ func (s *prefixStore) Load(path string, numLayers int, stream tensor.Stream, bac
 // disk, never correctness.
 func (s *prefixStore) evict() {
 	matches, err := filepath.Glob(filepath.Join(s.dir, "prefix-*.bin"))
-	if err != nil || len(matches) <= maxPersistedPrefixes {
+	if err != nil {
+		return
+	}
+	evictOldest(matches, maxPersistedPrefixes)
+}
+
+// evictOldest removes all but the keep most recently written of paths.
+func evictOldest(paths []string, keep int) {
+	if len(paths) <= keep {
 		return
 	}
 	type aged struct {
 		path string
 		mod  int64
 	}
-	files := make([]aged, 0, len(matches))
-	for _, path := range matches {
+	files := make([]aged, 0, len(paths))
+	for _, path := range paths {
 		if st, err := os.Stat(path); err == nil {
 			files = append(files, aged{path, st.ModTime().UnixNano()})
 		}
 	}
+	if len(files) <= keep {
+		return
+	}
 	sort.Slice(files, func(i, j int) bool { return files[i].mod < files[j].mod })
-	for _, f := range files[:len(files)-maxPersistedPrefixes] {
+	for _, f := range files[:len(files)-keep] {
 		_ = os.Remove(f.path)
 	}
 }

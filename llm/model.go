@@ -837,11 +837,12 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 	shared, slotIdx := 0, -1
 	if len(tokenIDs) <= m.maxPrefixLenTokens() {
 		shared, slotIdx = m.bestPrefixSlot(tokenIDs, imageKey)
-		if slotIdx < 0 {
-			// No in-memory slot matches. A previous process may have left the
-			// warm system prefix on disk; adopting it turns this cold start's
-			// full prefill into a delta prefill.
-			if idx := m.adoptPersistedSlot(tokenIDs, imageKey); idx >= 0 {
+		if slotIdx < 0 || m.prefixSlots[slotIdx].protected {
+			// Nothing in memory beyond the shared warm base matches. A
+			// previous process may have left the warm prefix, or this very
+			// conversation, on disk; adopting it turns a full or history
+			// prefill into a delta prefill.
+			if idx := m.adoptPersistedSlot(tokenIDs, imageKey, shared); idx >= 0 {
 				slotIdx = idx
 				shared = len(m.prefixSlots[idx].tokens)
 			}
@@ -1619,6 +1620,7 @@ func (m *Model) Close() error {
 	// Free on the same dedicated GPU thread everything was created on (see
 	// runOnGPUThread), then shut the worker down.
 	m.runOnGPUThread(func() {
+		m.persistConversation()
 		for _, slot := range m.prefixSlots {
 			m.releaseSlotStorage(slot)
 		}
@@ -2322,12 +2324,12 @@ func (m *Model) spillIdleSlots(keepIdx int) {
 // The persisted file is left in place — it is shared with every other
 // process using this model, unlike the temp spill files ensureSlotResident
 // consumes.
-func (m *Model) adoptPersistedSlot(tokenIDs []int, imageKey string) int {
+func (m *Model) adoptPersistedSlot(tokenIDs []int, imageKey string, longerThan int) int {
 	if m.prefixStore == nil {
 		return -1
 	}
 	entry, path, ok := m.prefixStore.Find(tokenIDs, imageKey)
-	if !ok {
+	if !ok || len(entry.tokens) <= longerThan {
 		return -1
 	}
 	cache, err := m.prefixStore.Load(path, m.cacheSlots(), m.stream, m.backend)
