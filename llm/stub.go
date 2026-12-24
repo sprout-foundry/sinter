@@ -59,6 +59,9 @@ func (m *Model) FormatChatTools(messages []ChatMessage, tools []ToolSpec) (strin
 
 func (m *Model) ThinkingBudgetExhausted() bool { return false }
 
+// ThinkingLoop is a no-op on stub builds.
+func (m *Model) ThinkingLoop() (string, int, bool) { return "", 0, false }
+
 type GenerationStats struct {
 	PromptTokens    int
 	CachedTokens    int

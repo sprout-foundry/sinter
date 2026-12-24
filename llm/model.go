@@ -67,7 +67,17 @@ type Model struct {
 	// generation at the next loop check (see isStopToken).
 	thinkTokens    int
 	thinkBudgetHit bool
-	genTokens      int // tokens produced by the current Generate, for the decode debug log
+	// genIDs is every token the current Generate produced; thinkStart is
+	// where its thinking block began and thinkLoopCut where a looping block
+	// was cut (-1 when it was not). lastThinkLoop is one copy of the span.
+	genIDs        []int
+	thinkStart    int
+	thinkLoopCut  int
+	lastThinkLoop string
+	// lastThinkLoopReport is lastThinkLoop as of the end of the most recent
+	// generation, copied under mu like lastThinkBudgetHit.
+	lastThinkLoopReport string
+	genTokens           int // tokens produced by the current Generate, for the decode debug log
 	// lastThinkBudgetHit is thinkBudgetHit as of the end of the most recent
 	// generation, copied under mu so ThinkingBudgetExhausted stays valid
 	// after the lock is released (a concurrent Generate resets the live flag).
@@ -562,6 +572,11 @@ type GenerateConfig struct {
 	// thinking model that degenerates into a repetition loop never emits
 	// its close marker, so without this it runs to MaxTokens in silence.
 	MaxThinkingTokens int
+	// RecoverThinking, when the thinking block is stopped (over
+	// MaxThinkingTokens, or looping — see thinkingLoopPeriod), closes the
+	// block where it was stopped and continues to the answer instead of
+	// ending the generation with none.
+	RecoverThinking bool
 	// StablePrefix, when set to a prefix of the prompt that ends on a token
 	// boundary, is where the prefix cache is snapshotted instead of the end
 	// of the prompt. Callers pass the prompt up to any one-shot trailing
@@ -669,9 +684,10 @@ func (m *Model) generateMultimodal(ctx context.Context, prompt string, parts []I
 	}
 	var genErr error
 	m.runOnGPUThread(func() {
-		genErr = m.generateLockedParts(ctx, prompt, parts, genCfg, onToken)
+		genErr = m.generateClosingThinking(ctx, prompt, parts, genCfg, onToken)
 	})
 	m.lastThinkBudgetHit = m.thinkBudgetHit
+	m.lastThinkLoopReport = m.lastThinkLoop
 	return genErr
 }
 
@@ -708,9 +724,10 @@ func (m *Model) generate(ctx context.Context, prompt string, genCfg GenerateConf
 
 	var genErr error
 	m.runOnGPUThread(func() {
-		genErr = m.generateLocked(ctx, prompt, genCfg, onToken)
+		genErr = m.generateClosingThinking(ctx, prompt, nil, genCfg, onToken)
 	})
 	m.lastThinkBudgetHit = m.thinkBudgetHit
+	m.lastThinkLoopReport = m.lastThinkLoop
 	return genErr
 }
 
@@ -746,6 +763,9 @@ func (m *Model) generateLockedParts(ctx context.Context, prompt string, parts []
 	m.thinkTokens = 0
 	m.thinkBudgetHit = false
 	m.genTokens = 0
+	m.genIDs = m.genIDs[:0]
+	m.thinkStart = 0
+	m.thinkLoopCut = -1
 
 	tokenIDs := m.tokenizer.Encode(prompt)
 	if len(tokenIDs) == 0 {
@@ -2477,6 +2497,7 @@ func findPromptLookupCandidates(tokens []int, nGramSize, maxDraft int) []int {
 // whole run under mu.
 func (m *Model) shouldFilterToken(tokenID int, genCfg GenerateConfig) bool {
 	m.genTokens++
+	m.genIDs = append(m.genIDs, tokenID)
 	// Never surface the EOS token to callbacks: it terminates generation and
 	// decoding it would inject <|im_end|> (or similar) into the output text.
 	if m.isStopToken(tokenID) {
@@ -2490,6 +2511,7 @@ func (m *Model) shouldFilterToken(tokenID int, genCfg GenerateConfig) bool {
 	// every following token until another id-0 closed it.
 	if m.thinkID > 0 && tokenID == m.thinkID {
 		m.inThinkBlock = true
+		m.thinkStart = len(m.genIDs)
 		return true // drop the <think> marker itself
 	}
 	if m.endThinkID > 0 && tokenID == m.endThinkID {
@@ -2501,13 +2523,7 @@ func (m *Model) shouldFilterToken(tokenID int, genCfg GenerateConfig) bool {
 	}
 
 	if m.inThinkBlock {
-		m.thinkTokens++
-		if genCfg.MaxThinkingTokens > 0 && m.thinkTokens > genCfg.MaxThinkingTokens {
-			if !m.thinkBudgetHit {
-				log.Printf("llm: thinking budget exhausted after %d tokens; stopping generation", m.thinkTokens)
-			}
-			m.thinkBudgetHit = true
-		}
+		m.noteThinkingToken(genCfg)
 		if genCfg.ReasoningFn != nil {
 			genCfg.ReasoningFn(m.DecodeToken(tokenID))
 		}
