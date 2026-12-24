@@ -19,6 +19,10 @@ const prefillChunk = 512
 // returning the last position's logits. Without a cache there is nothing to
 // carry between chunks, so the sequence runs whole.
 func (m *Model) prefill(ids tensor.Array, seqLen, startPos int, cache *llm.KVCache) ([]float32, error) {
+	prefillChunk := prefillChunk
+	if n, ok := llm.PrefillChunkOverride(); ok {
+		prefillChunk = n
+	}
 	if cache == nil || seqLen <= prefillChunk {
 		return m.forward(ids, seqLen, startPos, cache, true)
 	}

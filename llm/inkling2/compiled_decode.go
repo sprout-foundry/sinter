@@ -4,7 +4,6 @@ package inkling2
 
 import (
 	"fmt"
-	"os"
 
 	"github.com/sprout-foundry/sinter/llm"
 	"github.com/sprout-foundry/sinter/mlx"
@@ -34,9 +33,12 @@ type compiledDecode struct {
 	closure *mlx.Closure
 	plain   *mlx.Closure
 
-	// capacity is the fixed K/V length for every slot. Shapes are constant
-	// for a whole generation; a change would recompile.
+	// capacity is the K/V length of the full-attention slots. Every step
+	// attends over all of it, so it starts a little past the prompt and
+	// grows (recompiling) only when the reply reaches it; limit is the
+	// most the generation budget can need.
 	capacity int
+	limit    int
 
 	// ringLen is the K/V length of the local-layer slots. A local layer
 	// only sees its window, so its slots are rings indexed by pos mod
@@ -63,8 +65,10 @@ func (m *Model) PrepareCompiledDecode(promptLen, maxTokens int, cache *llm.KVCac
 	}
 
 	slots := m.CacheSlots()
+	limit := roundUpTo(promptLen+maxTokens, compiledGrowStep)
 	cd := &compiledDecode{
-		capacity: roundUpTo(promptLen+maxTokens, compiledGrowStep),
+		capacity: initialCapacity(promptLen, limit, localWindow(true, m.cfg)),
+		limit:    limit,
 		kBufs:    make([]tensor.Array, slots),
 		vBufs:    make([]tensor.Array, slots),
 		convs:    make([]convWindows, slots),
@@ -86,82 +90,16 @@ func (m *Model) PrepareCompiledDecode(promptLen, maxTokens int, cache *llm.KVCac
 		return fail(err)
 	}
 
-	inputs, err := m.compiledDecodePlaceholders(cd)
-	if err != nil {
-		return fail(err)
-	}
-	plain, err := mlx.NewClosure(func(in []*mlx.Array) ([]*mlx.Array, error) {
-		return m.compiledDecodeBody(in)
-	})
-	if err != nil {
-		freeArrays(inputs)
-		return fail(fmt.Errorf("inkling2: compiled decode: new closure: %w", err))
-	}
-
-	// NO_SIMPLIFY keeps the eager op sequence, so the compiled path stays
-	// bit-identical to eager and parity tests keep their meaning.
-	mode := mlx.CompileModeNoSimplify
-	if os.Getenv("INKL_FUSE") == "1" {
-		mode = mlx.CompileModeEnabled
-	} else if os.Getenv("INKL_FUSE") == "2" {
-		mode = mlx.CompileModeNoFuse
-	}
-	if err := mlx.SetCompileMode(mode); err != nil {
-		plain.Free()
-		freeArrays(inputs)
-		return fail(fmt.Errorf("inkling2: compiled decode: set compile mode: %w", err))
-	}
-	compiled, err := plain.Compile(false)
-	if err != nil {
-		plain.Free()
-		freeArrays(inputs)
-		return fail(fmt.Errorf("inkling2: compiled decode: compile: %w", err))
-	}
-	cd.closure = compiled
-	cd.plain = plain
 	m.cd = cd
-
-	// The first apply runs the trace on placeholder inputs. Its outputs are
-	// discarded, but it must happen before the real loop so the first real
-	// token is a pure replay.
-	//
-	// The state inputs are the model's own arrays, so the trace runs on
-	// zero clones of the same shapes: applying it to the real state would
-	// let the discarded outputs free arrays the model still owns.
-	dummies := make([]*mlx.Array, 0, len(inputs))
-	for _, a := range inputs {
-		z, zerr := m.b.Zeros(a.Shape(), tensor.Dtype(a.Dtype()), m.s)
-		if zerr != nil {
-			freeArrays(inputs)
-			freeArrays(dummies)
-			return fail(fmt.Errorf("inkling2: compiled decode: trace dummy: %w", zerr))
-		}
-		dummies = append(dummies, z.(*mlx.Array))
-	}
-	outs, err := compiled.Apply(dummies)
-	freeArrays(dummies)
-	freeArrays(inputs)
-	if err != nil {
-		if ce := mlx.LastClosureError(); ce != nil {
-			err = ce
-		}
+	if err := m.compileDecodeClosure(cd); err != nil {
 		m.ReleaseCompiledDecode()
-		return fmt.Errorf("inkling2: compiled decode: trace apply: %w", err)
-	}
-	// The trace consumed the state arrays it was given and produced new
-	// ones. The compiled step needs the prefill state intact, so rebuild it
-	// from the cache rather than trusting anything the trace touched.
-	freeArrays(outs)
-	if err := m.loadCompiledState(cd, cache); err != nil {
-		m.ReleaseCompiledDecode()
-		return fmt.Errorf("inkling2: compiled decode: reload state: %w", err)
+		return err
 	}
 	return nil
 }
 
 // loadCompiledState fills cd's K/V buffers and conv windows from the
-// prefilled cache. It runs again after the trace, which consumes the arrays
-// it was given.
+// prefilled cache.
 func (m *Model) loadCompiledState(cd *compiledDecode, cache *llm.KVCache) error {
 	n := cache.CachedLen()
 	for slot := range cd.kBufs {
@@ -286,6 +224,11 @@ func (m *Model) ForwardDecodeCompiled(tokenArr tensor.Array, pos int) (tensor.Ar
 	}
 	if compiledStepHook != nil {
 		compiledStepHook()
+	}
+	if pos >= cd.capacity {
+		if err := m.growCompiledDecode(pos); err != nil {
+			return nil, err
+		}
 	}
 	posArr, err := m.b.NewArrayFromInt32([]int32{int32(pos)}, []int{1, 1})
 	if err != nil {
