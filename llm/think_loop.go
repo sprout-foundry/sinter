@@ -59,29 +59,45 @@ func (m *Model) noteThinkingToken(genCfg GenerateConfig) {
 	}
 }
 
+// recoveredThinkingTokens bounds a thinking block the model reopens after
+// generateClosingThinking closed one; recoveries is how many times a run
+// may be closed and continued.
+const (
+	recoveredThinkingTokens = 512
+	recoveries              = 2
+)
+
 // generateClosingThinking runs a generation and, when RecoverThinking is set
 // and the thinking block was cut (looping or over budget), runs it again
 // with the block closed where it was cut, so the model answers from the
 // reasoning it has instead of returning nothing. The prefix cache holds the
-// first run, so the second prefills only the close marker.
+// prompt, so a continuation prefills only the kept thinking and the marker.
 func (m *Model) generateClosingThinking(ctx context.Context, prompt string, parts []ImagePart, genCfg GenerateConfig, onToken func(int)) error {
 	m.lastThinkLoop = ""
 	err := m.generateLockedParts(ctx, prompt, parts, genCfg, onToken)
-	if err != nil || !genCfg.RecoverThinking || !m.thinkBudgetHit || m.endThinkID <= 0 {
-		return err
-	}
-	cut := len(m.genIDs)
-	if m.thinkLoopCut >= 0 {
-		cut = m.thinkLoopCut
-	}
-	if genCfg.MaxTokens > 0 {
-		genCfg.MaxTokens = max(genCfg.MaxTokens-cut, 1)
-	}
 	loop := m.lastThinkLoop
-	cont := prompt + m.tokenizer.Decode(m.genIDs[:cut]) + m.tokenizer.Decode([]int{m.endThinkID})
-	log.Printf("llm: closing the thinking block after %d tokens and continuing to the answer", cut)
-	err = m.generateLockedParts(ctx, cont, parts, genCfg, onToken)
-	m.lastThinkLoop = loop
+	defer func() { m.lastThinkLoop = loop }()
+	for range recoveries {
+		if err != nil || !genCfg.RecoverThinking || !m.thinkBudgetHit || m.endThinkID <= 0 {
+			break
+		}
+		cut := len(m.genIDs)
+		if m.thinkLoopCut >= 0 {
+			cut = m.thinkLoopCut
+		}
+		if genCfg.MaxTokens > 0 {
+			genCfg.MaxTokens = max(genCfg.MaxTokens-cut, 1)
+		}
+		if genCfg.MaxThinkingTokens <= 0 || genCfg.MaxThinkingTokens > recoveredThinkingTokens {
+			genCfg.MaxThinkingTokens = recoveredThinkingTokens
+		}
+		prompt += m.tokenizer.Decode(m.genIDs[:cut]) + m.tokenizer.Decode([]int{m.endThinkID})
+		log.Printf("llm: closing the thinking block after %d tokens and continuing to the answer", cut)
+		err = m.generateLockedParts(ctx, prompt, parts, genCfg, onToken)
+		if m.lastThinkLoop != "" {
+			loop = m.lastThinkLoop
+		}
+	}
 	return err
 }
 
