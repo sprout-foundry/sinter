@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 
+	"github.com/sprout-foundry/sinter/llm/vision"
 	"github.com/sprout-foundry/sinter/tensor"
 )
 
@@ -34,6 +35,12 @@ type ChatMessage struct {
 	Name             string
 	ToolCalls        []ToolCall
 	ToolCallID       string
+}
+
+// ImagePart is one image of a multimodal prompt, as the real build defines it.
+type ImagePart struct {
+	Pixels    *vision.Pixels
+	AfterText string
 }
 
 // ToolCall is one assistant tool invocation, as the real build defines it.
