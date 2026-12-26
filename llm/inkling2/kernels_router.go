@@ -16,13 +16,35 @@ import (
 // does. Threadgroup 0 also stores the normalized row for the experts.
 //
 // x [H] float32, nw [H] float32, w [E, H] dtype WT (float32, or bfloat16
-// with BF), eps [1]; logits [E],
-// normed [H] float32.
+// with BF), eps [1]; logits [E], normed [H] float32. V4 when H % 4 == 0.
 const routerNormSource = `
     constexpr int VS = ((H + 3) / 4 + 31) / 32;
+    constexpr int IT = (H / 4 + 31) / 32;
     uint tid = thread_position_in_threadgroup.x;
     uint lane = thread_index_in_simdgroup;
     uint sg = simdgroup_index_in_threadgroup;
+    uint e = threadgroup_position_in_grid.x * (TG / 32) + sg;
+    const device WT* wp = w + size_t(min(e, uint(E - 1))) * H;
+
+    // The row's weights load before the norm is known, so the reads overlap
+    // its reduction. With BF they are bf16, four per 64-bit load.
+    float4 wv[V4 ? IT : 1];
+    if (V4) {
+        const device float4* w4 = (const device float4*)wp;
+        const device uint2* h4 = (const device uint2*)wp;
+        #pragma unroll
+        for (int k = 0; k < IT; k++) {
+            int i = min(int(lane) + 32 * k, H / 4 - 1);
+            if (BF) {
+                uint2 u = h4[i];
+                wv[k] = float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xffff0000u),
+                               as_type<float>(u.y << 16), as_type<float>(u.y & 0xffff0000u));
+            } else {
+                wv[k] = w4[i];
+            }
+        }
+    }
+
     threadgroup float sums[32];
     threadgroup float invShared[1];
     if (sg == 0) {
@@ -56,29 +78,20 @@ const routerNormSource = `
             normed[d] = nw[d] * (x[d] * inv);
         }
     }
-    uint e = threadgroup_position_in_grid.x * (TG / 32) + sg;
     if (e >= E) {
         return;
     }
-    const device WT* wp = w + size_t(e) * H;
     float acc = 0.0f;
-    if (H % 4 == 0) {
+    if (V4) {
         const device float4* x4 = (const device float4*)x;
         const device float4* n4 = (const device float4*)nw;
-        const device float4* w4 = (const device float4*)wp;
-        const device uint2* h4 = (const device uint2*)wp;
-        for (int i = lane; i < H / 4; i += 32) {
-            float4 xv = n4[i] * (x4[i] * inv);
-            float4 wv;
-            if (BF) {
-                // Four bf16 weights per 64-bit load, widened exactly.
-                uint2 u = h4[i];
-                wv = float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xffff0000u),
-                            as_type<float>(u.y << 16), as_type<float>(u.y & 0xffff0000u));
-            } else {
-                wv = w4[i];
+        #pragma unroll
+        for (int k = 0; k < IT; k++) {
+            int i = int(lane) + 32 * k;
+            if (i < H / 4) {
+                float4 xv = n4[i] * (x4[i] * inv);
+                acc += xv.x * wv[k].x + xv.y * wv[k].y + xv.z * wv[k].z + xv.w * wv[k].w;
             }
-            acc += xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w;
         }
     } else {
         for (int d = lane; d < H; d += 32) {
@@ -128,6 +141,7 @@ func (m *Model) routerNorm(w, x, normWeight tensor.Array, eps float32) (logits, 
 		cfg.AddTemplateArgInt("TG", tg),
 		cfg.AddTemplateArgDtype("WT", mlx.Dtype(w.Dtype())),
 		cfg.AddTemplateArgBool("BF", w.Dtype() == tensor.BFloat16),
+		cfg.AddTemplateArgBool("V4", h%4 == 0),
 	} {
 		if err != nil {
 			return nil, nil, err
