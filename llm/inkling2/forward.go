@@ -9,17 +9,24 @@ import (
 	"github.com/sprout-foundry/sinter/tensor"
 )
 
-// prefillChunk is the longest span one forward pass runs. The relative bias
-// and attention scores are [heads, chunk, context], so without a bound a long
-// prompt would need tens of GB for a single pass; chunked, each pass extends
-// the cache the way a delta prefill does.
-const prefillChunk = 512
+// prefillChunk is the longest span one forward pass runs; chunked, each pass
+// extends the cache the way a delta prefill does. The fused attention kernel
+// materializes no scores, so the bound is the experts' working set, and a
+// longer chunk fills the expert matmul tiles better. The op-by-op attention
+// materializes [heads, chunk, context] scores and takes gatheredPrefillChunk.
+const (
+	prefillChunk         = 2048
+	gatheredPrefillChunk = 512
+)
 
 // prefill runs ids through the decoder in chunks of at most prefillChunk,
 // returning the last position's logits. Without a cache there is nothing to
 // carry between chunks, so the sequence runs whole.
 func (m *Model) prefill(ids tensor.Array, seqLen, startPos int, cache *llm.KVCache) ([]float32, error) {
 	prefillChunk := prefillChunk
+	if m.b.Name() != "metal" || !fusedPrefillAttention() {
+		prefillChunk = gatheredPrefillChunk
+	}
 	if n, ok := llm.PrefillChunkOverride(); ok {
 		prefillChunk = n
 	}
