@@ -44,9 +44,9 @@ draft quality is not the binding constraint — the verify cost is.
 
 ## Prefill
 
-Through `Generate`, time to first token is 29.6 s on a 16K-token prompt
-(555 tok/s) and 57.4 s at 30K (523 tok/s). A synthetic 8K prompt prefills at
-~608 tok/s (`zz_prefill_test.go`, `SCRATCH_PROMPT_LEN`). Peak memory at 30K
+Through `Generate`, time to first token is 29.3 s on a 16K-token prompt
+(561 tok/s) and 56.2 s at 30K (535 tok/s). A synthetic 8K prompt prefills at
+~620 tok/s (`zz_prefill_test.go`, `SCRATCH_PROMPT_LEN`). Peak memory at 30K
 is ~23 GB.
 
 Prefill is compute-bound. Every token makes 48 layer visits (24 layers, the
@@ -77,11 +77,14 @@ What the prefill path does:
   expert's segment by 128 columns of its weights, dequantized in the
   kernel. It runs ~6.7 TFLOPS against gather_qmm's 5.3-5.7, and against
   6.3 for MLX's fp16 `gather_mm` on weights dequantized ahead of time. The
-  down GEMM writes each row back to its pair's position, so no unsort pass
-  runs. Tile padding is ~8% of the work.
+  gate_up GEMM reads each pair's token row through the sort order and the
+  down GEMM writes each row back to its pair's position, so neither a
+  gather nor an unsort pass runs. Tile padding is ~11% of the work on real
+  text.
 - **Dense fp16 projections.** From 512 rows, the attention input and output
   projections dequantize their 4-bit weights to fp16 and run MLX's dense
-  matmul, a third faster than the fp32 quantized matmul.
+  matmul, a third faster than the fp32 quantized matmul. The output stays
+  fp16.
 - **fp16 relative attention** (`kernels_attention.go`). A flash-attention
   kernel with the relative bias and the sliding window applied in place.
   Tiles beyond the bias extent on global layers skip the mask and the bias.
