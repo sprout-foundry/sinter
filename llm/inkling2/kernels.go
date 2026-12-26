@@ -75,7 +75,27 @@ const depthAttentionSource = `
     for (int i = 0; i < N * Q; i++) {
         acc[i] = 0.0f;
     }
-    for (int d = tid; d < D; d += TG) {
+    const device PT* prow = partial + size_t(row) * D;
+    if (D % 4 == 0) {
+        // Four values per load; the products of one float4 are summed
+        // left to right before joining the lane's running sum.
+        const device float4* b4 = (const device float4*)blocks;
+        const device float4* q4 = (const device float4*)queries;
+        for (int d4 = tid; d4 < D / 4; d4 += TG) {
+            float4 x[N];
+            for (int i = 0; i < K; i++) {
+                x[i] = b4[(size_t(i) * rows + row) * (D / 4) + d4];
+            }
+            float4 pv = float4(float(prow[4 * d4]), float(prow[4 * d4 + 1]), float(prow[4 * d4 + 2]), float(prow[4 * d4 + 3]));
+            x[K] = NORM ? pv * inv : pv;
+            for (int j = 0; j < Q; j++) {
+                float4 qv = q4[j * (D / 4) + d4];
+                for (int i = 0; i < N; i++) {
+                    acc[i * Q + j] += x[i].x * qv.x + x[i].y * qv.y + x[i].z * qv.z + x[i].w * qv.w;
+                }
+            }
+        }
+    } else for (int d = tid; d < D; d += TG) {
         float x[N];
         for (int i = 0; i < K; i++) {
             x[i] = blocks[(size_t(i) * rows + row) * D + d];
@@ -121,7 +141,25 @@ const depthAttentionSource = `
         }
     }
 
-    for (int d = tid; d < D; d += TG) {
+    if (D % 4 == 0) {
+        const device float4* b4 = (const device float4*)blocks;
+        device float4* o4 = (device float4*)out;
+        for (int d4 = tid; d4 < D / 4; d4 += TG) {
+            float4 x[N];
+            for (int i = 0; i < K; i++) {
+                x[i] = b4[(size_t(i) * rows + row) * (D / 4) + d4];
+            }
+            float4 pv = float4(float(prow[4 * d4]), float(prow[4 * d4 + 1]), float(prow[4 * d4 + 2]), float(prow[4 * d4 + 3]));
+            x[K] = NORM ? pv * inv : pv;
+            for (int j = 0; j < Q; j++) {
+                float4 o = 0.0f;
+                for (int i = 0; i < N; i++) {
+                    o += w[i * Q + j] * x[i];
+                }
+                o4[(size_t(row) * Q + j) * (D / 4) + d4] = o;
+            }
+        }
+    } else for (int d = tid; d < D; d += TG) {
         float x[N];
         for (int i = 0; i < K; i++) {
             x[i] = blocks[(size_t(i) * rows + row) * D + d];
@@ -212,6 +250,21 @@ func rowThreads(dim int) int {
 	return t
 }
 
+// depthThreads is the depth attention's threadgroup size for n scored
+// rows (blocks plus the partial) and q queries: one float4 of the row per
+// thread while the per-thread scores are few, else 288. With more scores
+// the wide groups no longer launch for want of registers.
+func depthThreads(dim, n, q int) int {
+	if dim%4 != 0 {
+		return rowThreads(dim)
+	}
+	t := (dim/4 + 31) / 32 * 32
+	if n > 6 || q > 4 {
+		return min(t, 288)
+	}
+	return min(t, 640)
+}
+
 // fusedBlockAttention is blockAttention as one kernel: blocks is [K, B, L, H]
 // float32, h is [B, L, H] float32, query is [H] or [Q, H] float32. The result
 // has the shape blockAttention returns.
@@ -273,7 +326,7 @@ func (m *Model) depthAttention(query, blocks, h tensor.Array, eps *float32) (ten
 		numBlocks = blocks.Shape()[0]
 	}
 	rows := shape[0] * seqLen
-	tg := rowThreads(hidden)
+	tg := depthThreads(hidden, numBlocks+1, nQueries)
 
 	// queries is [H] or [Q, H]; the kernel indexes it as [Q, D] rows, which
 	// is the same memory either way, so it needs no reshape.
