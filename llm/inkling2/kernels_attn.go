@@ -168,7 +168,7 @@ const attnPartialSource = `
 `
 
 // attnMergeSource: po [HQ, B, D], pm, ps [HQ, B]; out [HQ, D]. One thread
-// per (head, channel).
+// per (head, channel). MERGE_OUT stores the result.
 const attnMergeSource = `
     uint t = thread_position_in_grid.x;
     if (t >= HQ * D) {
@@ -187,8 +187,20 @@ const attnMergeSource = `
         sum += ps[h * B + b] * f;
         acc += po[(size_t(h) * B + b) * D + c] * f;
     }
-    out[t] = sum == 0.0f ? acc : acc / sum;
+    MERGE_OUT(t, sum == 0.0f ? acc : acc / sum);
 `
+
+// The merge's stores: plain, or times the sigmoid of gate [HQ * D] float32,
+// computed as MLX's Sigmoid op so the product matches the backend's.
+const (
+	attnMergeStorePlain = "#define MERGE_OUT(t, r) out[t] = r\n"
+	attnMergeStoreGate  = `#define MERGE_OUT(t, r) do { \
+        float gx_ = gate[t]; \
+        float gy_ = 1 / (1 + metal::precise::exp(metal::abs(gx_))); \
+        out[t] = (r) * (gx_ < 0 ? gy_ : 1 - gy_); \
+    } while (0)
+`
+)
 
 // decodeAttnKernel selects decodeAttention for the compiled one-token step.
 var decodeAttnKernel = true
@@ -196,14 +208,16 @@ var decodeAttnKernel = true
 var (
 	attnPartialKernel *mlx.MetalKernel
 	attnMergeKernel   *mlx.MetalKernel
+	attnMergeGateKern *mlx.MetalKernel
 )
 
 // decodeAttention is one query's attention over the K/V buffers with the
 // relative bias of relBias as its mask: q [1, HQ, 1, D] float32, kBuf and
 // vBuf [1, HKV, CAP, D] float32, sinks HQ values, rel, relScale, tau,
 // relProj, idx, inRange and band as relBias takes them. Returns
-// [1, HQ, 1, D] float32.
-func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relProj, relProjRows, idx, inRange, band tensor.Array, threshold float32) (tensor.Array, error) {
+// [1, HQ, 1, D] float32, times sigmoid(gate) when gate [HQ * D] float32 is
+// given.
+func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relProj, relProjRows, idx, inRange, band, gate tensor.Array, threshold float32) (tensor.Array, error) {
 	qs, ks, ss, ps := q.Shape(), kBuf.Shape(), relScale.Shape(), relProj.Shape()
 	if len(qs) != 4 || len(ks) != 4 || qs[2] != 1 || ks[3] != qs[3] || vBuf.Size() != kBuf.Size() || len(ss) != 2 || len(ps) != 2 {
 		return nil, fmt.Errorf("inkling2: decode attention shapes q %v k %v", qs, ks)
@@ -239,8 +253,14 @@ func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relPro
 	if err != nil {
 		return nil, err
 	}
-	merge, err := m.rowKernel(&attnMergeKernel, "inkling2_attn_merge",
-		[]string{"po", "pm", "ps"}, []string{"out"}, attnMergeSource)
+	if gate != nil && (gate.Size() != hq*d || gate.Dtype() != tensor.Float32) {
+		return nil, fmt.Errorf("inkling2: decode attention gate %v does not fit", gate.Shape())
+	}
+	mergeIn := []string{"po", "pm", "ps"}
+	merge, err := m.rowKernel(&attnMergeKernel, "inkling2_attn_merge", mergeIn, []string{"out"}, attnMergeStorePlain+attnMergeSource)
+	if gate != nil {
+		merge, err = m.rowKernel(&attnMergeGateKern, "inkling2_attn_merge_gate", append(mergeIn, "gate"), []string{"out"}, attnMergeStoreGate+attnMergeSource)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -298,7 +318,11 @@ func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relPro
 			return nil, err
 		}
 	}
-	res, err := merge.Apply([]*mlx.Array{outs[0], outs[1], outs[2]}, cfg2, s)
+	mergeArgs := []*mlx.Array{outs[0], outs[1], outs[2]}
+	if gate != nil {
+		mergeArgs = append(mergeArgs, arr(gate))
+	}
+	res, err := merge.Apply(mergeArgs, cfg2, s)
 	if err != nil {
 		return nil, fmt.Errorf("inkling2: attention merge: %w", err)
 	}

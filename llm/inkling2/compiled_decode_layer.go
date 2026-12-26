@@ -376,13 +376,15 @@ func (m *Model) compiledAttention(st *compiledState, lw *layerWeights, qIn, kIn,
 	st.vBufs[slot] = vBuf
 
 	var ctx tensor.Array
+	gatedCtx := false
 	if st.rows == 1 && decodeAttnKernel {
 		band, idx, inRange, tau := st.fullBand, st.distIdx, st.distMask, st.tau
 		if lw.isLocal {
 			band, idx, inRange, tau = st.ringBand, st.ringDistIdx, st.ringOnes, o.scalar(1)
 		}
 		if tau != nil {
-			ctx, _ = m.decodeAttention(q, kBuf, vBuf, in.sink, in.rel, a.relScale, tau, a.relProj, a.relProjRows, idx, inRange, band, float32(cfg.RelL2ClipThreshold))
+			ctx, _ = m.decodeAttention(q, kBuf, vBuf, in.sink, in.rel, a.relScale, tau, a.relProj, a.relProjRows, idx, inRange, band, in.gate, float32(cfg.RelL2ClipThreshold))
+			gatedCtx = ctx != nil
 		}
 	}
 	if ctx == nil {
@@ -413,19 +415,20 @@ func (m *Model) compiledAttention(st *compiledState, lw *layerWeights, qIn, kIn,
 	}
 	defer merged.Free()
 
-	// The gate uses the backend's own sigmoid so the result rounds exactly
-	// like the eager path's; a fused fp32 sigmoid drifted enough from it to
-	// flip near-tied tokens.
-	sigm, serr := m.b.Sigmoid(in.gate, m.s)
-	if serr != nil {
-		return nil, fmt.Errorf("gate sigmoid: %w", serr)
+	// The gate rounds exactly like the eager path's backend sigmoid; a
+	// looser fp32 sigmoid drifted enough from it to flip near-tied tokens.
+	gated := merged
+	if !gatedCtx {
+		sigm, serr := m.b.Sigmoid(in.gate, m.s)
+		if serr != nil {
+			return nil, fmt.Errorf("gate sigmoid: %w", serr)
+		}
+		defer sigm.Free()
+		if gated, err = m.b.Multiply(merged, sigm, m.s); err != nil {
+			return nil, fmt.Errorf("gate multiply: %w", err)
+		}
+		defer gated.Free()
 	}
-	defer sigm.Free()
-	gated, err := m.b.Multiply(merged, sigm, m.s)
-	if err != nil {
-		return nil, fmt.Errorf("gate multiply: %w", err)
-	}
-	defer gated.Free()
 
 	// One row's output projection runs the attention conv on its output, as
 	// convStep computes it.
