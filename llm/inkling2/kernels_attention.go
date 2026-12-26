@@ -137,23 +137,41 @@ const relAttnSource = `
         }
 
         float tile_max = -INFINITY;
-        #pragma unroll
-        for (int kb = 0; kb < BK / 8; ++kb) {
+        // A tile every row of this simdgroup sees whole, farther than R
+        // from all of them, needs neither the mask nor the bias.
+        const int sg_first_diag = S - L + q0 + int(sg) * 8;
+        const bool far = (WINDOW == 0 || WINDOW > R) && q0 + int(sg) * 8 + 7 < L && k0 >= start
+            && sg_first_diag - (k0 + BK - 1) >= R
+            && (WINDOW == 0 || sg_first_diag + 7 - k0 < WINDOW);
+        if (far) {
             #pragma unroll
-            for (int e = 0; e < 2; ++e) {
-                const int key = k0 + kb * 8 + fn + e;
-                const int d = diag - key;
-                const bool visible = row_ok && d >= 0 && key >= start
-                    && (WINDOW == 0 || d < WINDOW);
-                float s = -INFINITY;
-                if (visible) {
-                    s = scores[kb].thread_elements()[e] * qscale;
-                    if (d < R) {
-                        s += float(bias[d]) * LOG2E;
-                    }
+            for (int kb = 0; kb < BK / 8; ++kb) {
+                #pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const float s = scores[kb].thread_elements()[e] * qscale;
+                    scores[kb].thread_elements()[e] = s;
+                    tile_max = max(tile_max, s);
                 }
-                scores[kb].thread_elements()[e] = s;
-                tile_max = max(tile_max, s);
+            }
+        } else {
+            #pragma unroll
+            for (int kb = 0; kb < BK / 8; ++kb) {
+                #pragma unroll
+                for (int e = 0; e < 2; ++e) {
+                    const int key = k0 + kb * 8 + fn + e;
+                    const int d = diag - key;
+                    const bool visible = row_ok && d >= 0 && key >= start
+                        && (WINDOW == 0 || d < WINDOW);
+                    float s = -INFINITY;
+                    if (visible) {
+                        s = scores[kb].thread_elements()[e] * qscale;
+                        if (d < R) {
+                            s += float(bias[d]) * LOG2E;
+                        }
+                    }
+                    scores[kb].thread_elements()[e] = s;
+                    tile_max = max(tile_max, s);
+                }
             }
         }
         // The 4 lanes of a row are lane ^ 1 and lane ^ 8 apart.

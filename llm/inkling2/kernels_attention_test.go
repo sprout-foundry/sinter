@@ -51,6 +51,8 @@ func TestFusedRelativeAttentionMatchesCPU(t *testing.T) {
 		{name: "full attention: delta", l: 17, sk: 60, leading: 0, window: 0},
 		{name: "full attention: leading garbage", l: 17, sk: 60, leading: 7, window: 0},
 		{name: "one query, long keys", l: 1, sk: 50, leading: 0, window: 0},
+		{name: "full attention: keys beyond the bias", l: 40, sk: 200, leading: 5, window: 0},
+		{name: "local: window beyond the bias", l: 40, sk: 200, leading: 0, window: 96},
 	} {
 		// Not t.Run: every case must run on this pinned goroutine, since
 		// the stream's command encoder is thread-local.
