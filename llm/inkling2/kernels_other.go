@@ -52,6 +52,10 @@ func (m *Model) messageNorm(x, msg tensor.Array, eps float32) (tensor.Array, err
 	return nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
 }
 
+func (m *Model) convStepMix(xs, mixW, weight, state, res tensor.Array, kernel int, dt tensor.Dtype) (tensor.Array, tensor.Array, error) {
+	return nil, nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}
+
 func (m *Model) fusedMessageGate(g *messageGateWeights, x, msg tensor.Array, eps float32) (tensor.Array, error) {
 	return nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
 }

@@ -135,29 +135,32 @@ func (m *Model) compiledRunLayer(st *compiledState, lw *layerWeights, h, blocks,
 	}
 	defer normed.Free()
 
-	mlpOut, err := m.moe(lw.mlp, normed)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer mlpOut.Free()
-	if scratchBarrier != nil {
-		scratchBarrier("mlp", mlpOut)
-	}
-
 	// The post-MLP conv adds the residual and emits the layer's output dtype.
+	// For one token it also takes the experts' rows unsummed and does the
+	// MoE's weighted sum itself.
 	mlpWindow := st.convs[slot][3]
-	if st.rows > 1 {
-		st.recordConvIn(slot, 3, mlpOut, m)
-	}
-	mlpConv, newPostMLP, err := m.convStepOut(mlpOut, lw.postMLPConv, mlpWindow, residual, lw.postMLPConv.Shape()[1], m.dtype, nil)
-	if err != nil {
-		if mlpConv, newPostMLP, err = m.shortConv(mlpOut, lw.postMLPConv, mlpWindow, st.rows, nil); err == nil {
-			var sum tensor.Array
-			if sum, err = m.b.Add(residual, mlpConv, m.s); err == nil {
-				mlpConv.Free()
-				mlpConv = sum
-			}
+	kernel := lw.postMLPConv.Shape()[1]
+	var mlpConv, newPostMLP tensor.Array
+	if st.rows == 1 && scratchBarrier == nil {
+		if down, weights, merr := m.moeOneToken(lw.mlp, normed); merr == nil {
+			mlpConv, newPostMLP, err = m.convStepMix(down, weights, lw.postMLPConv, mlpWindow, residual, kernel, m.dtype)
+			down.Free()
+			weights.Free()
 		}
+	}
+	if mlpConv == nil {
+		var mlpOut tensor.Array
+		if mlpOut, err = m.moe(lw.mlp, normed); err != nil {
+			return nil, nil, err
+		}
+		defer mlpOut.Free()
+		if scratchBarrier != nil {
+			scratchBarrier("mlp", mlpOut)
+		}
+		if st.rows > 1 {
+			st.recordConvIn(slot, 3, mlpOut, m)
+		}
+		mlpConv, newPostMLP, err = m.postMLPConv(mlpOut, lw, mlpWindow, residual, st.rows)
 	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("post_mlp_convolution: %w", err)
@@ -177,6 +180,21 @@ func (m *Model) compiledRunLayer(st *compiledState, lw *layerWeights, h, blocks,
 	}
 
 	return out, newBlocks, nil
+}
+
+// postMLPConv runs the post-MLP conv over mlpOut and adds the residual.
+func (m *Model) postMLPConv(mlpOut tensor.Array, lw *layerWeights, window, residual tensor.Array, rows int) (tensor.Array, tensor.Array, error) {
+	mlpConv, newPostMLP, err := m.convStepOut(mlpOut, lw.postMLPConv, window, residual, lw.postMLPConv.Shape()[1], m.dtype, nil)
+	if err != nil {
+		if mlpConv, newPostMLP, err = m.shortConv(mlpOut, lw.postMLPConv, window, rows, nil); err == nil {
+			var sum tensor.Array
+			if sum, err = m.b.Add(residual, mlpConv, m.s); err == nil {
+				mlpConv.Free()
+				mlpConv = sum
+			}
+		}
+	}
+	return mlpConv, newPostMLP, err
 }
 
 // compiledAttention is attention() against the fixed-capacity K/V buffers,

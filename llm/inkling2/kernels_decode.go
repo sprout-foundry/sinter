@@ -58,6 +58,33 @@ const convStepSource = `
     }
 `
 
+// convStepMixSource is convStepSource for one row whose input is the
+// weighted sum of P expert rows, so the MoE's combine runs inside the
+// post-MLP conv: x = sum_p mixW[p] * xs[p].
+//
+// xs [P, C] float32, mixW [P] float32, state [K-1, C] float32, weight
+// [C, K] dtype W, resIn [C], denom [1]; out [C] OutT, nextState [K-1, C].
+const convStepMixSource = `
+    size_t c = thread_position_in_grid.x;
+    if (c >= C) {
+        return;
+    }
+    float xv = 0.0f;
+    for (int p = 0; p < P; p++) {
+        xv += mixW[p] * xs[p * C + c];
+    }
+    float acc = 0.0f;
+    for (int j = 0; j < K; j++) {
+        float tap = j == K - 1 ? xv : state[j * C + c];
+        acc += float(weight[c * K + j]) * tap;
+    }
+    float res = RES ? float(resIn[c]) : 0.0f;
+    out[c] = OutT((acc + xv) * denom[0] + res);
+    for (int j = 0; j < K - 1; j++) {
+        nextState[j * C + c] = j == K - 2 ? xv : state[(j + 1) * C + c];
+    }
+`
+
 // dynConvStepSource is the dynamic short convolution for one token: the taps
 // are a static per-channel bank plus per-token, per-head weights, and the
 // result carries the residual and the 1/sqrt(2K+1) scale.
@@ -257,6 +284,7 @@ var (
 	msgNormKernel      *mlx.MetalKernel
 	msgGateKernel      *mlx.MetalKernel
 	msgDownKernel      *mlx.MetalKernel
+	convMixKernel      *mlx.MetalKernel
 	msgUpMixKernel     *mlx.MetalKernel
 	msgGateDownKernel  *mlx.MetalKernel
 	msgGateUpMixKernel *mlx.MetalKernel
@@ -582,6 +610,62 @@ func (m *Model) messageGateForward(g *messageGateWeights, cat, x, msg tensor.Arr
 	}
 	defer both.Free()
 	return m.messageGate(both, x, msg)
+}
+
+// convStepMix is convStepOut for one token whose input is the routing-
+// weighted sum of the experts' rows: xs is [1, P, 1, C] (or [P, C]) float32,
+// mixW [1, P] float32, state [1, kernel-1, C], res [1, 1, C] or nil.
+func (m *Model) convStepMix(xs, mixW, weight, state, res tensor.Array, kernel int, dt tensor.Dtype) (tensor.Array, tensor.Array, error) {
+	p := mixW.Size()
+	if xs.Dtype() != tensor.Float32 || mixW.Dtype() != tensor.Float32 || state == nil || p == 0 || xs.Size()%p != 0 {
+		return nil, nil, fmt.Errorf("inkling2: conv mix needs fp32 rows, weights and a state")
+	}
+	c := xs.Size() / p
+	if st := state.Shape(); len(st) != 3 || st[1] != kernel-1 || st[2] != c {
+		return nil, nil, fmt.Errorf("inkling2: conv mix state %v does not fit kernel %d x %d", st, kernel, c)
+	}
+	_, s, err := m.kernelBackend()
+	if err != nil {
+		return nil, nil, err
+	}
+	k, err := m.rowKernel(&convMixKernel, "conv_step_mix",
+		[]string{"xs", "mixW", "state", "weight", "resIn", "denom"}, []string{"out", "nextState"}, convStepMixSource)
+	if err != nil {
+		return nil, nil, err
+	}
+	hasRes := res != nil
+	if !hasRes {
+		if res, err = m.zeroVec(c); err != nil {
+			return nil, nil, err
+		}
+	} else if res.Size() != c {
+		return nil, nil, fmt.Errorf("inkling2: conv mix residual %v does not fit %d channels", res.Shape(), c)
+	}
+	cfg := mlx.NewMetalKernelConfig()
+	defer cfg.Free()
+	for _, err := range []error{
+		cfg.AddOutputArg([]int{1, 1, c}, mlx.Dtype(dt)),
+		cfg.AddOutputArg([]int{1, kernel - 1, c}, mlx.Float32),
+		cfg.SetGrid(c, 1, 1),
+		cfg.SetThreadGroup(256, 1, 1),
+		cfg.AddTemplateArgInt("C", c),
+		cfg.AddTemplateArgInt("K", kernel),
+		cfg.AddTemplateArgInt("P", p),
+		cfg.AddTemplateArgBool("RES", hasRes),
+		cfg.AddTemplateArgDtype("W", mlx.Dtype(weight.Dtype())),
+		cfg.AddTemplateArgDtype("OutT", mlx.Dtype(dt)),
+	} {
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	denom := float32(1.0 / math.Sqrt(float64(kernel+1)))
+	outs, err := k.Apply([]*mlx.Array{xs.(*mlx.Array), mixW.(*mlx.Array), state.(*mlx.Array), weight.(*mlx.Array),
+		res.(*mlx.Array), m.o.scalar(denom).(*mlx.Array)}, cfg, s)
+	if err != nil {
+		return nil, nil, fmt.Errorf("inkling2: conv mix: %w", err)
+	}
+	return outs[0], outs[1], nil
 }
 
 // fusedMessageGate is the whole message gate for one token in two kernels,
