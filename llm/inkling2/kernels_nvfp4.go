@@ -12,10 +12,9 @@ import (
 )
 
 // nvfp4MatVecSource is a gather matvec over NVFP4 experts for one token:
-// y[p] = x(row p) . dequant(W[idx[p]]) for p in 0..P-1. MLX's gather_qmv
-// moves ~200 GB/s over the gate_up tensor and ~145 over down at these
-// shapes; 16 rows per 64-thread group with the nibble bit-trick decode
-// measures ~220 and ~180 GB/s, about 3.5% end to end.
+// y[p] = x(row p) . dequant(W[idx[p]]) for p in 0..P-1, ended by
+// nvfp4StoreSource or nvfp4SwigluStoreSource. MLX's gather_qmv moves ~200
+// GB/s over the gate_up tensor and ~145 over down at these shapes.
 //
 // Weights are MLX's layout: w [E, N, K/8] uint32 with two E2M1 nibbles per
 // byte (low nibble first), scales [E, N, K/16] uint8 holding E4M3, global
@@ -27,6 +26,8 @@ import (
 // registers.
 const nvfp4MatVecSource = `
   constexpr int BLOCK = VPT * 32;
+  constexpr int WORDS = VPT / 8;
+  constexpr int NG = VPT < 16 ? 1 : VPT / 16;
   constexpr int WROW = K / 8;
   constexpr int GROW = K / 16;
   constexpr int KLEN = (K + BLOCK - 1) / BLOCK * BLOCK;
@@ -46,7 +47,7 @@ const nvfp4MatVecSource = `
 
   float result[ROWS_PER_SIMD] = {0};
   for (int kk = 0; kk < KLEN; kk += BLOCK) {
-    // K is a multiple of 16, so a lane's VPT values are all inside K or
+    // K is a multiple of VPT, so a lane's VPT values are all inside K or
     // all past its end.
     if (kk + simd_lane * VPT + VPT > K) {
       break;
@@ -59,35 +60,43 @@ const nvfp4MatVecSource = `
     #pragma unroll
     for (int r = 0; r < ROWS_PER_SIMD; r++) {
       const int row = row0 + r;
-      const uint q = we[(size_t)row * WROW + kk / 8 + simd_lane];
-      // Eight nibbles -> four half2 via the E2M1 exponent/mantissa bit
-      // placement, sign included, scaled by 2^14 back to value. v0 holds
-      // nibbles {0, 4}, v1 {1, 5}, v2 {2, 6}, v3 {3, 7}.
-      half2 v0 = as_type<half2>(((q & 0x00070007u) << 9) | ((q & 0x00080008u) << 12));
-      half2 v1 = as_type<half2>(((q & 0x00700070u) << 5) | ((q & 0x00800080u) << 8));
-      half2 v2 = as_type<half2>(((q & 0x07000700u) << 1) | ((q & 0x08000800u) << 4));
-      half2 v3 = as_type<half2>(((q & 0x70007000u) >> 3) | (q & 0x80008000u));
-      float2 f0 = float2(v0) * 16384.0f;
-      float2 f1 = float2(v1) * 16384.0f;
-      float2 f2 = float2(v2) * 16384.0f;
-      float2 f3 = float2(v3) * 16384.0f;
-      float a = xv[0] * f0.x + xv[4] * f0.y + xv[1] * f1.x + xv[5] * f1.y +
-                xv[2] * f2.x + xv[6] * f2.y + xv[3] * f3.x + xv[7] * f3.y;
-      // The lane's 8 values are half of one 16-value scale group.
-      uint32_t sb = se[(size_t)row * GROW + (kk + simd_lane * VPT) / 16];
-      uint32_t sign = (sb & 0x80u) << 24;
-      uint32_t E = (sb >> 3) & 0xFu;
-      uint32_t M = sb & 0x07u;
-      float sv;
-      if (E == 0) {
-        sv = as_type<float>(sign | (118u << 23)) * float(M);
-      } else {
-        sv = as_type<float>(sign | ((E + 120u) << 23) | (M << 20));
+      const device uint32_t* wr = we + (size_t)row * WROW + kk / 8 + simd_lane * WORDS;
+      float acc[NG] = {0};
+      #pragma unroll
+      for (int wi = 0; wi < WORDS; wi++) {
+        // Eight nibbles -> four half2 via the E2M1 exponent/mantissa bit
+        // placement, sign included, scaled by 2^14 back to value. v0 holds
+        // nibbles {0, 4}, v1 {1, 5}, v2 {2, 6}, v3 {3, 7}.
+        const uint q = wr[wi];
+        half2 v0 = as_type<half2>(((q & 0x00070007u) << 9) | ((q & 0x00080008u) << 12));
+        half2 v1 = as_type<half2>(((q & 0x00700070u) << 5) | ((q & 0x00800080u) << 8));
+        half2 v2 = as_type<half2>(((q & 0x07000700u) << 1) | ((q & 0x08000800u) << 4));
+        half2 v3 = as_type<half2>(((q & 0x70007000u) >> 3) | (q & 0x80008000u));
+        float2 f0 = float2(v0) * 16384.0f;
+        float2 f1 = float2(v1) * 16384.0f;
+        float2 f2 = float2(v2) * 16384.0f;
+        float2 f3 = float2(v3) * 16384.0f;
+        const int i0 = wi * 8;
+        acc[i0 / 16] += xv[i0 + 0] * f0.x + xv[i0 + 4] * f0.y + xv[i0 + 1] * f1.x + xv[i0 + 5] * f1.y +
+                        xv[i0 + 2] * f2.x + xv[i0 + 6] * f2.y + xv[i0 + 3] * f3.x + xv[i0 + 7] * f3.y;
       }
-      result[r] += a * sv * g;
+      // One E4M3 scale per 16-value group the lane covers.
+      #pragma unroll
+      for (int gi = 0; gi < NG; gi++) {
+        uint32_t sb = se[(size_t)row * GROW + (kk + simd_lane * VPT) / 16 + gi];
+        uint32_t sign = (sb & 0x80u) << 24;
+        uint32_t E = (sb >> 3) & 0xFu;
+        uint32_t M = sb & 0x07u;
+        float sv;
+        if (E == 0) {
+          sv = as_type<float>(sign | (118u << 23)) * float(M);
+        } else {
+          sv = as_type<float>(sign | ((E + 120u) << 23) | (M << 20));
+        }
+        result[r] += acc[gi] * sv * g;
+      }
     }
   }
-
 `
 
 const nvfp4StoreSource = `
@@ -119,6 +128,15 @@ const nvfp4SwigluStoreSource = `
     }
   }
 `
+
+// The kernel's tiling: two simdgroups of nvfp4BN/2 rows each per 64-thread
+// group, every lane covering nvfp4VPT values (one scale group) per step.
+// Measured on the gate_up and down shapes, 16 values over 4 rows reads
+// 264 and 193 GB/s against 220 and 175 for 8 over 8.
+const (
+	nvfp4BN  = 8
+	nvfp4VPT = 16
+)
 
 var (
 	nvfp4KernelsMu sync.Mutex
@@ -207,7 +225,7 @@ func (m *Model) nvfp4GatherMatVec(x, w, scales, global, idx tensor.Array, groupS
 	if err := cfg.AddOutputArg(outShape, mlx.Dtype(x.Dtype())); err != nil {
 		return nil
 	}
-	if err := cfg.SetGrid(N/16*P*64, 1, 1); err != nil {
+	if err := cfg.SetGrid(N/nvfp4BN*P*64, 1, 1); err != nil {
 		return nil
 	}
 	if err := cfg.SetThreadGroup(64, 1, 1); err != nil {
@@ -216,7 +234,7 @@ func (m *Model) nvfp4GatherMatVec(x, w, scales, global, idx tensor.Array, groupS
 	if err := cfg.AddTemplateArgDtype("T", mlx.Dtype(x.Dtype())); err != nil {
 		return nil
 	}
-	for nm, v := range map[string]int{"BN": 16, "ROWS_PER_SIMD": 8, "VPT": 8, "K": K, "N": N, "P": P, "ROWS": xrows} {
+	for nm, v := range map[string]int{"BN": nvfp4BN, "ROWS_PER_SIMD": nvfp4BN / 2, "VPT": nvfp4VPT, "K": K, "N": N, "P": P, "ROWS": xrows} {
 		if err := cfg.AddTemplateArgInt(nm, v); err != nil {
 			return nil
 		}

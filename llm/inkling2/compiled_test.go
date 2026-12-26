@@ -41,7 +41,7 @@ func TestCompiledMatchesEager(t *testing.T) {
 	}
 	const steps = 32
 	const (
-		maxLogitDiff = 2.0 // softcapped units; a wrong state gives 5 or more
+		maxLogitDiff = 3.0 // softcapped units; rounding-order spikes reach 2.5, a wrong state gives 5 or more
 		clearGap     = 0.5 // eager top-2 gap above which the token must match
 	)
 	cap := float32(m.cfg.FinalLogitSoftcapping)
