@@ -127,6 +127,10 @@ type expertWeight struct {
 type messageGateWeights struct {
 	down *llm.Linear // [2*hidden, rank]
 	up   *llm.Linear // [rank, 2*hidden]: forget_gate_proj then message_gate_proj
+
+	// downRows is down's weight as row-major [rank, 2*hidden], one output
+	// per row, for the fused one-token gate.
+	downRows tensor.Array
 }
 
 func loadWeights(path string, cfg *Config, b tensor.Backend, s tensor.Stream) (*weights, error) {
@@ -470,7 +474,38 @@ func loadMessageGate(sf *llm.SafetensorsFile, p string, b tensor.Backend, s tens
 	if g.up, err = llm.MergeLinears(b, s, forget, message); err != nil {
 		return nil, fmt.Errorf("%s merge gate projections: %w", p, err)
 	}
+	if wT := g.down.WT(); wT != nil && len(wT.Shape()) == 2 {
+		if g.downRows, err = rowMajorTranspose(wT, b, s); err != nil {
+			return nil, fmt.Errorf("%s down_proj rows: %w", p, err)
+		}
+	}
 	return g, nil
+}
+
+// rowMajorTranspose returns w [a, b] transposed into a packed [b, a] array:
+// a transpose is only a strided view, and reshaping one copies it out in
+// row-major order.
+func rowMajorTranspose(w tensor.Array, b tensor.Backend, s tensor.Stream) (tensor.Array, error) {
+	ws := w.Shape()
+	t, err := b.Transpose(w, s)
+	if err != nil {
+		return nil, err
+	}
+	defer t.Free()
+	flat, err := b.Reshape(t, []int{ws[0] * ws[1]}, s)
+	if err != nil {
+		return nil, err
+	}
+	defer flat.Free()
+	out, err := b.Reshape(flat, []int{ws[1], ws[0]}, s)
+	if err != nil {
+		return nil, err
+	}
+	if err := out.Eval(); err != nil {
+		out.Free()
+		return nil, err
+	}
+	return out, nil
 }
 
 func quantOf(cfg *Config) *llm.QuantConfig {
@@ -578,6 +613,7 @@ func (g *messageGateWeights) free() {
 			l.Free()
 		}
 	}
+	freeArr(g.downRows)
 }
 
 func freeArr(a tensor.Array) {

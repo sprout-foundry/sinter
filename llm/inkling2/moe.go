@@ -147,6 +147,9 @@ func (m *Model) applyMessageGate(gate *messageGateWeights, x, messages tensor.Ar
 		msg = packed
 	}
 
+	if out, ferr := m.fusedMessageGate(gate, x, msg, float32(m.cfg.RMSNormEPS)); ferr == nil {
+		return out, nil
+	}
 	if shape[0] == 1 && shape[1] >= 1 && shape[1] <= 8 && x.Dtype() == msg.Dtype() {
 		// Up to a few packed rows: one kernel normalizes x and the message
 		// into the down projection's input, and one applies the gate mix

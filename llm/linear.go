@@ -57,6 +57,7 @@ func (l *Linear) QGroupSize() int       { return l.qGroupSize }
 func (l *Linear) QBits() int            { return l.qBits }
 func (l *Linear) QMode() string         { return l.qMode }
 func (l *Linear) WT() tensor.Array      { return l.wT }
+func (l *Linear) Bias() tensor.Array    { return l.bias }
 
 // W is the native [out, in] weight, present only after EnableMatVec.
 func (l *Linear) W() tensor.Array { return l.w }

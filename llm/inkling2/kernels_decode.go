@@ -156,6 +156,84 @@ const messageGateSource = `
     out[i] = (1.0f - f) * x[i] + g * msg[i];
 `
 
+// messageDownSource is the one-token message gate up to its rank vector:
+// both inputs RMS-normalized over H, concatenated, and projected by down.
+// One threadgroup per rank output; each recomputes the two norms, which
+// costs far less than a separate launch.
+//
+// x, msg [H] float32, w [R, 2H] dtype W (row-major), eps [1]; out [R].
+const messageDownSource = `
+    uint r = threadgroup_position_in_grid.x;
+    uint tid = thread_position_in_threadgroup.x;
+    uint lane = thread_index_in_simdgroup;
+    uint sg = simdgroup_index_in_threadgroup;
+    threadgroup float red[3][TG / 32];
+    float sx = 0.0f;
+    float sm = 0.0f;
+    for (int d = tid; d < H; d += TG) {
+        float a = x[d];
+        float b = msg[d];
+        sx += a * a;
+        sm += b * b;
+    }
+    sx = simd_sum(sx);
+    sm = simd_sum(sm);
+    if (lane == 0) {
+        red[0][sg] = sx;
+        red[1][sg] = sm;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tx = 0.0f;
+    float tm = 0.0f;
+    for (int i = 0; i < TG / 32; i++) {
+        tx += red[0][i];
+        tm += red[1][i];
+    }
+    float nx = metal::rsqrt(tx / H + eps[0]);
+    float nm = metal::rsqrt(tm / H + eps[0]);
+    const device W* wr = w + size_t(r) * 2 * H;
+    float acc = 0.0f;
+    for (int d = tid; d < H; d += TG) {
+        acc += float(wr[d]) * (x[d] * nx) + float(wr[H + d]) * (msg[d] * nm);
+    }
+    acc = simd_sum(acc);
+    if (lane == 0) {
+        red[2][sg] = acc;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        float t = 0.0f;
+        for (int i = 0; i < TG / 32; i++) {
+            t += red[2][i];
+        }
+        out[r] = t;
+    }
+`
+
+// messageUpMixSource is the rest of the one-token gate: the forget and
+// message up-projections of the rank vector, then the mix of
+// messageGateSource. One thread per hidden channel, so the weight reads of
+// each rank row are contiguous across the threadgroup.
+//
+// rank [R] float32, w [R, 2H] dtype W (forget columns first), x, msg [H]
+// float32; out [H] float32.
+const messageUpMixSource = `
+    uint c = thread_position_in_grid.x;
+    if (c >= H) {
+        return;
+    }
+    float f = 0.0f;
+    float g = 0.0f;
+    for (int i = 0; i < R; i++) {
+        float ri = rank[i];
+        f += ri * float(w[size_t(i) * 2 * H + c]);
+        g += ri * float(w[size_t(i) * 2 * H + H + c]);
+    }
+    f = metal::tanh(f);
+    g = metal::tanh(g);
+    out[c] = (1.0f - f) * x[c] + g * msg[c];
+`
+
 // biasGatherSource builds the additive attention mask for one query from
 // each head's relative-bias row: the bank column at each key's distance,
 // zeroed outside the bank, plus the band mask.
@@ -178,6 +256,8 @@ var (
 	dynConvKernel      *mlx.MetalKernel
 	msgNormKernel      *mlx.MetalKernel
 	msgGateKernel      *mlx.MetalKernel
+	msgDownKernel      *mlx.MetalKernel
+	msgUpMixKernel     *mlx.MetalKernel
 	msgGateDownKernel  *mlx.MetalKernel
 	msgGateUpMixKernel *mlx.MetalKernel
 	biasGatherKern     *mlx.MetalKernel
@@ -502,6 +582,80 @@ func (m *Model) messageGateForward(g *messageGateWeights, cat, x, msg tensor.Arr
 	}
 	defer both.Free()
 	return m.messageGate(both, x, msg)
+}
+
+// fusedMessageGate is the whole message gate for one token in two kernels,
+// or an error when the shapes or weights do not fit them: x and msg are
+// [1, 1, H] float32 and both projections full precision without bias.
+func (m *Model) fusedMessageGate(g *messageGateWeights, x, msg tensor.Array, eps float32) (tensor.Array, error) {
+	xs := x.Shape()
+	if len(xs) != 3 || xs[0] != 1 || xs[1] != 1 || x.Dtype() != tensor.Float32 || msg.Dtype() != tensor.Float32 {
+		return nil, fmt.Errorf("inkling2: fused message gate needs one fp32 row")
+	}
+	up := g.up.WT()
+	if g.downRows == nil || up == nil || g.up.Bias() != nil || g.down.Bias() != nil {
+		return nil, fmt.Errorf("inkling2: fused message gate needs full-precision projections")
+	}
+	h := xs[2]
+	rank := g.downRows.Shape()[0]
+	if g.downRows.Shape()[1] != 2*h || up.Shape()[0] != rank || up.Shape()[1] != 2*h {
+		return nil, fmt.Errorf("inkling2: fused message gate: weights %v / %v for hidden %d", g.downRows.Shape(), up.Shape(), h)
+	}
+	_, s, err := m.kernelBackend()
+	if err != nil {
+		return nil, err
+	}
+	down, err := m.rowKernel(&msgDownKernel, "message_down",
+		[]string{"x", "msg", "w", "eps"}, []string{"out"}, messageDownSource)
+	if err != nil {
+		return nil, err
+	}
+	mix, err := m.rowKernel(&msgUpMixKernel, "message_up_mix",
+		[]string{"rank", "w", "x", "msg"}, []string{"out"}, messageUpMixSource)
+	if err != nil {
+		return nil, err
+	}
+	const tg = 256
+	cfg := mlx.NewMetalKernelConfig()
+	defer cfg.Free()
+	for _, err := range []error{
+		cfg.AddOutputArg([]int{rank}, mlx.Float32),
+		cfg.SetGrid(rank*tg, 1, 1),
+		cfg.SetThreadGroup(tg, 1, 1),
+		cfg.AddTemplateArgInt("H", h),
+		cfg.AddTemplateArgInt("TG", tg),
+		cfg.AddTemplateArgDtype("W", mlx.Dtype(g.downRows.Dtype())),
+	} {
+		if err != nil {
+			return nil, err
+		}
+	}
+	outs, err := down.Apply([]*mlx.Array{x.(*mlx.Array), msg.(*mlx.Array), g.downRows.(*mlx.Array), m.o.scalar(eps).(*mlx.Array)}, cfg, s)
+	if err != nil {
+		return nil, fmt.Errorf("inkling2: message down: %w", err)
+	}
+	r := outs[0]
+	defer r.Free()
+
+	cfg2 := mlx.NewMetalKernelConfig()
+	defer cfg2.Free()
+	for _, err := range []error{
+		cfg2.AddOutputArg([]int{1, 1, h}, mlx.Float32),
+		cfg2.SetGrid(h, 1, 1),
+		cfg2.SetThreadGroup(min(h, 256), 1, 1),
+		cfg2.AddTemplateArgInt("H", h),
+		cfg2.AddTemplateArgInt("R", rank),
+		cfg2.AddTemplateArgDtype("W", mlx.Dtype(up.Dtype())),
+	} {
+		if err != nil {
+			return nil, err
+		}
+	}
+	outs, err = mix.Apply([]*mlx.Array{r, up.(*mlx.Array), x.(*mlx.Array), msg.(*mlx.Array)}, cfg2, s)
+	if err != nil {
+		return nil, fmt.Errorf("inkling2: message up mix: %w", err)
+	}
+	return outs[0], nil
 }
 
 // biasGather builds the additive mask for rows query rows: bank is
