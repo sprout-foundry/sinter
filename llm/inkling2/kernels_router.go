@@ -15,7 +15,8 @@ import (
 // bit, then each simdgroup dots them with one router row as matvecSource
 // does. Threadgroup 0 also stores the normalized row for the experts.
 //
-// x [H] float32, nw [H] float32, w [E, H] float32, eps [1]; logits [E],
+// x [H] float32, nw [H] float32, w [E, H] dtype WT (float32, or bfloat16
+// with BF), eps [1]; logits [E],
 // normed [H] float32.
 const routerNormSource = `
     constexpr int VS = ((H + 3) / 4 + 31) / 32;
@@ -59,20 +60,29 @@ const routerNormSource = `
     if (e >= E) {
         return;
     }
-    const device float* wp = w + size_t(e) * H;
+    const device WT* wp = w + size_t(e) * H;
     float acc = 0.0f;
     if (H % 4 == 0) {
         const device float4* x4 = (const device float4*)x;
         const device float4* n4 = (const device float4*)nw;
         const device float4* w4 = (const device float4*)wp;
+        const device uint2* h4 = (const device uint2*)wp;
         for (int i = lane; i < H / 4; i += 32) {
             float4 xv = n4[i] * (x4[i] * inv);
-            float4 wv = w4[i];
+            float4 wv;
+            if (BF) {
+                // Four bf16 weights per 64-bit load, widened exactly.
+                uint2 u = h4[i];
+                wv = float4(as_type<float>(u.x << 16), as_type<float>(u.x & 0xffff0000u),
+                            as_type<float>(u.y << 16), as_type<float>(u.y & 0xffff0000u));
+            } else {
+                wv = w4[i];
+            }
             acc += xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w;
         }
     } else {
         for (int d = lane; d < H; d += 32) {
-            acc += (nw[d] * (x[d] * inv)) * wp[d];
+            acc += (nw[d] * (x[d] * inv)) * float(wp[d]);
         }
     }
     logits[e] = simd_sum(acc);
@@ -91,7 +101,7 @@ func (m *Model) routerNorm(w, x, normWeight tensor.Array, eps float32) (logits, 
 	ws, xs := w.Shape(), x.Shape()
 	h := xs[len(xs)-1]
 	if len(ws) != 2 || ws[1] != h || x.Size() != h || h > 4096 || normWeight.Size() != h ||
-		w.Dtype() != tensor.Float32 || x.Dtype() != tensor.Float32 || normWeight.Dtype() != tensor.Float32 {
+		(w.Dtype() != tensor.Float32 && w.Dtype() != tensor.BFloat16) || x.Dtype() != tensor.Float32 || normWeight.Dtype() != tensor.Float32 {
 		return nil, nil, fmt.Errorf("inkling2: router norm: shapes or dtypes do not fit")
 	}
 	_, s, err := m.kernelBackend()
@@ -116,6 +126,8 @@ func (m *Model) routerNorm(w, x, normWeight tensor.Array, eps float32) (logits, 
 		cfg.AddTemplateArgInt("H", h),
 		cfg.AddTemplateArgInt("E", e),
 		cfg.AddTemplateArgInt("TG", tg),
+		cfg.AddTemplateArgDtype("WT", mlx.Dtype(w.Dtype())),
+		cfg.AddTemplateArgBool("BF", w.Dtype() == tensor.BFloat16),
 	} {
 		if err != nil {
 			return nil, nil, err

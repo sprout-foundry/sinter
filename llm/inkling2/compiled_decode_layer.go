@@ -179,7 +179,11 @@ func (m *Model) compiledRunLayer(st *compiledState, lw *layerWeights, h, blocks,
 	// hands the normalized row on to the experts.
 	var normed, routerLogits tensor.Array
 	if st.rows == 1 && scratchBarrier == nil {
-		routerLogits, normed, _ = m.routerNorm(lw.mlp.gate.W(), mlpIn, o.m.w.float32For(lw.postAttnNorm, mlpIn), eps)
+		rw := lw.mlp.gate.W()
+		if lw.mlp.gateBF16 != nil {
+			rw = lw.mlp.gateBF16
+		}
+		routerLogits, normed, _ = m.routerNorm(rw, mlpIn, o.m.w.float32For(lw.postAttnNorm, mlpIn), eps)
 	}
 	defer freeArr(routerLogits)
 	if normed == nil {

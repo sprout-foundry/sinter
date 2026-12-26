@@ -4,6 +4,7 @@ package inkling2
 
 import (
 	"fmt"
+	"math"
 
 	"github.com/sprout-foundry/sinter/llm"
 	"github.com/sprout-foundry/sinter/tensor"
@@ -112,6 +113,9 @@ type shortConvWeights struct {
 type moeWeights struct {
 	gate     *llm.Linear  // [hidden, numExperts]
 	gateBias tensor.Array // [numExperts], e_score_correction_bias
+	// gateBF16 is the router as bfloat16 when that loses nothing, which
+	// halves the one-token router's reads; else nil.
+	gateBF16 tensor.Array
 
 	// Expert weights, packed as 3-D tensors [numExperts, out, in].
 	gateUp *expertWeight // [E, 2*inter, hidden]
@@ -366,6 +370,32 @@ func loadShortConv(sf *llm.SafetensorsFile, cfg *Config, p string, i int, b tens
 	return c, nil
 }
 
+// bf16Exact returns an evaluated bfloat16 copy of the fp32 array w when
+// every value converts exactly, else nil.
+func bf16Exact(w tensor.Array, b tensor.Backend, s tensor.Stream) (tensor.Array, error) {
+	if w == nil || w.Dtype() != tensor.Float32 {
+		return nil, nil
+	}
+	d, err := w.Float32Data()
+	if err != nil {
+		return nil, err
+	}
+	for _, v := range d {
+		if math.Float32bits(v)&0xffff != 0 {
+			return nil, nil
+		}
+	}
+	h, err := b.AsType(w, tensor.BFloat16, s)
+	if err != nil {
+		return nil, err
+	}
+	if err := h.Eval(); err != nil {
+		h.Free()
+		return nil, err
+	}
+	return h, nil
+}
+
 func loadMoE(sf *llm.SafetensorsFile, cfg *Config, p string, b tensor.Backend, s tensor.Stream) (*moeWeights, error) {
 	m := &moeWeights{}
 	mp := p + ".mlp"
@@ -377,6 +407,9 @@ func loadMoE(sf *llm.SafetensorsFile, cfg *Config, p string, b tensor.Backend, s
 		return nil, fmt.Errorf("moe gate: %w", err)
 	}
 	if err := m.gate.EnableMatVec(b, s); err != nil {
+		return nil, fmt.Errorf("moe gate: %w", err)
+	}
+	if m.gateBF16, err = bf16Exact(m.gate.W(), b, s); err != nil {
 		return nil, fmt.Errorf("moe gate: %w", err)
 	}
 	if m.gateBias, err = sf.Get(mp+".gate.e_score_correction_bias", b, s); err != nil {
@@ -603,6 +636,7 @@ func (m *moeWeights) free() {
 		m.gate.Free()
 	}
 	freeArr(m.gateBias)
+	freeArr(m.gateBF16)
 	if m.gateUp != nil {
 		m.gateUp.free()
 	}
