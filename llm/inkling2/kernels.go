@@ -651,6 +651,9 @@ func (m *Model) fusedL2ClipTau(x, scale, tau tensor.Array, threshold float32, ou
 		}
 	}
 	rows := x.Size() / d
+	// Only a caller's outShape asks for the heads-major transpose; x's own
+	// [1, heads, L, D] shape matches the pattern too.
+	transpose := isHeadsMajor(outShape)
 	if outShape == nil {
 		outShape = shape
 	} else if shapeProd(outShape) != x.Size() {
@@ -676,7 +679,7 @@ func (m *Model) fusedL2ClipTau(x, scale, tau tensor.Array, threshold float32, ou
 	}
 	// A heads-major outShape [1, heads, rows, D] fixes both counts.
 	hm := false
-	if isHeadsMajor(outShape) && len(shape) == 4 && shape[2] == outShape[1] {
+	if transpose && len(shape) == 4 && shape[2] == outShape[1] {
 		hm = true
 		heads, qrows = outShape[1], outShape[2]
 	}
@@ -734,6 +737,7 @@ func (m *Model) fusedRMSRows(x tensor.Array, eps float32, dt tensor.Dtype, outSh
 		return nil, err
 	}
 	rows := x.Size() / d
+	transpose := isHeadsMajor(outShape)
 	if outShape == nil {
 		outShape = shape
 	} else if shapeProd(outShape) != x.Size() {
@@ -757,7 +761,7 @@ func (m *Model) fusedRMSRows(x tensor.Array, eps float32, dt tensor.Dtype, outSh
 	// [rows, heads, D] rows.
 	hm, heads := false, 1
 	// x must itself be [.., rows, heads, D] for the transpose to be right.
-	if os := outShape; isHeadsMajor(os) && len(shape) == 4 && shape[2] == os[1] {
+	if os := outShape; transpose && len(shape) == 4 && shape[2] == os[1] {
 		hm, heads = true, os[1]
 	}
 	if err := cfg.AddTemplateArgInt("H", heads); err != nil {
