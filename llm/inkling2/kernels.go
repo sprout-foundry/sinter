@@ -317,8 +317,11 @@ func (m *Model) depthAttention(query, blocks, h tensor.Array, eps *float32) (ten
 	if err := cfg.SetThreadGroup(tg, 1, 1); err != nil {
 		return nil, err
 	}
-	for name, v := range map[string]int{"K": numBlocks, "D": hidden, "Q": nQueries, "TG": tg} {
-		if err := cfg.AddTemplateArgInt(name, v); err != nil {
+	for _, a := range []struct {
+		name string
+		v    int
+	}{{"K", numBlocks}, {"D", hidden}, {"Q", nQueries}, {"TG", tg}} {
+		if err := cfg.AddTemplateArgInt(a.name, a.v); err != nil {
 			return nil, err
 		}
 	}

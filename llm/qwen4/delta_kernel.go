@@ -209,13 +209,17 @@ func fusedGatedDeltaUpdate(q, k, v, g, beta, state tensor.Array, backend tensor.
 	if err := cfg.SetThreadGroup(32, 4, 1); err != nil {
 		return nil, nil, err
 	}
-	for name, val := range map[string]mlx.Dtype{"InT": qM.Dtype(), "StT": stT} {
-		if err := cfg.AddTemplateArgDtype(name, val); err != nil {
-			return nil, nil, err
-		}
+	if err := cfg.AddTemplateArgDtype("InT", qM.Dtype()); err != nil {
+		return nil, nil, err
 	}
-	for name, val := range map[string]int{"Dk": Dk, "Dv": Dv, "Hk": Hk, "Hv": Hv} {
-		if err := cfg.AddTemplateArgInt(name, val); err != nil {
+	if err := cfg.AddTemplateArgDtype("StT", stT); err != nil {
+		return nil, nil, err
+	}
+	for _, a := range []struct {
+		name string
+		v    int
+	}{{"Dk", Dk}, {"Dv", Dv}, {"Hk", Hk}, {"Hv", Hv}} {
+		if err := cfg.AddTemplateArgInt(a.name, a.v); err != nil {
 			return nil, nil, err
 		}
 	}
