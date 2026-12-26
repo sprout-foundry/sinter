@@ -25,19 +25,21 @@ import (
 // Custom kernels get no threadgroup memory, so everything stays in
 // registers.
 const nvfp4MatVecSource = `
-  constexpr int BLOCK = VPT * 32;
   constexpr int WORDS = VPT / 8;
-  constexpr int NG = VPT < 16 ? 1 : VPT / 16;
+  constexpr int NG = VPT / 16;
+  constexpr int RPP = 32 / LPR;
+  constexpr int STEP = VPT * LPR;
   constexpr int WROW = K / 8;
   constexpr int GROW = K / 16;
-  constexpr int KLEN = (K + BLOCK - 1) / BLOCK * BLOCK;
   constexpr float INV_ENC = 1.0f / (448.0f * 6.0f);
 
   const int simd_lane = thread_index_in_simdgroup;
+  const int sub = simd_lane % LPR;
+  const int slot = simd_lane / LPR;
   const int tg = threadgroup_position_in_grid.x;
   const int tile = tg % (N / BN);
   const int pair = tg / (N / BN);
-  const int row0 = tile * BN + simdgroup_index_in_threadgroup * ROWS_PER_SIMD;
+  const int row0 = tile * BN + simdgroup_index_in_threadgroup * ROWS_PER_SIMD + slot * R;
 
   const uint e = uint(idx[pair]);
   const device uint32_t* we = w + (size_t)e * N * WROW;
@@ -45,22 +47,21 @@ const nvfp4MatVecSource = `
   const device T* xp = x + (size_t)(pair / (P / ROWS)) * K;
   const float g = global[e] * INV_ENC;
 
-  float result[ROWS_PER_SIMD] = {0};
-  for (int kk = 0; kk < KLEN; kk += BLOCK) {
-    // K is a multiple of VPT, so a lane's VPT values are all inside K or
-    // all past its end.
-    if (kk + simd_lane * VPT + VPT > K) {
+  float result[R] = {0};
+  for (int kk = 0; kk < K; kk += STEP) {
+    // A lane's VPT values are all inside K or all past its end.
+    if (kk + sub * VPT + VPT > K) {
       break;
     }
     float xv[VPT];
-    const device T* xc = xp + kk + simd_lane * VPT;
+    const device T* xc = xp + kk + sub * VPT;
     #pragma unroll
     for (int i = 0; i < VPT; i++) { xv[i] = float(xc[i]); }
 
     #pragma unroll
-    for (int r = 0; r < ROWS_PER_SIMD; r++) {
+    for (int r = 0; r < R; r++) {
       const int row = row0 + r;
-      const device uint32_t* wr = we + (size_t)row * WROW + kk / 8 + simd_lane * WORDS;
+      const device uint32_t* wr = we + (size_t)row * WROW + kk / 8 + sub * WORDS;
       float acc[NG] = {0};
       #pragma unroll
       for (int wi = 0; wi < WORDS; wi++) {
@@ -83,7 +84,7 @@ const nvfp4MatVecSource = `
       // One E4M3 scale per 16-value group the lane covers.
       #pragma unroll
       for (int gi = 0; gi < NG; gi++) {
-        uint32_t sb = se[(size_t)row * GROW + (kk + simd_lane * VPT) / 16 + gi];
+        uint32_t sb = se[(size_t)row * GROW + (kk + sub * VPT) / 16 + gi];
         uint32_t sign = (sb & 0x80u) << 24;
         uint32_t E = (sb >> 3) & 0xFu;
         uint32_t M = sb & 0x07u;
@@ -97,14 +98,20 @@ const nvfp4MatVecSource = `
       }
     }
   }
+  // Sum each row over its LPR lanes; sub-lane 0 holds the total.
+  #pragma unroll
+  for (int r = 0; r < R; r++) {
+    for (int off = LPR / 2; off > 0; off /= 2) {
+      result[r] += simd_shuffle_xor(result[r], off);
+    }
+  }
 `
 
 const nvfp4StoreSource = `
-  #pragma unroll
-  for (int r = 0; r < ROWS_PER_SIMD; r++) {
-    float v = simd_sum(result[r]);
-    if (thread_index_in_simdgroup == 0) {
-      out[(size_t)pair * N + row0 + r] = T(v);
+  if (sub == 0) {
+    #pragma unroll
+    for (int r = 0; r < R; r++) {
+      out[(size_t)pair * N + row0 + r] = T(result[r]);
     }
   }
 `
@@ -113,13 +120,9 @@ const nvfp4StoreSource = `
 // SwiGLU of swigluSource: the checkpoint interleaves gate and up rows, so
 // each simdgroup holds whole (gate, up) pairs. out is [P, N/2].
 const nvfp4SwigluStoreSource = `
-  #pragma unroll
-  for (int r = 0; r < ROWS_PER_SIMD; r++) {
-    result[r] = simd_sum(result[r]);
-  }
-  if (thread_index_in_simdgroup == 0) {
+  if (sub == 0) {
     #pragma unroll
-    for (int r = 0; r < ROWS_PER_SIMD; r += 2) {
+    for (int r = 0; r < R; r += 2) {
       float gate = result[r];
       float up = result[r + 1];
       float gc = metal::tanh(gate / gateCap[0]) * gateCap[0];
@@ -129,13 +132,18 @@ const nvfp4SwigluStoreSource = `
   }
 `
 
-// The kernel's tiling: two simdgroups of nvfp4BN/2 rows each per 64-thread
-// group, every lane covering nvfp4VPT values (one scale group) per step.
-// Measured on the gate_up and down shapes, 16 values over 4 rows reads
-// 264 and 193 GB/s against 220 and 175 for 8 over 8.
+// The kernel's tiling: two simdgroups per 64-thread group, each lane
+// covering nvfp4VPT values (one scale group) per step. nvfp4LPR lanes sum a
+// row and each lane group carries nvfp4R consecutive rows, which keeps the
+// interleaved gate and up rows together for the SwiGLU store. Splitting a
+// row over 8 lanes rather than 32 keeps every lane busy on the last step of
+// the down projection's 72 scale groups; the decode step measured 16.9 ms
+// against 17.9 for 32 lanes by 4 rows.
 const (
-	nvfp4BN  = 8
 	nvfp4VPT = 16
+	nvfp4LPR = 8
+	nvfp4R   = 2
+	nvfp4BN  = 2 * 32 / nvfp4LPR * nvfp4R
 )
 
 var (
@@ -234,8 +242,11 @@ func (m *Model) nvfp4GatherMatVec(x, w, scales, global, idx tensor.Array, groupS
 	if err := cfg.AddTemplateArgDtype("T", mlx.Dtype(x.Dtype())); err != nil {
 		return nil
 	}
-	for nm, v := range map[string]int{"BN": nvfp4BN, "ROWS_PER_SIMD": nvfp4BN / 2, "VPT": nvfp4VPT, "K": K, "N": N, "P": P, "ROWS": xrows} {
-		if err := cfg.AddTemplateArgInt(nm, v); err != nil {
+	for _, a := range []struct {
+		name string
+		v    int
+	}{{"BN", nvfp4BN}, {"ROWS_PER_SIMD", nvfp4BN / 2}, {"LPR", nvfp4LPR}, {"R", nvfp4R}, {"VPT", nvfp4VPT}, {"K", K}, {"N", N}, {"P", P}, {"ROWS", xrows}} {
+		if err := cfg.AddTemplateArgInt(a.name, a.v); err != nil {
 			return nil
 		}
 	}
