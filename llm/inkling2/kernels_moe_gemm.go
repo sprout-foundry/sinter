@@ -125,19 +125,26 @@ const sortedGemmSource = `
     // before this step's products, so their latency hides behind the MMAs.
     constexpr int XIT = BM * BK / 8 / TG;
     constexpr int WWORDS = NV ? BK / 8 : BK / 4;
+    // With GATHER, sorted row r reads x row rowSrc[r].
+    const device T* xrow[XIT];
+    int xcol[XIT];
+    #pragma unroll
+    for (int it = 0; it < XIT; ++it) {
+        const int c = int(tid) + it * TG;
+        const int row = r0 + c / (BK / 8);
+        xcol[it] = (c % (BK / 8)) * 8;
+        xrow[it] = row < r1 ? x + (size_t)(GATHER ? rowSrc[row] : row) * K : nullptr;
+    }
     vec<T, 4> xr[XIT][2];
     uint wq[WWORDS];
     uint sbits;
     auto fetch = [&](int k0) {
         #pragma unroll
         for (int it = 0; it < XIT; ++it) {
-            const int c = int(tid) + it * TG;
-            const int row = r0 + c / (BK / 8);
-            const int col = (c % (BK / 8)) * 8;
             xr[it][0] = vec<T, 4>(0);
             xr[it][1] = vec<T, 4>(0);
-            if (row < r1) {
-                const device vec<T, 4>* xp = (const device vec<T, 4>*)(x + (size_t)row * K + k0 + col);
+            if (xrow[it] != nullptr) {
+                const device vec<T, 4>* xp = (const device vec<T, 4>*)(xrow[it] + k0 + xcol[it]);
                 xr[it][0] = xp[0];
                 xr[it][1] = xp[1];
             }
@@ -343,11 +350,12 @@ func (m *Model) sortedExpertTiles(experts tensor.Array, numExperts int) (tensor.
 }
 
 // sortedExpertMatMul multiplies the sorted rows x [P, K] by their experts'
-// weights over the tiles from sortedExpertTiles. epi picks the epilogue:
+// weights over the tiles from sortedExpertTiles. With rowSrc [P] given, x
+// holds the unsorted rows and sorted row r is x[rowSrc[r]]. epi picks the epilogue:
 // sortedGemmPlain returns [P, N] in x's dtype, sortedGemmSwiglu [P, N/2]
 // in x's dtype, sortedGemmWeighted [P, N] fp32 scaled by rowWeight [P],
 // with row r written to row rowDest[r] when rowDest is given.
-func (m *Model) sortedExpertMatMul(x tensor.Array, p int, e *expertWeight, tiles tensor.Array, maxTiles, epi int, rowWeight, rowDest tensor.Array) (tensor.Array, error) {
+func (m *Model) sortedExpertMatMul(x, rowSrc tensor.Array, p int, e *expertWeight, tiles tensor.Array, maxTiles, epi int, rowWeight, rowDest tensor.Array) (tensor.Array, error) {
 	_, s, err := m.kernelBackend()
 	if err != nil {
 		return nil, err
@@ -359,7 +367,7 @@ func (m *Model) sortedExpertMatMul(x tensor.Array, p int, e *expertWeight, tiles
 	ws := e.packed.Shape()
 	K, N := ws[2]*32/e.bits, ws[1]
 	xs := x.Shape()
-	if len(xs) != 2 || xs[1] != K || xs[0] < p {
+	if len(xs) != 2 || xs[1] != K || (rowSrc == nil && xs[0] < p) {
 		return nil, fmt.Errorf("inkling2: sorted expert gemm: x %v for K %d", xs, K)
 	}
 	if x.Dtype() != tensor.Float16 && x.Dtype() != tensor.Float32 {
@@ -372,7 +380,7 @@ func (m *Model) sortedExpertMatMul(x tensor.Array, p int, e *expertWeight, tiles
 	if !ok {
 		// Every variant takes every input, so each branch of the source
 		// compiles; the unused ones are scalars.
-		inputs := []string{"x", "w", "scales", "tiles", "global", "gateCap", "upCap", "rowWeight", "rowDest"}
+		inputs := []string{"x", "w", "scales", "tiles", "global", "gateCap", "upCap", "rowWeight", "rowDest", "rowSrc"}
 		k, kerr := mlx.NewMetalKernel("inkling2_sorted_gemm_"+key, inputs, []string{"out"}, sortedGemmSource, true, false)
 		if kerr != nil {
 			sortedGemmMu.Unlock()
@@ -441,8 +449,17 @@ func (m *Model) sortedExpertMatMul(x tensor.Array, p int, e *expertWeight, tiles
 	if err := cfg.AddTemplateArgBool("SCATTER", scatter); err != nil {
 		return nil, err
 	}
+	gather := rowSrc != nil
+	if !gather {
+		rowSrc = m.o.scalar(0)
+	} else if rowSrc.Shape()[0] != p {
+		return nil, fmt.Errorf("inkling2: sorted expert gemm: row sources for %d rows", p)
+	}
+	if err := cfg.AddTemplateArgBool("GATHER", gather); err != nil {
+		return nil, err
+	}
 	in := []*mlx.Array{x.(*mlx.Array), e.packed.(*mlx.Array), e.scales.(*mlx.Array), tiles.(*mlx.Array),
-		global.(*mlx.Array), gateCap.(*mlx.Array), upCap.(*mlx.Array), rowWeight.(*mlx.Array), rowDest.(*mlx.Array)}
+		global.(*mlx.Array), gateCap.(*mlx.Array), upCap.(*mlx.Array), rowWeight.(*mlx.Array), rowDest.(*mlx.Array), rowSrc.(*mlx.Array)}
 	outs, err := kern.Apply(in, cfg, s)
 	if err != nil {
 		return nil, fmt.Errorf("inkling2: sorted expert gemm: %w", err)

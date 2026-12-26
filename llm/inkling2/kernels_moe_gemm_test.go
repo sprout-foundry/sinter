@@ -113,7 +113,7 @@ func TestSortedExpertMatMulMatchesGatherQMM(t *testing.T) {
 			defer x.Free()
 			ref := gatherRef(x, lw.mlp.gateUp)
 			defer ref.Free()
-			got, err := m.sortedExpertMatMul(x, n, lw.mlp.gateUp, tiles, maxTiles, sortedGemmPlain, nil, nil)
+			got, err := m.sortedExpertMatMul(x, nil, n, lw.mlp.gateUp, tiles, maxTiles, sortedGemmPlain, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -122,12 +122,38 @@ func TestSortedExpertMatMulMatchesGatherQMM(t *testing.T) {
 				t.Errorf("%s gate_up: max |diff| %.4g", mode, d)
 			}
 
+			// The same product with x's rows read through a row map.
+			const tokens = 300
+			srcRows := make([]int32, n)
+			for i := range srcRows {
+				srcRows[i] = int32(rng.Intn(tokens))
+			}
+			rowSrc, _ := b.NewArrayFromInt32(srcRows, []int{n})
+			defer rowSrc.Free()
+			xu := halfArr(tokens, m.cfg.HiddenSize)
+			defer xu.Free()
+			xg, err := m.takeRows(xu, rowSrc, n, m.cfg.HiddenSize)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer xg.Free()
+			refG := gatherRef(xg, lw.mlp.gateUp)
+			defer refG.Free()
+			gotG, err := m.sortedExpertMatMul(xu, rowSrc, n, lw.mlp.gateUp, tiles, maxTiles, sortedGemmPlain, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer gotG.Free()
+			if d := maxDiff(gotG, refG); d > 0.01 {
+				t.Errorf("%s gathered gate_up: max |diff| %.4g", mode, d)
+			}
+
 			refAct, err := m.fusedSwiglu(ref, float32(m.cfg.MLPGateSoftcap), float32(m.cfg.MLPUpSoftcap))
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer refAct.Free()
-			act, err := m.sortedExpertMatMul(x, n, lw.mlp.gateUp, tiles, maxTiles, sortedGemmSwiglu, nil, nil)
+			act, err := m.sortedExpertMatMul(x, nil, n, lw.mlp.gateUp, tiles, maxTiles, sortedGemmSwiglu, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -148,7 +174,7 @@ func TestSortedExpertMatMulMatchesGatherQMM(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer refW.Free()
-			gotW, err := m.sortedExpertMatMul(act, n, lw.mlp.down, tiles, maxTiles, sortedGemmWeighted, weights, reversed)
+			gotW, err := m.sortedExpertMatMul(act, nil, n, lw.mlp.down, tiles, maxTiles, sortedGemmWeighted, weights, reversed)
 			if err != nil {
 				t.Fatal(err)
 			}

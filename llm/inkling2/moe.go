@@ -657,11 +657,6 @@ func (m *Model) moeSorted(mw *moeWeights, flat, idx, normed tensor.Array, shape 
 		}
 		defer src.Free()
 	}
-	rows, err := m.takeRows(src, tok, n, hidden)
-	if err != nil {
-		return nil, fmt.Errorf("moe gather tokens: %w", err)
-	}
-	defer rows.Free()
 	// Weight each pair by its router score, then put the pairs back in
 	// token order and sum each token's k experts.
 	weights, err := b.Reshape(normed, []int{n}, s)
@@ -674,7 +669,7 @@ func (m *Model) moeSorted(mw *moeWeights, flat, idx, normed tensor.Array, shape 
 		return nil, fmt.Errorf("moe sorted weights: %w", err)
 	}
 	defer weights.Free()
-	unsorted, err := m.sortedExpertMLP(mw, rows, experts, weights, order, n, hidden)
+	unsorted, err := m.sortedExpertMLP(mw, src, tok, experts, weights, order, n, hidden)
 	if err != nil {
 		return nil, err
 	}
@@ -692,10 +687,11 @@ func (m *Model) moeSorted(mw *moeWeights, flat, idx, normed tensor.Array, shape 
 	return b.Reshape(summed, []int{shape[0], seqLen, hidden}, s)
 }
 
-// sortedExpertMLP runs the experts over rows [n, hidden] sorted by expert
-// and scales each output row by its router weight. Sorted row i is pair
-// order[i]; the result [n, hidden] is back in pair order.
-func (m *Model) sortedExpertMLP(mw *moeWeights, rows, experts, weights, order tensor.Array, n, hidden int) (tensor.Array, error) {
+// sortedExpertMLP runs the experts over the n pairs sorted by expert and
+// scales each output row by its router weight. Sorted pair i is pair
+// order[i], of token row tok[i] of src; the result [n, hidden] is back in
+// pair order.
+func (m *Model) sortedExpertMLP(mw *moeWeights, src, tok, experts, weights, order tensor.Array, n, hidden int) (tensor.Array, error) {
 	b, s := m.b, m.s
 	if m.b.Name() == "metal" && sortedGemmFits(mw.gateUp) && sortedGemmFits(mw.down) {
 		tiles, maxTiles, err := m.sortedExpertTiles(experts, m.cfg.NRoutedExperts)
@@ -703,18 +699,23 @@ func (m *Model) sortedExpertMLP(mw *moeWeights, rows, experts, weights, order te
 			return nil, err
 		}
 		defer tiles.Free()
-		act, err := m.sortedExpertMatMul(rows, n, mw.gateUp, tiles, maxTiles, sortedGemmSwiglu, nil, nil)
+		act, err := m.sortedExpertMatMul(src, tok, n, mw.gateUp, tiles, maxTiles, sortedGemmSwiglu, nil, nil)
 		if err != nil {
 			return nil, fmt.Errorf("moe gate_up: %w", err)
 		}
 		defer act.Free()
-		out, err := m.sortedExpertMatMul(act, n, mw.down, tiles, maxTiles, sortedGemmWeighted, weights, order)
+		out, err := m.sortedExpertMatMul(act, nil, n, mw.down, tiles, maxTiles, sortedGemmWeighted, weights, order)
 		if err != nil {
 			return nil, fmt.Errorf("moe down: %w", err)
 		}
 		return out, nil
 	}
 
+	rows, err := m.takeRows(src, tok, n, hidden)
+	if err != nil {
+		return nil, fmt.Errorf("moe gather tokens: %w", err)
+	}
+	defer rows.Free()
 	x3, err := b.Reshape(rows, []int{n, 1, hidden}, s)
 	if err != nil {
 		return nil, err
