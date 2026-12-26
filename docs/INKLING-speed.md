@@ -42,31 +42,72 @@ This is why MTP would not help either, despite the checkpoint shipping
 `fuse_weight`). The head would produce better drafts than the n-gram, but the
 draft quality is not the binding constraint — the verify cost is.
 
-## Prefill is the real cost, and it is structural
+## Prefill
 
-~280-300 tok/s on a 2K prompt, on every run (four distinct prompts, 6.6-7.3 s
-each). The catalog's ~370 tok/s figure is the same order.
+Through `Generate`, time to first token is 29.6 s on a 16K-token prompt
+(555 tok/s) and 57.4 s at 30K (523 tok/s). A synthetic 8K prompt prefills at
+~608 tok/s (`zz_prefill_test.go`, `SCRATCH_PROMPT_LEN`). Peak memory at 30K
+is ~23 GB.
 
-Compiling prefill does not help, but not for the reason an earlier version of
-this doc gave. Measured on the same prompt, eager against the compiled
-multi-row path (`PrepareCompiledVerify` + `ForwardVerifyCompiled`):
+Prefill is compute-bound. Every token makes 48 layer visits (24 layers, the
+12 core layers run three passes). At 30K the time per token splits as:
 
-| rows | eager ms/token | compiled ms/token |
+| work | ms/token | rate |
 |---|---|---|
-| 16 | 36.5 | **13.2** |
-| 64 | 6.5 | 6.6 |
-| 128 | **3.8** | 5.8 |
-| 512 | **2.9** | 5.3 |
+| expert gate_up + SwiGLU | 0.67 | ~6.3 TFLOPS |
+| expert down | 0.35 | ~6.3 TFLOPS |
+| attention (local + global) | 0.50 | 4.2 TFLOPS local, 5.9 global |
+| q/gate/rel/sink/k/v projection | 0.26 | ~8.7 TFLOPS |
+| o_proj and gate | 0.11 | ~8.3 TFLOPS |
 
-The compiled path is nearly 3x faster at 16 rows and they cross over around
-64. Above that eager wins, because a 512-token chunk already amortises
-dispatch and the closure's per-slot bookkeeping becomes overhead. Prefill runs
-512-token chunks, so it is on the eager side of the crossover.
+Norms, convs, gates and adds take ~0.05 ms/token between them. The phase
+profile (`zz_pfprof_test.go`) inserts an eval at each mark, and each mark
+costs ~0.9 ms of sync, so the small phases read high in it.
 
-Chunk size is at its sweet spot already: 512 rows costs 2.88 ms/token and
-1024 costs 2.95, so a larger chunk buys nothing. The cost is the loop: every
-token makes 48 layer visits (24 layers, the 12 core layers run three passes),
-each with its own KV and conv-state cache. A 2K prompt is ~96K layer visits.
+What the prefill path does:
+
+- **2048-token chunks.** The model reports `PrefillChunkTokens`. 4096 is ~3%
+  faster for ~2.8 GB more peak memory.
+- **One layer of GPU lookahead.** Each layer's output is queued with
+  `AsyncEval` and the host waits on the previous layer, so the GPU never
+  idles while the host builds the next graph. Waiting on the current layer
+  left gaps. A depth of two layers gains nothing more.
+- **Grouped expert GEMM** (`kernels_moe_gemm.go`). The routed pairs are
+  sorted by expert. Each threadgroup multiplies a 32-row tile of one
+  expert's segment by 128 columns of its weights, dequantized in the
+  kernel. It runs ~6.7 TFLOPS against gather_qmm's 5.3-5.7, and against
+  6.3 for MLX's fp16 `gather_mm` on weights dequantized ahead of time. The
+  down GEMM writes each row back to its pair's position, so no unsort pass
+  runs. Tile padding is ~8% of the work.
+- **Dense fp16 projections.** From 512 rows, the attention input and output
+  projections dequantize their 4-bit weights to fp16 and run MLX's dense
+  matmul, a third faster than the fp32 quantized matmul.
+- **fp16 relative attention** (`kernels_attention.go`). A flash-attention
+  kernel with the relative bias and the sliding window applied in place.
+  Tiles beyond the bias extent on global layers skip the mask and the bias.
+- **Fused short convs.** Each prefill short conv and its residual add is one
+  kernel.
+
+The fp16 steps were checked against an fp32 reference on a 16K prompt, with
+the reference's greedy tokens teacher-forced for 100 decode steps
+(`zz_kvkl_test.go`, `SCRATCH_KVKL_PF=1`). The production path's mean KL is
+1.85e-3, with top-1 agreement on 97 of 101 tokens. Rounding the projection
+outputs to bf16, the checkpoint's own dtype, gives 3.0e-3. Changing only the
+chunk size from 2048 to 1024 gives 0.9e-3.
+
+Tried, and no faster:
+
+- Grouped GEMM: 64- or 16-row tiles, BK of 16 or 64, double-buffered
+  threadgroup memory, half-precision dequant, and multi-row dequant per
+  thread.
+- Attention: 32-key tiles, a transposed K tile, Q in threadgroup memory, and
+  64-query groups.
+- An fp32 dense matmul on fp32-dequantized weights: within 1% of the
+  quantized matmul.
+
+Compiling prefill does not help either. The compiled multi-row path is
+nearly 3x faster than eager at 16 rows. The two cross over around 64 rows,
+and above that the closure's per-slot bookkeeping costs more than dispatch.
 
 ## What vLLM does differently, and what transfers
 
@@ -75,7 +116,6 @@ caching and a DSpark speculator. We have the first three in some form. The
 DSpark speculator is not in the MLX export, and on the numbers above it would
 not help on this hardware anyway.
 
-The remaining difference is hardware: vLLM's targets (B200, H100) have far
-more memory bandwidth than an M1 Max, which is what a bandwidth-bound MoE
-prefill is limited by. Nothing in the vLLM implementation suggests a software
-change that closes that gap here.
+Prefill here runs at 6-9 TFLOPS on GEMMs whose fp16 peak on an M1 Max is
+~10. On a B200 or H100 the same work has tens of times the compute, so that
+gap is hardware, not software.
