@@ -303,8 +303,8 @@ const projectDenseRows = 512
 var noDenseProject = os.Getenv("INKLING2_NO_DENSE_PROJECT") != ""
 
 // projectDense is l.Forward for a many-row x through an fp16 copy of the
-// weight made for this call, or nil when l does not qualify. The result
-// keeps x's dtype.
+// weight made for this call, or nil when l does not qualify. The result is
+// fp16 whatever x's dtype: the consumers promote it as they need.
 func (m *Model) projectDense(l *llm.Linear, x tensor.Array) (tensor.Array, error) {
 	xs := x.Shape()
 	in := xs[len(xs)-1]
@@ -349,12 +349,7 @@ func (m *Model) projectDense(l *llm.Linear, x tensor.Array) (tensor.Array, error
 		return nil, err
 	}
 	owned = append(owned, wt)
-	out, err := m.b.MatMul(xh, wt, m.s)
-	if err != nil || x.Dtype() == tensor.Float16 {
-		return out, err
-	}
-	owned = append(owned, out)
-	return m.b.AsType(out, x.Dtype(), m.s)
+	return m.b.MatMul(xh, wt, m.s)
 }
 
 // vocabLogits is the vocabulary head over h, through matvec4 for one fp32
