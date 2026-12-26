@@ -111,7 +111,13 @@ func TestFusedRelativeAttentionMatchesCPU(t *testing.T) {
 			defer sa.Free()
 			sr := round(sa, hq*l)
 
-			out, err := m.fusedRelativeAttention(qa, ka, va, ba, sa, tc.leading, tc.window)
+			// The kernel takes the bank as [B, L, Hq, R].
+			bt, err := b.TransposeAxes(ba, []int{0, 2, 1, 3}, s)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer bt.Free()
+			out, err := m.fusedRelativeAttention(qa, ka, va, bt, sa, tc.leading, tc.window)
 			if err != nil {
 				t.Fatalf("fusedRelativeAttention: %v", err)
 			}

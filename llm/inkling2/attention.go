@@ -523,6 +523,16 @@ func (m *Model) relativeBias(a *attnWeights, lw *layerWeights, relIn, pos tensor
 // relativeBank computes each query's bias-vs-distance profile per head,
 // [B, heads, L, extent], from the r_proj output relIn.
 func (m *Model) relativeBank(a *attnWeights, lw *layerWeights, relIn, pos tensor.Array, seqLen int) (tensor.Array, error) {
+	logits, err := m.relativeBankRows(a, lw, relIn, pos, seqLen, tensor.Float32)
+	if err != nil {
+		return nil, err
+	}
+	defer logits.Free()
+	return m.b.TransposeAxes(logits, []int{0, 2, 1, 3}, m.s)
+}
+
+// relativeBankRows is relativeBank as [B, L, heads, extent] in dtype dt.
+func (m *Model) relativeBankRows(a *attnWeights, lw *layerWeights, relIn, pos tensor.Array, seqLen int, dt tensor.Dtype) (tensor.Array, error) {
 	cfg := m.cfg
 	o := m.o
 
@@ -548,14 +558,22 @@ func (m *Model) relativeBank(a *attnWeights, lw *layerWeights, relIn, pos tensor
 	}
 
 	// Mix the bias bank: [B, L, heads, dRel] @ [dRel, extent] -> [B, L, heads, extent].
-	logits, err := m.b.MatMul(rel, m.w.float32For(a.relProj, rel), m.s)
+	proj := m.w.float32For(a.relProj, rel)
+	if dt != tensor.Float32 {
+		if rel, err = m.b.AsType(rel, dt, m.s); err != nil {
+			return nil, err
+		}
+		defer rel.Free()
+		if proj, err = m.b.AsType(proj, dt, m.s); err != nil {
+			return nil, err
+		}
+		defer proj.Free()
+	}
+	logits, err := m.b.MatMul(rel, proj, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("rel matmul: %w", err)
 	}
-	defer logits.Free()
-
-	// [B, L, heads, extent] -> [B, heads, L, extent].
-	return m.b.TransposeAxes(logits, []int{0, 2, 1, 3}, m.s)
+	return logits, nil
 }
 
 // gatherByDistance turns a single query's [B, heads, 1, extent] bias bank
@@ -625,12 +643,6 @@ func (m *Model) attendDecode(a *attnWeights, lw *layerWeights, in *attnInputs, q
 // zero for keys past the bank, the sink for the extra row.
 func (m *Model) attendPrefill(a *attnWeights, lw *layerWeights, in *attnInputs, q, k, v, pos tensor.Array, seqLen, kvLen, startPos, kvStart int) (tensor.Array, error) {
 	b, s := m.b, m.s
-	bank, err := m.relativeBank(a, lw, in.rel, pos, seqLen)
-	if err != nil {
-		return nil, fmt.Errorf("relative bias: %w", err)
-	}
-	defer bank.Free()
-
 	sinks, err := m.reshapeSinks(in.sink, a.numHeads, seqLen)
 	if err != nil {
 		return nil, err
@@ -639,9 +651,16 @@ func (m *Model) attendPrefill(a *attnWeights, lw *layerWeights, in *attnInputs, 
 
 	// The fused kernel covers the whole computation below with nothing
 	// materialized; every key in the (already window-sliced) buffer is valid.
-	// It returns [B, L, Hq, D] where the caller wants [B, Hq, L, D].
-	if fusedPrefillAttention() {
-		if out, ferr := m.fusedRelativeAttention(q, k, v, bank, sinks, 0, localWindow(lw.isLocal, m.cfg)); ferr == nil {
+	// It takes the bank in its own row layout and dtype, and returns
+	// [B, L, Hq, D] where the caller wants [B, Hq, L, D].
+	if fusedPrefillAttention() && m.b.Name() == "metal" {
+		bankRows, err := m.relativeBankRows(a, lw, in.rel, pos, seqLen, relAttnDtype)
+		if err != nil {
+			return nil, fmt.Errorf("relative bias: %w", err)
+		}
+		out, ferr := m.fusedRelativeAttention(q, k, v, bankRows, sinks, 0, localWindow(lw.isLocal, m.cfg))
+		bankRows.Free()
+		if ferr == nil {
 			merged, terr := b.TransposeAxes(out, []int{0, 2, 1, 3}, s)
 			out.Free()
 			if terr != nil {
@@ -650,6 +669,11 @@ func (m *Model) attendPrefill(a *attnWeights, lw *layerWeights, in *attnInputs, 
 			return merged, nil
 		}
 	}
+	bank, err := m.relativeBank(a, lw, in.rel, pos, seqLen)
+	if err != nil {
+		return nil, fmt.Errorf("relative bias: %w", err)
+	}
+	defer bank.Free()
 	return m.attendPrefillGathered(a, lw, q, k, v, bank, sinks, seqLen, kvLen, startPos, kvStart)
 }
 
@@ -658,6 +682,10 @@ func (m *Model) attendPrefill(a *attnWeights, lw *layerWeights, in *attnInputs, 
 func fusedPrefillAttention() bool {
 	return os.Getenv("SINTER_FUSED_PREFILL") != "0"
 }
+
+// relAttnDtype is the fused prefill attention's input dtype: half reads
+// faster than bf16, which the kernel would convert, and rounds less.
+var relAttnDtype = tensor.Float16
 
 // attendPrefillGathered is the op-by-op prefill attention: the gathered
 // distance bias and band mask are materialized and handed to the fast SDPA

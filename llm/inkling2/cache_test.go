@@ -66,7 +66,10 @@ func TestCachedDecodeMatchesPrefill(t *testing.T) {
 		t.Errorf("argmax %d != %d", ga, wa)
 	}
 
-	// The logits should agree closely, not just at the argmax.
+	// The logits should agree closely, not just at the argmax. The paths
+	// round differently (prefill attention reads half inputs, decode reads
+	// fp32 and bf16), and each is up to ~0.85 off the fp32 op-by-op
+	// prefill on this prompt, so the bound leaves room for that.
 	var maxDiff float32
 	for i := range want {
 		d := want[i] - got[i]
@@ -78,7 +81,7 @@ func TestCachedDecodeMatchesPrefill(t *testing.T) {
 		}
 	}
 	t.Logf("max logit difference %.4f", maxDiff)
-	if maxDiff > 0.5 {
+	if maxDiff > 1.0 {
 		t.Errorf("cached decode diverges from prefill: max diff %.4f", maxDiff)
 	}
 }

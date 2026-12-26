@@ -40,8 +40,7 @@ var (
 
 const relAttnSource = `
     constexpr float LOG2E = 1.4426950408889634f;
-    constexpr int BK = 16;
-    constexpr int LDK = BK + 8;
+    constexpr int LDK = D + 8;
     constexpr int LDV = D + 8;
     const int L = sizes[0];
     const int S = sizes[1];
@@ -63,7 +62,7 @@ const relAttnSource = `
     const int diag = S - L + row;
 
     // q and k are clipped and v has unit RMS, so half holds them.
-    threadgroup half Ks[D * LDK];
+    threadgroup half Ks[BK * LDK];
     threadgroup half Vs[BK * LDV];
 
     simdgroup_half8x8 q_frag[D / 8];
@@ -97,7 +96,9 @@ const relAttnSource = `
 
     for (int k0 = first_key / BK * BK; k0 <= last_diag; k0 += BK) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (int c = tid; c < BK * D / 8; c += TG) {
+        #pragma unroll
+        for (int it = 0; it < BK * D / 8 / TG; ++it) {
+            const int c = int(tid) + it * TG;
             const int r = c / (D / 8);
             const int col = (c % (D / 8)) * 8;
             const int key = k0 + r;
@@ -111,10 +112,12 @@ const relAttnSource = `
                 vv[0] = vp[0];
                 vv[1] = vp[1];
             }
-            for (int j = 0; j < 8; ++j) {
-                Ks[(col + j) * LDK + r] = half(float(kv[j / 4][j % 4]));
-                Vs[r * LDV + col + j] = half(float(vv[j / 4][j % 4]));
-            }
+            auto kd = (threadgroup half4*)(Ks + r * LDK + col);
+            auto vd = (threadgroup half4*)(Vs + r * LDV + col);
+            kd[0] = half4(kv[0]);
+            kd[1] = half4(kv[1]);
+            vd[0] = half4(vv[0]);
+            vd[1] = half4(vv[1]);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (q0 + int(sg) * 8 >= L) {
@@ -122,17 +125,21 @@ const relAttnSource = `
         }
 
         simdgroup_float8x8 scores[BK / 8];
+        #pragma unroll
         for (int kb = 0; kb < BK / 8; ++kb) {
             scores[kb] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+            #pragma unroll
             for (int db = 0; db < D / 8; ++db) {
                 simdgroup_half8x8 k_frag;
-                simdgroup_load(k_frag, Ks + db * 8 * LDK + kb * 8, LDK);
+                simdgroup_load(k_frag, Ks + kb * 8 * LDK + db * 8, LDK, ulong2(0, 0), true);
                 simdgroup_multiply_accumulate(scores[kb], q_frag[db], k_frag, scores[kb]);
             }
         }
 
         float tile_max = -INFINITY;
+        #pragma unroll
         for (int kb = 0; kb < BK / 8; ++kb) {
+            #pragma unroll
             for (int e = 0; e < 2; ++e) {
                 const int key = k0 + kb * 8 + fn + e;
                 const int d = diag - key;
@@ -156,7 +163,9 @@ const relAttnSource = `
         const float factor = fast::exp2(row_max - new_max);
         float tile_sum = 0.0f;
         simdgroup_half8x8 probs[BK / 8];
+        #pragma unroll
         for (int kb = 0; kb < BK / 8; ++kb) {
+            #pragma unroll
             for (int e = 0; e < 2; ++e) {
                 const float p = fast::exp2(scores[kb].thread_elements()[e] - new_max);
                 probs[kb].thread_elements()[e] = half(p);
@@ -167,9 +176,11 @@ const relAttnSource = `
         tile_sum += simd_shuffle_xor(tile_sum, 8);
         row_sum = row_sum * factor + tile_sum;
         row_max = new_max;
+        #pragma unroll
         for (int db = 0; db < D / 8; ++db) {
             acc[db].thread_elements()[0] *= factor;
             acc[db].thread_elements()[1] *= factor;
+            #pragma unroll
             for (int kb = 0; kb < BK / 8; ++kb) {
                 simdgroup_half8x8 v_frag;
                 simdgroup_load(v_frag, Vs + kb * 8 * LDV + db * 8, LDV);
@@ -179,23 +190,24 @@ const relAttnSource = `
     }
 
     if (row_ok) {
-        device T* op = out + (size_t(batch * L + row) * HQ + head) * D;
+        device float* op = out + (size_t(batch * L + row) * HQ + head) * D;
+        #pragma unroll
         for (int db = 0; db < D / 8; ++db) {
-            op[db * 8 + fn] = T(acc[db].thread_elements()[0] / row_sum);
-            op[db * 8 + fn + 1] = T(acc[db].thread_elements()[1] / row_sum);
+            op[db * 8 + fn] = acc[db].thread_elements()[0] / row_sum;
+            op[db * 8 + fn + 1] = acc[db].thread_elements()[1] / row_sum;
         }
     }
 `
 
 // fusedRelativeAttention runs the fused prefill attention. q is
-// [B, Hq, L, D]; k and v are [B, Hkv, S, D]; rel is [B, Hq, L, R], the bias
+// [B, Hq, L, D]; k and v are [B, Hkv, S, D]; rel is [B, L, Hq, R], the bias
 // at distances below R; sinks is [B, Hq, L, 1]. The queries are the last L
 // positions of the key buffer, so query i sits at key index S-L+i and the
 // distance to key j is S-L+i-j. leading is the number of invalid slots at
 // the front of the key buffer (0 when every key is valid); window is the
-// sliding window or 0 for full attention. Inputs are cast to bf16, which the
-// matrix products are sized for. The result is [B, L, Hq, D] bf16, the eager
-// path's merged layout.
+// sliding window or 0 for full attention. Inputs are cast to relAttnDtype
+// and the matrix products run in half. The result is [B, L, Hq, D] fp32,
+// the eager path's merged layout and dtype.
 func (m *Model) fusedRelativeAttention(q, k, v, rel, sinks tensor.Array, leading, window int) (tensor.Array, error) {
 	b, s, err := m.kernelBackend()
 	if err != nil {
@@ -206,6 +218,9 @@ func (m *Model) fusedRelativeAttention(q, k, v, rel, sinks tensor.Array, leading
 	hkv := k.Shape()[1]
 	seq := k.Shape()[2]
 	r := rel.Shape()[3]
+	if rs := rel.Shape(); rs[1] != l || rs[2] != hq {
+		return nil, fmt.Errorf("inkling2: relative attention: bias bank %v is not [B, L, Hq, R]", rs)
+	}
 
 	relAttnKernelMu.Lock()
 	if relAttnKernel == nil {
@@ -221,17 +236,11 @@ func (m *Model) fusedRelativeAttention(q, k, v, rel, sinks tensor.Array, leading
 	kern := relAttnKernel
 	relAttnKernelMu.Unlock()
 
-	// rel arrives as [B, Hq, L, R]; the kernel indexes it as
-	// [B, L, Hq, R]. The transpose is a strided view, and the kernel
-	// launches with row-contiguous inputs so it receives a materialized copy.
-	relT, err := b.TransposeAxes(rel, []int{0, 2, 1, 3}, s)
-	if err != nil {
-		return nil, fmt.Errorf("inkling2: relative attention: rel transpose: %w", err)
-	}
-	defer relT.Free()
-	relC, err := b.AsType(relT, tensor.BFloat16, s)
-	if err != nil {
-		return nil, fmt.Errorf("inkling2: relative attention: rel cast: %w", err)
+	relC := b.RetainArray(rel)
+	if rel.Dtype() != relAttnDtype {
+		if relC, err = b.AsType(rel, relAttnDtype, s); err != nil {
+			return nil, fmt.Errorf("inkling2: relative attention: rel cast: %w", err)
+		}
 	}
 	defer relC.Free()
 	// The kernel indexes sinks as [B, L, Hq, 1] too.
@@ -245,17 +254,17 @@ func (m *Model) fusedRelativeAttention(q, k, v, rel, sinks tensor.Array, leading
 		return nil, fmt.Errorf("inkling2: relative attention: sinks cast: %w", err)
 	}
 	defer sinksC.Free()
-	qC, err := b.AsType(q, tensor.BFloat16, s)
+	qC, err := b.AsType(q, relAttnDtype, s)
 	if err != nil {
 		return nil, fmt.Errorf("inkling2: relative attention: q cast: %w", err)
 	}
 	defer qC.Free()
-	kC, err := b.AsType(k, tensor.BFloat16, s)
+	kC, err := b.AsType(k, relAttnDtype, s)
 	if err != nil {
 		return nil, fmt.Errorf("inkling2: relative attention: k cast: %w", err)
 	}
 	defer kC.Free()
-	vC, err := b.AsType(v, tensor.BFloat16, s)
+	vC, err := b.AsType(v, relAttnDtype, s)
 	if err != nil {
 		return nil, fmt.Errorf("inkling2: relative attention: v cast: %w", err)
 	}
@@ -275,7 +284,7 @@ func (m *Model) fusedRelativeAttention(q, k, v, rel, sinks tensor.Array, leading
 
 	cfg := mlx.NewMetalKernelConfig()
 	defer cfg.Free()
-	if err := cfg.AddOutputArg([]int{batch, l, hq, d}, mlx.Dtype(tensor.BFloat16)); err != nil {
+	if err := cfg.AddOutputArg([]int{batch, l, hq, d}, mlx.Float32); err != nil {
 		return nil, err
 	}
 	groups := (l + relAttnQueriesPerGroup - 1) / relAttnQueriesPerGroup * relAttnThreads
@@ -288,12 +297,12 @@ func (m *Model) fusedRelativeAttention(q, k, v, rel, sinks tensor.Array, leading
 	for _, ta := range []struct {
 		name  string
 		value int
-	}{{"D", d}, {"HQ", hq}, {"HKV", hkv}, {"R", r}, {"WINDOW", window}, {"BQ", relAttnQueriesPerGroup}, {"TG", relAttnThreads}} {
+	}{{"D", d}, {"HQ", hq}, {"HKV", hkv}, {"R", r}, {"WINDOW", window}, {"BQ", relAttnQueriesPerGroup}, {"TG", relAttnThreads}, {"BK", relAttnKeyTile}} {
 		if err := cfg.AddTemplateArgInt(ta.name, ta.value); err != nil {
 			return nil, err
 		}
 	}
-	if err := cfg.AddTemplateArgDtype("T", mlx.Dtype(tensor.BFloat16)); err != nil {
+	if err := cfg.AddTemplateArgDtype("T", mlx.Dtype(relAttnDtype)); err != nil {
 		return nil, err
 	}
 	outs, err := kern.Apply([]*mlx.Array{
