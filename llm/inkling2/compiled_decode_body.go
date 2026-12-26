@@ -160,7 +160,11 @@ func (m *Model) compiledBody(in []*mlx.Array, rows int, withConvIn bool) ([]*mlx
 			// the first block this pass appended are dropped.
 			freeArr(prevH)
 			freeArr(prevBlocks)
-			prevH = m.b.RetainArray(h)
+			prevBlocks = nil
+			// Every loop layer of the next pass reads this state normalized.
+			if prevH, err = m.o.unweightedRMSNorm(h, float32(cfg.RMSNormEPS), nil); err != nil {
+				return nil, fmt.Errorf("inkling2: compiled message norm: %w", err)
+			}
 			bs := blocks.Shape()
 			skip := min(preludeBlocks+1, bs[0])
 			prevBlocks, err = m.b.Slice(blocks, []int{skip, 0, 0, 0}, bs, []int{1, 1, 1, 1}, m.s)

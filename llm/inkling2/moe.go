@@ -250,9 +250,10 @@ func (m *Model) applyMessageGate(gate *messageGateWeights, x, messages tensor.Ar
 
 // messageInput builds the [B, L, 4, H] messages a loop layer reads from the
 // previous pass: one learned query per slot attends over that pass's block
-// snapshots plus its final hidden state.
-func (m *Model) messageInput(prevBlocks, prevH tensor.Array, loopIdx int) (tensor.Array, error) {
-	shape := prevH.Shape()
+// snapshots plus its final hidden state, which normH holds already
+// normalized (the snapshots are stored normalized).
+func (m *Model) messageInput(prevBlocks, normH tensor.Array, loopIdx int) (tensor.Array, error) {
+	shape := normH.Shape()
 	seqLen := shape[1]
 	hidden := shape[len(shape)-1]
 
@@ -268,13 +269,6 @@ func (m *Model) messageInput(prevBlocks, prevH tensor.Array, loopIdx int) (tenso
 		return nil, fmt.Errorf("message query reshape: %w", err)
 	}
 	defer q.Free()
-
-	// The bank's hidden state is normalized; the block snapshots already are.
-	normH, err := m.o.unweightedRMSNorm(prevH, float32(m.cfg.RMSNormEPS), nil)
-	if err != nil {
-		return nil, fmt.Errorf("message norm: %w", err)
-	}
-	defer normH.Free()
 
 	out, err := m.blockAttention(q, prevBlocks, normH)
 	if err != nil {

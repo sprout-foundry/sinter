@@ -273,7 +273,13 @@ func (m *Model) runDecoder(h, blocks, pos tensor.Array, seqLen, startPos int, ca
 		// are visible.
 		if pass < cfg.NumPasses-1 {
 			dropPrev()
-			prevH = m.b.RetainArray(h)
+			// Every loop layer of the next pass reads this state normalized.
+			normed, nerr := m.o.unweightedRMSNorm(h, float32(cfg.RMSNormEPS), nil)
+			if nerr != nil {
+				prevH, prevBlocks = preH, preBlocks
+				return nil, nil, fmt.Errorf("inkling2: message norm: %w", nerr)
+			}
+			prevH = normed
 			skip := preludeBlocks + 1
 			if skip > blocks.Shape()[0] {
 				skip = blocks.Shape()[0]
