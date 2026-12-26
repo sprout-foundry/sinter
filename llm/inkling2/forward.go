@@ -19,14 +19,20 @@ const (
 	gatheredPrefillChunk = 512
 )
 
-// prefill runs ids through the decoder in chunks of at most prefillChunk,
-// returning the last position's logits. Without a cache there is nothing to
-// carry between chunks, so the sequence runs whole.
-func (m *Model) prefill(ids tensor.Array, seqLen, startPos int, cache *llm.KVCache) ([]float32, error) {
-	prefillChunk := prefillChunk
+// PrefillChunkTokens is the span one forward pass runs, so the prompt
+// driver hands over chunks this long rather than its default.
+func (m *Model) PrefillChunkTokens() int {
 	if m.b.Name() != "metal" || !fusedPrefillAttention() {
-		prefillChunk = gatheredPrefillChunk
+		return gatheredPrefillChunk
 	}
+	return prefillChunk
+}
+
+// prefill runs ids through the decoder in chunks of at most
+// PrefillChunkTokens, returning the last position's logits. Without a cache
+// there is nothing to carry between chunks, so the sequence runs whole.
+func (m *Model) prefill(ids tensor.Array, seqLen, startPos int, cache *llm.KVCache) ([]float32, error) {
+	prefillChunk := m.PrefillChunkTokens()
 	if n, ok := llm.PrefillChunkOverride(); ok {
 		prefillChunk = n
 	}
