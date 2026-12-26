@@ -197,7 +197,16 @@ const messageDownSource = `
     threadgroup float red[3][TG / 32];
     float sx = 0.0f;
     float sm = 0.0f;
-    for (int d = tid; d < H; d += TG) {
+    if (V4) {
+        const device float4* x4 = (const device float4*)x;
+        const device float4* m4 = (const device float4*)msg;
+        for (int d4 = tid; d4 < H / 4; d4 += TG) {
+            float4 a = x4[d4];
+            float4 b = m4[d4];
+            sx += a.x * a.x + a.y * a.y + a.z * a.z + a.w * a.w;
+            sm += b.x * b.x + b.y * b.y + b.z * b.z + b.w * b.w;
+        }
+    } else for (int d = tid; d < H; d += TG) {
         float a = x[d];
         float b = msg[d];
         sx += a * a;
@@ -220,7 +229,22 @@ const messageDownSource = `
     float nm = metal::rsqrt(tm / H + eps[0]);
     const device W* wr = w + size_t(r) * 2 * H;
     float acc = 0.0f;
-    for (int d = tid; d < H; d += TG) {
+    if (V4) {
+        // Four bf16 weights per 64-bit load.
+        const device float4* x4 = (const device float4*)x;
+        const device float4* m4 = (const device float4*)msg;
+        const device uint2* wx = (const device uint2*)wr;
+        const device uint2* wm = (const device uint2*)(wr + H);
+        for (int d4 = tid; d4 < H / 4; d4 += TG) {
+            uint2 a = wx[d4];
+            uint2 b = wm[d4];
+            float4 fa = float4(as_type<float>(a.x << 16), as_type<float>(a.x & 0xffff0000u), as_type<float>(a.y << 16), as_type<float>(a.y & 0xffff0000u));
+            float4 fb = float4(as_type<float>(b.x << 16), as_type<float>(b.x & 0xffff0000u), as_type<float>(b.y << 16), as_type<float>(b.y & 0xffff0000u));
+            float4 xv = x4[d4] * nx;
+            float4 mv = m4[d4] * nm;
+            acc += fa.x * xv.x + fb.x * mv.x + fa.y * xv.y + fb.y * mv.y + fa.z * xv.z + fb.z * mv.z + fa.w * xv.w + fb.w * mv.w;
+        }
+    } else for (int d = tid; d < H; d += TG) {
         acc += float(wr[d]) * (x[d] * nx) + float(wr[H + d]) * (msg[d] * nm);
     }
     acc = simd_sum(acc);
@@ -788,6 +812,7 @@ func (m *Model) fusedMessageGate(g *messageGateWeights, x, msg tensor.Array, eps
 		cfg.AddTemplateArgInt("H", h),
 		cfg.AddTemplateArgInt("TG", tg),
 		cfg.AddTemplateArgDtype("W", mlx.Dtype(g.downRows.Dtype())),
+		cfg.AddTemplateArgBool("V4", h%4 == 0 && g.downRows.Dtype() == tensor.BFloat16),
 	} {
 		if err != nil {
 			return nil, err
