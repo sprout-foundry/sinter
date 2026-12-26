@@ -15,9 +15,9 @@ import (
 // MLX's one-pass decode attention runs one threadgroup per query head, 24
 // here, each streaming its head's whole K/V on one GPU core, and it reads
 // every K/V head once per query head of its group. The first kernel here
-// splits the keys into blocks: one threadgroup per (kv head, block), one
-// simdgroup per query head of the group, so a K/V row is read once for all
-// of them. A block's scores sit one per lane, so its K and V rows load in
+// splits the keys into blocks: per (kv head, block) one simdgroup per query
+// head of the group, so a K/V row is read once for all of them, with
+// attnBlocksPerGroup blocks to a threadgroup. A block's scores sit one per lane, so its K and V rows load in
 // batches rather than one dependent online-softmax step per key. Each live
 // key's bias is computed as relBiasSource does. The second kernel merges the
 // blocks' partial softmax sums the way MLX's two-pass attention does.
@@ -32,28 +32,14 @@ const attnPartialSource = `
     constexpr int CHUNK = (N + B - 1) / B;
     constexpr int S = (CHUNK + 31) / 32;
     constexpr int TK = TKV;
-    uint kvh = threadgroup_position_in_grid.x / B;
-    uint blk = threadgroup_position_in_grid.x % B;
-    uint g = simdgroup_index_in_threadgroup;
+    uint kvh = threadgroup_position_in_grid.x / (B / BPT);
+    uint blk = threadgroup_position_in_grid.x % (B / BPT) * BPT + simdgroup_index_in_threadgroup / G;
+    uint g = simdgroup_index_in_threadgroup % G;
     uint lane = thread_index_in_simdgroup;
     uint h = kvh * G + g;
     int n0 = blk * CHUNK;
     // Keys past N in the last block load row N - 1 and are dropped as dead.
     int last = N - 1 - n0;
-
-    float vr[DR];
-    float rs = 0.0f;
-    for (int d = 0; d < DR; d++) {
-        vr[d] = rel[h * DR + d] * float(rscale[h * DR + d]);
-        rs += vr[d] * vr[d];
-    }
-    float rr = min(thresh[0] / (metal::sqrt(rs) + 1e-6f), 1.0f) * tau[0];
-    float qv[PER];
-    for (int i = 0; i < PER; i++) {
-        qv[i] = qscale[0] * q[h * D + lane * PER + i];
-    }
-    const device float* kb = k + (size_t(kvh) * CAP + n0) * D + lane * PER;
-    const device float* vb = v + (size_t(kvh) * CAP + n0) * D + lane * PER;
 
     // Key n0 + 32 * s + lane is lane's slot s: its mask, bias and score.
     bool live[S];
@@ -78,6 +64,21 @@ const attnPartialSource = `
         }
         return;
     }
+
+    float vr[DR];
+    float rs = 0.0f;
+    for (int d = 0; d < DR; d++) {
+        vr[d] = rel[h * DR + d] * float(rscale[h * DR + d]);
+        rs += vr[d] * vr[d];
+    }
+    float rr = min(thresh[0] / (metal::sqrt(rs) + 1e-6f), 1.0f) * tau[0];
+    float qv[PER];
+    for (int i = 0; i < PER; i++) {
+        qv[i] = qscale[0] * q[h * D + lane * PER + i];
+    }
+    const device float* kb = k + (size_t(kvh) * CAP + n0) * D + lane * PER;
+    const device float* vb = v + (size_t(kvh) * CAP + n0) * D + lane * PER;
+
     float score[S];
     #pragma unroll
     for (int sl = 0; sl < S; sl++) {
@@ -265,7 +266,8 @@ func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relPro
 		return nil, err
 	}
 	g := hq / hkv
-	blocks := attnBlocks(n)
+	bpt := max(1, min(attnBlocksPerGroup, 1024/(32*g)))
+	blocks := (attnBlocks(n) + bpt - 1) / bpt * bpt
 	arr := func(a tensor.Array) *mlx.Array { return a.(*mlx.Array) }
 
 	cfg := mlx.NewMetalKernelConfig()
@@ -275,7 +277,8 @@ func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relPro
 		cfg.AddOutputArg([]int{hq, blocks}, mlx.Float32),
 		cfg.AddOutputArg([]int{hq, blocks}, mlx.Float32),
 		cfg.SetGrid(hkv*blocks*32*g, 1, 1),
-		cfg.SetThreadGroup(32*g, 1, 1),
+		cfg.SetThreadGroup(32*g*bpt, 1, 1),
+		cfg.AddTemplateArgInt("BPT", bpt),
 		cfg.AddTemplateArgInt("D", d),
 		cfg.AddTemplateArgInt("G", g),
 		cfg.AddTemplateArgInt("B", blocks),
@@ -335,11 +338,14 @@ func attnBlocks(n int) int {
 	return max(1, (n+attnKeysPerBlock-1)/attnKeysPerBlock)
 }
 
-// attnKeysPerBlock and attnTK are the first kernel's keys per threadgroup
-// and the keys whose K or V rows each lane loads at once.
+// attnKeysPerBlock and attnTK are the first kernel's keys per block and
+// the keys whose K or V rows each lane loads at once. attnBlocksPerGroup
+// blocks share a threadgroup: past the context most blocks are empty, and
+// launching each alone cost more than its exit.
 var (
-	attnKeysPerBlock = 32
-	attnTK           = 8
+	attnKeysPerBlock   = 32
+	attnTK             = 8
+	attnBlocksPerGroup = 4
 )
 
 // attnMaxKeys is where MLX's two-pass attention takes over. It reads every
