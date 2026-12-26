@@ -4,6 +4,7 @@ package inkling2
 
 import (
 	"fmt"
+	"math"
 	"sync"
 
 	"github.com/sprout-foundry/sinter/llm"
@@ -72,15 +73,19 @@ const qmvSource = `
             }
         }
 
-        const device float* xp = x + b * BLOCK + lane * VPT;
+        int x0 = b * BLOCK + lane * VPT;
+        float xv[VPT];
+        for (int i = 0; i < VPT; i++) {
+            xv[i] = QMV_X(x0 + i);
+        }
         float xt[VPT];
         float sum = 0;
         for (int i = 0; i < VPT; i += 4) {
-            sum += float(xp[i]) + float(xp[i + 1]) + float(xp[i + 2]) + float(xp[i + 3]);
-            xt[i] = xp[i];
-            xt[i + 1] = xp[i + 1] / 16.0f;
-            xt[i + 2] = xp[i + 2] / 256.0f;
-            xt[i + 3] = xp[i + 3] / 4096.0f;
+            sum += xv[i] + xv[i + 1] + xv[i + 2] + xv[i + 3];
+            xt[i] = xv[i];
+            xt[i + 1] = xv[i + 1] / 16.0f;
+            xt[i + 2] = xv[i + 2] / 256.0f;
+            xt[i + 3] = xv[i + 3] / 4096.0f;
         }
         #pragma unroll
         for (int r = 0; r < RPS; r++) {
@@ -100,10 +105,33 @@ const qmvSource = `
     for (int r = 0; r < RPS; r++) {
         float v = simd_sum(result[r]);
         if (lane == 0) {
-            y[row0 + r] = v;
+            QMV_STORE(row0 + r, v);
         }
     }
 `
+
+// The x load and the stores of qmvSource: the conv store is convStepSource
+// for one row, so it matches the separate conv kernel bit for bit.
+const (
+	qmvLoadPlain  = "#define QMV_X(j) (x[j])\n"
+	qmvStorePlain = "#define QMV_STORE(row, v) y[row] = v\n"
+	// The conv store: state [K-1, N], cw [N, K] dtype CW, resIn [N] dtype
+	// RT, denom [1]; y [N], nextState [K-1, N].
+	qmvStoreConv = `#define QMV_STORE(row, v) do { \
+        float cx_ = v; \
+        float ca_ = 0.0f; \
+        for (int j = 0; j < CK; j++) { \
+            float tap = j < CK - 1 ? state[j * N + (row)] : cx_; \
+            ca_ += float(cw[(row) * CK + j]) * tap; \
+        } \
+        float cr_ = RES ? float(resIn[row]) : 0.0f; \
+        y[row] = (ca_ + cx_) * denom[0] + cr_; \
+        for (int j = 0; j < CK - 1; j++) { \
+            nextState[j * N + (row)] = j == CK - 2 ? cx_ : state[(j + 1) * N + (row)]; \
+        } \
+    } while (0)
+`
+)
 
 var (
 	qmvKernelsMu sync.Mutex
@@ -129,16 +157,30 @@ func (m *Model) matvec4(l *llm.Linear, x tensor.Array, outShape []int) tensor.Ar
 
 // matvec4Raw is matvec4 over a packed weight w with its scales and biases.
 func (m *Model) matvec4Raw(w, sc, bi tensor.Array, groupSize, bits int, mode string, x tensor.Array, outShape []int) tensor.Array {
+	y, _ := m.matvec4Fused(w, sc, bi, groupSize, bits, mode, x, outShape, nil)
+	return y
+}
+
+// matvecFusion runs the output through convStepSource for one row: state
+// [1, K-1, N], convWeight [N, K, 1], convRes [1, 1, N] or nil; the shifted
+// state is returned too.
+type matvecFusion struct {
+	convState, convWeight, convRes tensor.Array
+}
+
+// matvec4Fused is matvec4Raw with f's conv on the output, returning nil
+// when anything does not fit.
+func (m *Model) matvec4Fused(w, sc, bi tensor.Array, groupSize, bits int, mode string, x tensor.Array, outShape []int, f *matvecFusion) (y, nextState tensor.Array) {
 	if w == nil || bits != 4 || groupSize != 64 || mode != "affine" || bi == nil || x.Dtype() != tensor.Float32 {
-		return nil
+		return nil, nil
 	}
 	ws := w.Shape()
 	if len(ws) != 2 {
-		return nil
+		return nil, nil
 	}
 	n, k := ws[0], ws[1]*8
 	if x.Size() != k || shapeProd(outShape) != n {
-		return nil
+		return nil, nil
 	}
 	vpt := 8
 	if k%512 == 0 {
@@ -146,23 +188,41 @@ func (m *Model) matvec4Raw(w, sc, bi tensor.Array, groupSize, bits int, mode str
 	}
 	rows := qmvRowsPerSimd * qmvSimds
 	if k%(32*vpt) != 0 || n%rows != 0 {
-		return nil
+		return nil, nil
 	}
 	if sc.Dtype() != bi.Dtype() || (sc.Dtype() != tensor.BFloat16 && sc.Dtype() != tensor.Float32 && sc.Dtype() != tensor.Float16) {
-		return nil
+		return nil, nil
+	}
+	conv := f != nil && f.convWeight != nil
+	ck := 0
+	if conv {
+		cs, ss := f.convWeight.Shape(), f.convState.Shape()
+		if len(cs) != 3 || cs[0] != n || cs[2] != 1 || f.convState.Dtype() != tensor.Float32 || len(ss) != 3 || ss[1] != cs[1]-1 || ss[2] != n ||
+			(f.convRes != nil && f.convRes.Size() != n) {
+			return nil, nil
+		}
+		ck = cs[1]
 	}
 	_, s, err := m.kernelBackend()
 	if err != nil {
-		return nil
+		return nil, nil
 	}
-	key := fmt.Sprintf("%d_%v_%d_%d", k, sc.Dtype(), qmvRowsPerSimd, qmvSimds)
+	key := fmt.Sprintf("%d_%v_%d_%d_%v", k, sc.Dtype(), qmvRowsPerSimd, qmvSimds, conv)
 	qmvKernelsMu.Lock()
 	kern, ok := qmvKernels[key]
 	if !ok {
-		kern, err = mlx.NewMetalKernel("inkling2_qmv_"+key, []string{"x", "w", "scales", "biases"}, []string{"y"}, qmvSource, true, false)
+		inputs, outputs := []string{"x", "w", "scales", "biases"}, []string{"y"}
+		src := qmvLoadPlain
+		if conv {
+			inputs, outputs = append(inputs, "state", "cw", "resIn", "denom"), append(outputs, "nextState")
+			src += qmvStoreConv
+		} else {
+			src += qmvStorePlain
+		}
+		kern, err = mlx.NewMetalKernel("inkling2_qmv_"+key, inputs, outputs, src+qmvSource, true, false)
 		if err != nil {
 			qmvKernelsMu.Unlock()
-			return nil
+			return nil, nil
 		}
 		qmvKernels[key] = kern
 	}
@@ -181,14 +241,39 @@ func (m *Model) matvec4Raw(w, sc, bi tensor.Array, groupSize, bits int, mode str
 		cfg.AddTemplateArgDtype("S", mlx.Dtype(sc.Dtype())),
 	} {
 		if err != nil {
-			return nil
+			return nil, nil
 		}
 	}
-	outs, err := kern.Apply([]*mlx.Array{x.(*mlx.Array), w.(*mlx.Array), sc.(*mlx.Array), bi.(*mlx.Array)}, cfg, s)
-	if err != nil {
-		return nil
+	in := []*mlx.Array{x.(*mlx.Array), w.(*mlx.Array), sc.(*mlx.Array), bi.(*mlx.Array)}
+	if conv {
+		res := f.convRes
+		if res == nil {
+			if res, err = m.zeroVec(n); err != nil {
+				return nil, nil
+			}
+		}
+		denom := float32(1.0 / math.Sqrt(float64(ck+1)))
+		for _, err := range []error{
+			cfg.AddOutputArg([]int{1, ck - 1, n}, mlx.Float32),
+			cfg.AddTemplateArgInt("CK", ck),
+			cfg.AddTemplateArgBool("RES", f.convRes != nil),
+			cfg.AddTemplateArgDtype("CW", mlx.Dtype(f.convWeight.Dtype())),
+			cfg.AddTemplateArgDtype("RT", mlx.Dtype(res.Dtype())),
+		} {
+			if err != nil {
+				return nil, nil
+			}
+		}
+		in = append(in, f.convState.(*mlx.Array), f.convWeight.(*mlx.Array), res.(*mlx.Array), m.o.scalar(denom).(*mlx.Array))
 	}
-	return outs[0]
+	outs, err := kern.Apply(in, cfg, s)
+	if err != nil {
+		return nil, nil
+	}
+	if conv {
+		return outs[0], outs[1]
+	}
+	return outs[0], nil
 }
 
 // project is l.Forward, through matvec4 for a single fp32 row.

@@ -427,6 +427,17 @@ func (m *Model) compiledAttention(st *compiledState, lw *layerWeights, qIn, kIn,
 	}
 	defer gated.Free()
 
+	// One row's output projection runs the attention conv on its output, as
+	// convStep computes it.
+	if st.rows == 1 && useMatvec4 && w[2] != nil && a.oProj.Bias() == nil {
+		qw := a.oProj.QW()
+		f := &matvecFusion{convState: w[2], convWeight: lw.postAttnConv, convRes: res}
+		if out, state := m.matvec4Fused(qw, a.oProj.QScales(), a.oProj.QBiases(), a.oProj.QGroupSize(), a.oProj.QBits(), a.oProj.QMode(),
+			gated, []int{1, 1, qw.Shape()[0]}, f); out != nil {
+			w[2] = state
+			return out, nil
+		}
+	}
 	out, err := m.project(a.oProj, gated)
 	if err != nil {
 		return nil, fmt.Errorf("o_proj: %w", err)
