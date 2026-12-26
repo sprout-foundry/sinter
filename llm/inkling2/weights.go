@@ -78,6 +78,9 @@ type attnWeights struct {
 	// cumulative output widths, in that order.
 	inProj  *llm.Linear
 	inSplit []int
+	// inProjQ is inProj's q, gate, r and sink rows alone, for a local layer
+	// whose k and v inputs differ from q's.
+	inProjQ *llm.Linear
 
 	kProj *llm.Linear // [hidden, kvHeads*headDim]
 	vProj *llm.Linear // [hidden, kvHeads*headDim]
@@ -565,7 +568,7 @@ func (lw *layerWeights) free() {
 }
 
 func (a *attnWeights) free() {
-	for _, l := range []*llm.Linear{a.inProj, a.kProj, a.vProj, a.oProj} {
+	for _, l := range []*llm.Linear{a.inProj, a.inProjQ, a.kProj, a.vProj, a.oProj} {
 		if l != nil {
 			l.Free()
 		}
@@ -681,6 +684,23 @@ func (w *weights) keepFloat32(b tensor.Backend, s tensor.Stream) error {
 	}
 	if w.lmHead != nil {
 		return w.lmHead.KeepFloat32(b, s)
+	}
+	return nil
+}
+
+// sliceQueryProjections builds inProjQ for the local layers, after
+// keepFloat32 so the views share the fp32 parameter copies.
+func (w *weights) sliceQueryProjections(b tensor.Backend, s tensor.Stream) error {
+	for _, lw := range w.layers {
+		a := lw.attn
+		if a == nil || len(a.inSplit) != 6 || !a.inProj.IsQuantized() {
+			continue
+		}
+		q, err := a.inProj.RowRange(b, s, 0, a.inSplit[3])
+		if err != nil {
+			return fmt.Errorf("layer %d query projections: %w", lw.index, err)
+		}
+		a.inProjQ = q
 	}
 	return nil
 }

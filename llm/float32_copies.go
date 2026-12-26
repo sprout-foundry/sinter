@@ -62,3 +62,65 @@ func Float32Copy(a tensor.Array, b tensor.Backend, s tensor.Stream) (tensor.Arra
 	}
 	return c, nil
 }
+
+// RowRange returns output rows [lo, hi) of a quantized projection as views
+// of its parameters, so a call that needs only some of a merged
+// projection's outputs reads only their weights.
+func (l *Linear) RowRange(b tensor.Backend, s tensor.Stream, lo, hi int) (*Linear, error) {
+	if l.qW == nil || l.w != nil || l.wT != nil {
+		return nil, fmt.Errorf("row range: needs a quantized projection")
+	}
+	rows := func(a tensor.Array) (tensor.Array, error) {
+		if a == nil {
+			return nil, nil
+		}
+		shape := a.Shape()
+		start := make([]int, len(shape))
+		stop := append([]int(nil), shape...)
+		strides := make([]int, len(shape))
+		for i := range strides {
+			strides[i] = 1
+		}
+		start[0], stop[0] = lo, hi
+		v, err := b.Slice(a, start, stop, strides, s)
+		if err != nil {
+			return nil, err
+		}
+		if err := v.Eval(); err != nil {
+			v.Free()
+			return nil, err
+		}
+		return v, nil
+	}
+	slice := func(src *Linear) (*Linear, error) {
+		out := &Linear{qGroupSize: src.qGroupSize, qBits: src.qBits, qMode: src.qMode}
+		for _, p := range []struct {
+			dst *tensor.Array
+			src tensor.Array
+		}{
+			{&out.qW, src.qW}, {&out.qScales, src.qScales}, {&out.qBiases, src.qBiases}, {&out.bias, src.bias},
+		} {
+			var err error
+			if *p.dst, err = rows(p.src); err != nil {
+				out.Free()
+				return nil, fmt.Errorf("row range: %w", err)
+			}
+		}
+		return out, nil
+	}
+	out, err := slice(l)
+	if err != nil {
+		return nil, err
+	}
+	if l.f32 != nil {
+		f, err := slice(l.f32)
+		if err != nil {
+			out.Free()
+			return nil, err
+		}
+		freeArr(f.qW)
+		f.qW = out.qW
+		out.f32 = f
+	}
+	return out, nil
+}

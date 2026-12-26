@@ -257,6 +257,10 @@ func (m *Model) InitWeights(path string, s tensor.Stream) error {
 		w.free()
 		return fmt.Errorf("inkling2: %w", err)
 	}
+	if err := w.sliceQueryProjections(m.b, s); err != nil {
+		w.free()
+		return fmt.Errorf("inkling2: %w", err)
+	}
 	if m.w != nil {
 		m.w.free()
 	}

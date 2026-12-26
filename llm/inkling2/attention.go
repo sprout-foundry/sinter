@@ -845,7 +845,15 @@ func (m *Model) projectInputs(lw *layerWeights, qIn, kIn, vIn tensor.Array) (*at
 	}
 	defer qNormed.Free()
 
-	merged, err := a.inProj.Forward(qNormed, m.b, m.s)
+	shared := len(a.inSplit) == 6 && qIn == kIn && kIn == vIn
+	// Only a one-row call drops the unused k and v rows: MLX picks its
+	// multi-row matmul kernels by output width, which would round prefill
+	// differently from the merged projection.
+	proj := a.inProj
+	if !shared && a.inProjQ != nil && qNormed.Shape()[1] == 1 {
+		proj = a.inProjQ
+	}
+	merged, err := proj.Forward(qNormed, m.b, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("input projections: %w", err)
 	}
@@ -855,7 +863,6 @@ func (m *Model) projectInputs(lw *layerWeights, qIn, kIn, vIn tensor.Array) (*at
 		return m.b.Slice(merged, []int{0, 0, lo}, []int{shape[0], shape[1], hi}, []int{1, 1, 1}, m.s)
 	}
 	outs := []*tensor.Array{&p.q, &p.gate, &p.rel, &p.sink, &p.k, &p.v}
-	shared := len(a.inSplit) == 6 && qIn == kIn && kIn == vIn
 	n := 4
 	if shared {
 		n = 6
