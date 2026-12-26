@@ -218,19 +218,23 @@ const sortedGemmSource = `
         for (int kk = 0; kk < BK / 8; ++kk) {
             simdgroup_half8x8 a[BM / 8];
             simdgroup_half8x8 b[4];
+            simdgroup_barrier(mem_flags::mem_none);
             #pragma unroll
             for (int i = 0; i < BM / 8; ++i) {
                 simdgroup_load(a[i], Xs + i * 8 * LDX + kk * 8, LDX);
             }
+            simdgroup_barrier(mem_flags::mem_none);
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 simdgroup_load(b[j], Ws + kk * 8 * LDW + int(sg) * 32 + j * 8, LDW);
             }
+            simdgroup_barrier(mem_flags::mem_none);
             #pragma unroll
             for (int i = 0; i < BM / 8; ++i) {
                 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
-                    simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
+                    const int js = (i % 2) ? 3 - j : j;
+                    simdgroup_multiply_accumulate(acc[i][js], a[i], b[js], acc[i][js]);
                 }
             }
         }
