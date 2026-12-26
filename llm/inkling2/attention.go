@@ -23,7 +23,7 @@ func (m *Model) attention(lw *layerWeights, qIn, kIn, vIn, pos tensor.Array, seq
 	o := m.o
 	a := lw.attn
 
-	in, err := m.projectInputs(lw, qIn, kIn, vIn)
+	in, err := m.projectInputs(lw, qIn, kIn, vIn, nil)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -827,20 +827,45 @@ func (p *attnInputs) free() {
 // projectInputs normalizes the q, k and v inputs and runs every projection
 // that reads them. On a local layer without loop messages all three inputs
 // are the same array under the same norm, so one norm and one merged matmul
-// produce everything; otherwise k and v are projected separately.
-func (m *Model) projectInputs(lw *layerWeights, qIn, kIn, vIn tensor.Array) (*attnInputs, error) {
+// produce everything; otherwise k and v are projected separately. qkv, when
+// given, is [1, 1, 3, H] with qIn, kIn and vIn as its rows, and one norm
+// covers all three when they share a norm weight.
+func (m *Model) projectInputs(lw *layerWeights, qIn, kIn, vIn, qkv tensor.Array) (*attnInputs, error) {
 	a := lw.attn
 	eps := float32(m.cfg.RMSNormEPS)
-	norm := func(x, w tensor.Array) (tensor.Array, error) {
+	normWeight := func(w tensor.Array) tensor.Array {
 		if w == nil {
-			w = lw.inputNorm
+			return lw.inputNorm
 		}
-		return m.o.rmsNorm(x, w, eps)
+		return w
+	}
+	norm := func(x, w tensor.Array) (tensor.Array, error) {
+		return m.o.rmsNorm(x, normWeight(w), eps)
 	}
 
 	p := &attnInputs{}
-	qNormed, err := norm(qIn, lw.qInputNorm)
-	if err != nil {
+	var qNormed tensor.Array
+	var err error
+	if w := normWeight(lw.qInputNorm); qkv != nil && normWeight(lw.kInputNorm) == w && normWeight(lw.vInputNorm) == w {
+		all, nerr := norm(qkv, w)
+		if nerr != nil {
+			return nil, fmt.Errorf("qkv norm: %w", nerr)
+		}
+		defer all.Free()
+		h := qkv.Shape()[3]
+		for i, dst := range []*tensor.Array{&qNormed, &p.kNormed, &p.vNormed} {
+			row, serr := m.b.Slice(all, []int{0, 0, i, 0}, []int{1, 1, i + 1, h}, []int{1, 1, 1, 1}, m.s)
+			if serr == nil {
+				*dst, serr = m.b.Reshape(row, []int{1, 1, h}, m.s)
+				row.Free()
+			}
+			if serr != nil {
+				freeArr(qNormed)
+				p.free()
+				return nil, fmt.Errorf("qkv norm rows: %w", serr)
+			}
+		}
+	} else if qNormed, err = norm(qIn, lw.qInputNorm); err != nil {
 		return nil, fmt.Errorf("q norm: %w", err)
 	}
 	defer qNormed.Free()
@@ -900,13 +925,15 @@ func (m *Model) projectInputs(lw *layerWeights, qIn, kIn, vIn tensor.Array) (*at
 		return p, nil
 	}
 
-	if p.kNormed, err = norm(kIn, lw.kInputNorm); err != nil {
-		p.free()
-		return nil, fmt.Errorf("k norm: %w", err)
-	}
-	if p.vNormed, err = norm(vIn, lw.vInputNorm); err != nil {
-		p.free()
-		return nil, fmt.Errorf("v norm: %w", err)
+	if p.kNormed == nil {
+		if p.kNormed, err = norm(kIn, lw.kInputNorm); err != nil {
+			p.free()
+			return nil, fmt.Errorf("k norm: %w", err)
+		}
+		if p.vNormed, err = norm(vIn, lw.vInputNorm); err != nil {
+			p.free()
+			return nil, fmt.Errorf("v norm: %w", err)
+		}
 	}
 	if p.k, err = a.kProj.Forward(p.kNormed, m.b, m.s); err != nil {
 		p.free()

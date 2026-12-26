@@ -89,7 +89,23 @@ func (m *Model) compiledRunLayer(st *compiledState, lw *layerWeights, h, blocks,
 
 	qIn, kIn, vIn := qSrc, kSrc, vSrc
 	var qOwned, kOwned, vOwned tensor.Array
-	if messages != nil {
+	var qkv tensor.Array
+	if messages != nil && st.rows == 1 {
+		qkv, err = m.messageGatesQKV(lw, [3]tensor.Array{qSrc, kSrc, vSrc}, messages)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer freeArr(qkv)
+		if qkv != nil {
+			qOwned, kOwned, vOwned = qkvRow(m, qkv, 0), qkvRow(m, qkv, 1), qkvRow(m, qkv, 2)
+			defer freeArrs([]tensor.Array{qOwned, kOwned, vOwned})
+			if qOwned == nil || kOwned == nil || vOwned == nil {
+				return nil, nil, fmt.Errorf("qkv message gate rows")
+			}
+			qIn, kIn, vIn = qOwned, kOwned, vOwned
+		}
+	}
+	if messages != nil && qkv == nil {
 		if qIn, err = m.applyMessageGate(lw.qMessageGate, qSrc, messages, 0); err != nil {
 			return nil, nil, fmt.Errorf("q message gate: %w", err)
 		}
@@ -111,7 +127,7 @@ func (m *Model) compiledRunLayer(st *compiledState, lw *layerWeights, h, blocks,
 	if boundary {
 		attnRes = nil
 	}
-	attnOut, err := m.compiledAttention(st, lw, qIn, kIn, vIn, attnRes, slot)
+	attnOut, err := m.compiledAttention(st, lw, qIn, kIn, vIn, qkv, attnRes, slot)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -232,12 +248,12 @@ func (m *Model) postMLPConv(mlpOut tensor.Array, lw *layerWeights, window, resid
 // the new row is scattered in with Where(arange(cap) == pos), attention runs
 // over the padded buffer under an additive mask, and the whole buffer is
 // returned as the updated state.
-func (m *Model) compiledAttention(st *compiledState, lw *layerWeights, qIn, kIn, vIn, res tensor.Array, slot int) (tensor.Array, error) {
+func (m *Model) compiledAttention(st *compiledState, lw *layerWeights, qIn, kIn, vIn, qkv, res tensor.Array, slot int) (tensor.Array, error) {
 	cfg := m.cfg
 	o := m.o
 	a := lw.attn
 
-	in, err := m.projectInputs(lw, qIn, kIn, vIn)
+	in, err := m.projectInputs(lw, qIn, kIn, vIn, qkv)
 	if err != nil {
 		return nil, err
 	}
@@ -739,3 +755,39 @@ var scratchAttnHook func(q, kBuf, vBuf, mask, ctx, gate tensor.Array)
 // scratchBarrier, when set, is told when a layer segment is complete with
 // its outputs, so a test can evaluate them and time the segment (tests).
 var scratchBarrier func(name string, arrs ...tensor.Array)
+
+// messageGatesQKV runs a one-token layer's q, k and v message gates as one
+// pair of kernels and returns the gated inputs stacked [1, 1, 3, H], or nil
+// when the gates do not fit the fused kernels.
+func (m *Model) messageGatesQKV(lw *layerWeights, xs [3]tensor.Array, messages tensor.Array) (tensor.Array, error) {
+	ms := messages.Shape()
+	if len(ms) != 4 || ms[0] != 1 || ms[1] != 1 || ms[2] < 3 {
+		return nil, nil
+	}
+	slots, err := m.b.Slice(messages, []int{0, 0, 0, 0}, []int{1, 1, 3, ms[3]}, []int{1, 1, 1, 1}, m.s)
+	if err != nil {
+		return nil, err
+	}
+	defer slots.Free()
+	gates := [3]*messageGateWeights{lw.qMessageGate, lw.kMessageGate, lw.vMessageGate}
+	out, err := m.fusedMessageGates3(gates, xs, slots, float32(m.cfg.RMSNormEPS))
+	if err != nil {
+		return nil, nil
+	}
+	return out, nil
+}
+
+// qkvRow is row i of a [1, 1, 3, H] stack as [1, 1, H], or nil on error.
+func qkvRow(m *Model, qkv tensor.Array, i int) tensor.Array {
+	h := qkv.Shape()[3]
+	row, err := m.b.Slice(qkv, []int{0, 0, i, 0}, []int{1, 1, i + 1, h}, []int{1, 1, 1, 1}, m.s)
+	if err != nil {
+		return nil
+	}
+	defer row.Free()
+	out, err := m.b.Reshape(row, []int{1, 1, h}, m.s)
+	if err != nil {
+		return nil
+	}
+	return out
+}
