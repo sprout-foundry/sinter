@@ -662,18 +662,6 @@ func (m *Model) moeSorted(mw *moeWeights, flat, idx, normed tensor.Array, shape 
 		return nil, fmt.Errorf("moe gather tokens: %w", err)
 	}
 	defer rows.Free()
-	x3, err := b.Reshape(rows, []int{n, 1, hidden}, s)
-	if err != nil {
-		return nil, err
-	}
-	defer x3.Free()
-
-	down, err := m.expertMLP(mw, x3, experts, true)
-	if err != nil {
-		return nil, err
-	}
-	defer down.Free()
-
 	// Weight each pair by its router score, then put the pairs back in
 	// token order and sum each token's k experts.
 	weights, err := b.Reshape(normed, []int{n}, s)
@@ -686,19 +674,9 @@ func (m *Model) moeSorted(mw *moeWeights, flat, idx, normed tensor.Array, shape 
 		return nil, fmt.Errorf("moe sorted weights: %w", err)
 	}
 	defer weights.Free()
-	w2, err := b.Reshape(weights, []int{n, 1}, s)
+	weighted, err := m.sortedExpertMLP(mw, rows, experts, weights, n, hidden)
 	if err != nil {
 		return nil, err
-	}
-	defer w2.Free()
-	down2, err := b.Reshape(down, []int{n, hidden}, s)
-	if err != nil {
-		return nil, err
-	}
-	defer down2.Free()
-	weighted, err := b.Multiply(down2, w2, s)
-	if err != nil {
-		return nil, fmt.Errorf("moe weight apply: %w", err)
 	}
 	defer weighted.Free()
 
@@ -723,6 +701,55 @@ func (m *Model) moeSorted(mw *moeWeights, flat, idx, normed tensor.Array, shape 
 	}
 	defer summed.Free()
 	return b.Reshape(summed, []int{shape[0], seqLen, hidden}, s)
+}
+
+// sortedExpertMLP runs the experts over rows [n, hidden] sorted by expert
+// and scales each output row by its router weight, giving [n, hidden].
+func (m *Model) sortedExpertMLP(mw *moeWeights, rows, experts, weights tensor.Array, n, hidden int) (tensor.Array, error) {
+	b, s := m.b, m.s
+	if m.b.Name() == "metal" && sortedGemmFits(mw.gateUp) && sortedGemmFits(mw.down) {
+		tiles, maxTiles, err := m.sortedExpertTiles(experts, m.cfg.NRoutedExperts)
+		if err != nil {
+			return nil, err
+		}
+		defer tiles.Free()
+		act, err := m.sortedExpertMatMul(rows, n, mw.gateUp, tiles, maxTiles, sortedGemmSwiglu, nil)
+		if err != nil {
+			return nil, fmt.Errorf("moe gate_up: %w", err)
+		}
+		defer act.Free()
+		out, err := m.sortedExpertMatMul(act, n, mw.down, tiles, maxTiles, sortedGemmWeighted, weights)
+		if err != nil {
+			return nil, fmt.Errorf("moe down: %w", err)
+		}
+		return out, nil
+	}
+
+	x3, err := b.Reshape(rows, []int{n, 1, hidden}, s)
+	if err != nil {
+		return nil, err
+	}
+	defer x3.Free()
+	down, err := m.expertMLP(mw, x3, experts, true)
+	if err != nil {
+		return nil, err
+	}
+	defer down.Free()
+	w2, err := b.Reshape(weights, []int{n, 1}, s)
+	if err != nil {
+		return nil, err
+	}
+	defer w2.Free()
+	down2, err := b.Reshape(down, []int{n, hidden}, s)
+	if err != nil {
+		return nil, err
+	}
+	defer down2.Free()
+	weighted, err := b.Multiply(down2, w2, s)
+	if err != nil {
+		return nil, fmt.Errorf("moe weight apply: %w", err)
+	}
+	return weighted, nil
 }
 
 // sortedExpertDtype is the activation dtype of the sorted expert matmuls.

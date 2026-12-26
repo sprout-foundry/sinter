@@ -130,3 +130,18 @@ func (m *Model) messageGateForward(g *messageGateWeights, cat, x, msg tensor.Arr
 func (m *Model) fusedRelativeAttention(q, k, v, rel, sinks tensor.Array, leading, window int) (tensor.Array, error) {
 	return nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
 }
+
+const (
+	sortedGemmSwiglu = iota + 1
+	sortedGemmWeighted
+)
+
+func sortedGemmFits(e *expertWeight) bool { return false }
+
+func (m *Model) sortedExpertTiles(experts tensor.Array, numExperts int) (tensor.Array, int, error) {
+	return nil, 0, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}
+
+func (m *Model) sortedExpertMatMul(x tensor.Array, p int, e *expertWeight, tiles tensor.Array, maxTiles, epi int, rowWeight tensor.Array) (tensor.Array, error) {
+	return nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}
