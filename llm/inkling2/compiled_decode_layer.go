@@ -375,35 +375,24 @@ func (m *Model) compiledAttention(st *compiledState, lw *layerWeights, qIn, kIn,
 	st.kBufs[slot] = kBuf
 	st.vBufs[slot] = vBuf
 
-	// Attention over the padded buffer under the causal + window mask. The
-	// bias is returned with the band mask already added.
-	mask, err := m.relativeBiasTensorPos(st, a, lw, in.rel)
-	if err != nil {
-		kBuf.Free()
-		vBuf.Free()
-		return nil, fmt.Errorf("relative bias: %w", err)
-	}
-	defer mask.Free()
-
 	var ctx tensor.Array
-	if st.rows == 1 {
-		// [1, 1, H] sinks and [1, H, 1, 1] are the same memory.
-		sinks, err := m.reshapeSinks(in.sink, a.numHeads, 1)
-		if err != nil {
+	if st.rows == 1 && decodeAttnKernel {
+		band, idx, inRange, tau := st.fullBand, st.distIdx, st.distMask, st.tau
+		if lw.isLocal {
+			band, idx, inRange, tau = st.ringBand, st.ringDistIdx, st.ringOnes, o.scalar(1)
+		}
+		if tau != nil {
+			ctx, _ = m.decodeAttention(q, kBuf, vBuf, in.sink, in.rel, a.relScale, tau, a.relProj, idx, inRange, band, float32(cfg.RelL2ClipThreshold))
+		}
+	}
+	if ctx == nil {
+		if ctx, err = m.attendWithBias(st, a, lw, in, q, kBuf, vBuf); err != nil {
+			kBuf.Free()
+			vBuf.Free()
 			return nil, err
 		}
-		defer sinks.Free()
-		ctx, err = m.attend(q, kBuf, vBuf, mask, sinks)
-	} else {
-		ctx, err = m.attendRows(q, kBuf, vBuf, mask, in.sink, a.numHeads)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("attend: %w", err)
 	}
 	defer ctx.Free()
-	if scratchAttnHook != nil {
-		scratchAttnHook(q, kBuf, vBuf, mask, ctx, in.gate)
-	}
 	if scratchBarrier != nil {
 		scratchBarrier("attn", ctx)
 	}
@@ -798,4 +787,36 @@ func qkvRow(m *Model, qkv tensor.Array, i int) tensor.Array {
 		return nil
 	}
 	return out
+}
+
+// attendWithBias is the attention of compiledAttention through the
+// relative-bias mask and the backend's SDPA.
+func (m *Model) attendWithBias(st *compiledState, a *attnWeights, lw *layerWeights, in *attnInputs, q, kBuf, vBuf tensor.Array) (tensor.Array, error) {
+	// Attention over the padded buffer under the causal + window mask. The
+	// bias is returned with the band mask already added.
+	mask, err := m.relativeBiasTensorPos(st, a, lw, in.rel)
+	if err != nil {
+		return nil, fmt.Errorf("relative bias: %w", err)
+	}
+	defer mask.Free()
+
+	var ctx tensor.Array
+	if st.rows == 1 {
+		// [1, 1, H] sinks and [1, H, 1, 1] are the same memory.
+		sinks, err := m.reshapeSinks(in.sink, a.numHeads, 1)
+		if err != nil {
+			return nil, err
+		}
+		defer sinks.Free()
+		ctx, err = m.attend(q, kBuf, vBuf, mask, sinks)
+	} else {
+		ctx, err = m.attendRows(q, kBuf, vBuf, mask, in.sink, a.numHeads)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("attend: %w", err)
+	}
+	if scratchAttnHook != nil {
+		scratchAttnHook(q, kBuf, vBuf, mask, ctx, in.gate)
+	}
+	return ctx, nil
 }
