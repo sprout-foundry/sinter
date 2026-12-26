@@ -262,35 +262,18 @@ func (m *Model) compiledAttention(st *compiledState, lw *layerWeights, qIn, kIn,
 		return nil, fmt.Errorf("v rows: %w", err)
 	}
 	defer vRows.Free()
-	hmShape := []int{1, a.numKVHeads, st.rows, a.headDim}
-	kFlat, err := o.l2Clip(kRows, float32(cfg.QKL2ClipThreshold), hmShape)
-	if err != nil {
-		return nil, fmt.Errorf("k l2 clip: %w", err)
-	}
-	defer kFlat.Free()
-	if scratchKVHook != nil {
-		scratchKVHook(k, kRows, kFlat, v, in.kNormed)
-	}
-	if scratchBarrier != nil {
-		scratchBarrier("conv", kFlat, v)
-	}
-	vFlat, err := o.unweightedRMSNorm(vRows, float32(cfg.RMSNormEPS), hmShape)
-	if err != nil {
-		return nil, fmt.Errorf("v norm: %w", err)
-	}
-	defer vFlat.Free()
-	k, v = kFlat, vFlat
-
 	// A single-row decode step writes in place, and the buffers are the
 	// step's own inputs, retained so the state handed back owns them like a
-	// scattered copy.
+	// scattered copy. Without test hooks the same kernel also clips K and
+	// normalizes V on the way in.
 	var kBuf, vBuf tensor.Array
-	if st.rows == 1 && kvWriteInPlace {
+	if st.rows == 1 && kvWriteInPlace && scratchKVHook == nil && scratchBarrier == nil {
 		at := st.writeAt
 		if lw.isLocal {
 			at = st.ringWriteAt
 		}
-		qAfter, err := m.writeKVRowInPlace(st.kBufs[slot], st.vBufs[slot], k, v, at, q)
+		norm := &kvNorm{thresh: float32(cfg.QKL2ClipThreshold), eps: float32(cfg.RMSNormEPS)}
+		qAfter, err := m.writeKVRowInPlace(st.kBufs[slot], st.vBufs[slot], kRows, vRows, at, q, norm)
 		if err != nil {
 			return nil, fmt.Errorf("kv write: %w", err)
 		}
@@ -298,8 +281,42 @@ func (m *Model) compiledAttention(st *compiledState, lw *layerWeights, qIn, kIn,
 		q = qAfter
 		kBuf = mlx.RetainArray(st.kBufs[slot].(*mlx.Array))
 		vBuf = mlx.RetainArray(st.vBufs[slot].(*mlx.Array))
-	} else if kBuf, vBuf, err = m.scatterKV(st, lw, slot, k, v); err != nil {
-		return nil, err
+	} else {
+		hmShape := []int{1, a.numKVHeads, st.rows, a.headDim}
+		kFlat, err := o.l2Clip(kRows, float32(cfg.QKL2ClipThreshold), hmShape)
+		if err != nil {
+			return nil, fmt.Errorf("k l2 clip: %w", err)
+		}
+		defer kFlat.Free()
+		if scratchKVHook != nil {
+			scratchKVHook(k, kRows, kFlat, v, in.kNormed)
+		}
+		if scratchBarrier != nil {
+			scratchBarrier("conv", kFlat, v)
+		}
+		vFlat, err := o.unweightedRMSNorm(vRows, float32(cfg.RMSNormEPS), hmShape)
+		if err != nil {
+			return nil, fmt.Errorf("v norm: %w", err)
+		}
+		defer vFlat.Free()
+		k, v = kFlat, vFlat
+
+		if st.rows == 1 && kvWriteInPlace {
+			at := st.writeAt
+			if lw.isLocal {
+				at = st.ringWriteAt
+			}
+			qAfter, err := m.writeKVRowInPlace(st.kBufs[slot], st.vBufs[slot], k, v, at, q, nil)
+			if err != nil {
+				return nil, fmt.Errorf("kv write: %w", err)
+			}
+			defer qAfter.Free()
+			q = qAfter
+			kBuf = mlx.RetainArray(st.kBufs[slot].(*mlx.Array))
+			vBuf = mlx.RetainArray(st.vBufs[slot].(*mlx.Array))
+		} else if kBuf, vBuf, err = m.scatterKV(st, lw, slot, k, v); err != nil {
+			return nil, err
+		}
 	}
 	st.kBufs[slot] = kBuf
 	st.vBufs[slot] = vBuf

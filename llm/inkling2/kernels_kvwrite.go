@@ -30,7 +30,35 @@ var kvWriteInPlace = true
 
 const kvWriteSource = `
     uint t = thread_position_in_grid.x;
-    if (t < N) {
+    if (NORM) {
+        // One simdgroup per head row: k rows first, then v. K is L2-clipped
+        // as l2ClipSource does, V RMS-normalized as rmsNormRowSource does.
+        constexpr int PER = (D + 31) / 32;
+        if (t < 2 * KH * 32) {
+            uint row = t / 32;
+            uint lane = t % 32;
+            bool isV = row >= KH;
+            uint h = isV ? row - KH : row;
+            const device float* src = (isV ? vrow : krow) + h * D;
+            float v[PER];
+            float ss = 0.0f;
+            for (int i = 0; i < PER; i++) {
+                int d = lane + 32 * i;
+                v[i] = d < D ? float(src[d]) : 0.0f;
+                ss += v[i] * v[i];
+            }
+            float tot = simd_sum(ss);
+            float f = isV ? metal::rsqrt(tot / D + eps[0]) : min(thresh[0] / (metal::sqrt(tot) + 1e-6f), 1.0f);
+            device T* buf = isV ? (device T*)vbuf : (device T*)kbuf;
+            uint base = (h * CAP + uint(at[0])) * D;
+            for (int i = 0; i < PER; i++) {
+                int d = lane + 32 * i;
+                if (d < D) {
+                    buf[base + d] = T(float(v[i] * f));
+                }
+            }
+        }
+    } else if (t < N) {
         uint d = t % D;
         uint h = t / D;
         uint dst = (h * CAP + uint(at[0])) * D + d;
@@ -42,27 +70,43 @@ const kvWriteSource = `
     }
 `
 
-// writeKVRowInPlace stores one [1, heads, 1, D] k and v row at position at
-// of kBuf and vBuf ([1, heads, capacity, D]) and returns a copy of q that
-// orders the buffers' readers after the write.
-func (m *Model) writeKVRowInPlace(kBuf, vBuf, k, v, at, q tensor.Array) (tensor.Array, error) {
+// kvNorm selects writeKVRowInPlace's normalizing form: k L2-clipped to
+// thresh and v RMS-normalized with eps before the write.
+type kvNorm struct {
+	thresh, eps float32
+}
+
+// writeKVRowInPlace stores one heads-major k and v row of heads*D values at
+// position at of kBuf and vBuf ([1, heads, capacity, D]) and returns q's copy that
+// orders the buffers' readers after the write. With norm, k and v are the
+// raw fp32 rows and are clipped and normalized on the way in.
+func (m *Model) writeKVRowInPlace(kBuf, vBuf, k, v, at, q tensor.Array, norm *kvNorm) (tensor.Array, error) {
 	bs := kBuf.Shape()
-	if len(bs) != 4 || k.Shape()[2] != 1 || vBuf.Dtype() != kBuf.Dtype() {
+	if len(bs) != 4 || k.Size() != bs[1]*bs[3] || v.Size() != k.Size() || vBuf.Dtype() != kBuf.Dtype() {
 		return nil, fmt.Errorf("inkling2: in-place kv write needs one row into matching buffers")
 	}
 	_, s, err := m.kernelBackend()
 	if err != nil {
 		return nil, err
 	}
+	if norm != nil && (k.Dtype() != tensor.Float32 || v.Dtype() != tensor.Float32) {
+		return nil, fmt.Errorf("inkling2: normalizing kv write needs fp32 rows")
+	}
 	kern, err := m.rowKernel(&kvWriteKernel, "inkling2_kv_write",
-		[]string{"kbuf", "vbuf", "krow", "vrow", "at", "q"}, []string{"q_out"}, kvWriteSource)
+		[]string{"kbuf", "vbuf", "krow", "vrow", "at", "q", "thresh", "eps"}, []string{"q_out"}, kvWriteSource)
 	if err != nil {
 		return nil, err
 	}
 	cfg := mlx.NewMetalKernelConfig()
 	defer cfg.Free()
 	n, qn := k.Size(), q.Size()
+	kh := bs[1]
 	threads := max(n, qn)
+	if norm != nil {
+		threads = max(2*kh*32, qn)
+	} else {
+		norm = &kvNorm{}
+	}
 	tg := min(threads, 256)
 	for threads%tg != 0 {
 		tg /= 2
@@ -76,12 +120,15 @@ func (m *Model) writeKVRowInPlace(kBuf, vBuf, k, v, at, q tensor.Array) (tensor.
 		cfg.AddTemplateArgInt("CAP", bs[2]),
 		cfg.AddTemplateArgInt("N", n),
 		cfg.AddTemplateArgInt("QN", qn),
+		cfg.AddTemplateArgInt("KH", kh),
+		cfg.AddTemplateArgBool("NORM", norm.thresh != 0),
 	} {
 		if err != nil {
 			return nil, err
 		}
 	}
-	outs, err := kern.Apply([]*mlx.Array{kBuf.(*mlx.Array), vBuf.(*mlx.Array), k.(*mlx.Array), v.(*mlx.Array), at.(*mlx.Array), q.(*mlx.Array)}, cfg, s)
+	outs, err := kern.Apply([]*mlx.Array{kBuf.(*mlx.Array), vBuf.(*mlx.Array), k.(*mlx.Array), v.(*mlx.Array), at.(*mlx.Array), q.(*mlx.Array),
+		m.o.scalar(norm.thresh).(*mlx.Array), m.o.scalar(norm.eps).(*mlx.Array)}, cfg, s)
 	if err != nil {
 		return nil, err
 	}
