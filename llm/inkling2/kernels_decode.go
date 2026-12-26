@@ -238,11 +238,12 @@ func (m *Model) convStepRows(x, weight, state, res tensor.Array, kernel int, dt 
 	if len(stShape) != 3 || stShape[0] != 1 || stShape[1] != kernel-1 || stShape[2] != c {
 		return nil, nil, fmt.Errorf("inkling2: conv step state %v does not fit kernel %d x %d", stShape, kernel, c)
 	}
-	if res == nil {
-		if res, err = m.b.Zeros([]int{1, rows, c}, tensor.Float32, m.s); err != nil {
+	hasRes := res != nil
+	if !hasRes {
+		// RES=false never reads resIn; the cached vector only fills the slot.
+		if res, err = m.zeroVec(c); err != nil {
 			return nil, nil, err
 		}
-		owned = append(owned, res)
 	} else if rs := res.Shape(); len(rs) != 3 || rs[1] != rows || rs[2] != c {
 		return nil, nil, fmt.Errorf("inkling2: conv step residual %v does not fit %d rows x %d", rs, rows, c)
 	}
@@ -283,7 +284,7 @@ func (m *Model) convStepRows(x, weight, state, res tensor.Array, kernel int, dt 
 			return nil, nil, err
 		}
 	}
-	if err := cfg.AddTemplateArgBool("RES", res != nil); err != nil {
+	if err := cfg.AddTemplateArgBool("RES", hasRes); err != nil {
 		return nil, nil, err
 	}
 	if err := cfg.AddTemplateArgBool("HM", hm); err != nil {
