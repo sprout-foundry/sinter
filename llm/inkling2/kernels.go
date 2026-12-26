@@ -565,13 +565,13 @@ const rmsNormRowSource = `
 // columns: the checkpoint stores gate at even columns and up at odd, so one
 // thread reads one (gate, up) pair and writes one activation.
 //
-// gu [..., 2*inter] fp32 (gather_qmm output), gateCap [1], upCap [1];
-// act [..., inter] fp32.
+// gu [..., 2*inter] (gather_qmm output), gateCap [1], upCap [1];
+// act [..., inter].
 const swigluSource = `
     size_t i = thread_position_in_grid.x;
     size_t inter = gu_shape[gu_ndim - 1] / 2;
     size_t row = i / inter;
-    const device float* g = gu + row * (2 * inter) + 2 * (i - row * inter);
+    auto g = gu + row * (2 * inter) + 2 * (i - row * inter);
     float gate = g[0];
     float up = g[1];
     float gc = metal::tanh(gate / gateCap[0]) * gateCap[0];
@@ -784,10 +784,16 @@ func (m *Model) fusedRMSRows(x tensor.Array, eps float32, dt tensor.Dtype, outSh
 
 // fusedSwiglu is softcappedSwiGLU on the interleaved gather_qmm output as
 // one kernel: the even/odd split, both softcaps and the sigmoid-gate in a
-// single pass, with no strided intermediate. gu is [..., 2*inter].
+// single pass, with no strided intermediate. gu is [..., 2*inter], fp32 or
+// fp16; an fp16 gu gives an fp16 activation.
 func (m *Model) fusedSwiglu(gu tensor.Array, gateCap, upCap float32) (tensor.Array, error) {
-	if gu.Dtype() != tensor.Float32 {
-		return nil, fmt.Errorf("inkling2: swiglu kernel needs an fp32 gate_up output")
+	actDtype := swigluActDtype
+	switch gu.Dtype() {
+	case tensor.Float32:
+	case tensor.Float16:
+		actDtype = tensor.Float16
+	default:
+		return nil, fmt.Errorf("inkling2: swiglu kernel needs an fp32 or fp16 gate_up output")
 	}
 	shape := gu.Shape()
 	if shape[len(shape)-1]%2 != 0 {
@@ -807,7 +813,7 @@ func (m *Model) fusedSwiglu(gu tensor.Array, gateCap, upCap float32) (tensor.Arr
 	n := gu.Size() / 2
 	cfg := mlx.NewMetalKernelConfig()
 	defer cfg.Free()
-	if err := cfg.AddOutputArg(outShape, swigluActDtype); err != nil {
+	if err := cfg.AddOutputArg(outShape, actDtype); err != nil {
 		return nil, err
 	}
 	if err := cfg.SetGrid(n, 1, 1); err != nil {

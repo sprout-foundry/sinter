@@ -650,7 +650,14 @@ func (m *Model) moeSorted(mw *moeWeights, flat, idx, normed tensor.Array, shape 
 		return nil, err
 	}
 	defer tok.Free()
-	rows, err := m.takeRows(flat, tok, n, hidden)
+	src := flat
+	if flat.Dtype() != sortedExpertDtype {
+		if src, err = b.AsType(flat, sortedExpertDtype, s); err != nil {
+			return nil, err
+		}
+		defer src.Free()
+	}
+	rows, err := m.takeRows(src, tok, n, hidden)
 	if err != nil {
 		return nil, fmt.Errorf("moe gather tokens: %w", err)
 	}
@@ -717,6 +724,12 @@ func (m *Model) moeSorted(mw *moeWeights, flat, idx, normed tensor.Array, shape 
 	defer summed.Free()
 	return b.Reshape(summed, []int{shape[0], seqLen, hidden}, s)
 }
+
+// sortedExpertDtype is the activation dtype of the sorted expert matmuls.
+// gather_qmm runs fp16 about 13% faster than fp32 and accumulates in fp32;
+// the expert inputs are RMS-normalized and their outputs are small, well
+// inside fp16's range.
+var sortedExpertDtype = tensor.Float16
 
 // argsort returns the indices that sort a 1-D array ascending.
 func argsort(a tensor.Array, s tensor.Stream) (tensor.Array, error) {
