@@ -69,7 +69,7 @@ const attnPartialSource = `
             int col = idx[nj];
             float acc = 0.0f;
             for (int d = 0; d < DR; d++) {
-                acc += (vr[d] * rr) * float(proj[d * R + col]);
+                acc += (vr[d] * rr) * float(PROJT ? proj[col * DR + d] : proj[d * R + col]);
             }
             bias = acc * inRange[nj] + band[nj];
         }
@@ -184,7 +184,7 @@ var (
 // vBuf [1, HKV, CAP, D] float32, sinks HQ values, rel, relScale, tau,
 // relProj, idx, inRange and band as relBias takes them. Returns
 // [1, HQ, 1, D] float32.
-func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relProj, idx, inRange, band tensor.Array, threshold float32) (tensor.Array, error) {
+func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relProj, relProjRows, idx, inRange, band tensor.Array, threshold float32) (tensor.Array, error) {
 	qs, ks, ss, ps := q.Shape(), kBuf.Shape(), relScale.Shape(), relProj.Shape()
 	if len(qs) != 4 || len(ks) != 4 || qs[2] != 1 || ks[3] != qs[3] || vBuf.Size() != kBuf.Size() || len(ss) != 2 || len(ps) != 2 {
 		return nil, fmt.Errorf("inkling2: decode attention shapes q %v k %v", qs, ks)
@@ -205,6 +205,10 @@ func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relPro
 	}
 	if idx.Dtype() != tensor.Int32 {
 		return nil, fmt.Errorf("inkling2: decode attention needs int32 key distances")
+	}
+	proj, projT := relProj, false
+	if relProjRows != nil && relProjRows.Dtype() == relProj.Dtype() && relProjRows.Size() == relProj.Size() {
+		proj, projT = relProjRows, true
 	}
 	_, s, err := m.kernelBackend()
 	if err != nil {
@@ -243,6 +247,7 @@ func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relPro
 		cfg.AddTemplateArgInt("R", ps[1]),
 		cfg.AddTemplateArgDtype("ST", mlx.Dtype(relScale.Dtype())),
 		cfg.AddTemplateArgDtype("PT", mlx.Dtype(relProj.Dtype())),
+		cfg.AddTemplateArgBool("PROJT", projT),
 	} {
 		if err != nil {
 			return nil, err
@@ -250,7 +255,7 @@ func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relPro
 	}
 	scale := float32(1 / math.Sqrt(float64(d)))
 	outs, err := part.Apply([]*mlx.Array{arr(q), arr(kBuf), arr(vBuf), arr(sinks), arr(rel), arr(relScale),
-		arr(m.o.scalar(threshold)), arr(tau), arr(relProj), arr(idx), arr(inRange), arr(band), arr(m.o.scalar(scale))}, cfg, s)
+		arr(m.o.scalar(threshold)), arr(tau), arr(proj), arr(idx), arr(inRange), arr(band), arr(m.o.scalar(scale))}, cfg, s)
 	if err != nil {
 		return nil, fmt.Errorf("inkling2: attention partials: %w", err)
 	}

@@ -27,7 +27,7 @@ func (m *Model) routerNorm(w, x, normWeight tensor.Array, eps float32) (logits, 
 
 var decodeAttnKernel = false
 
-func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relProj, idx, inRange, band tensor.Array, threshold float32) (tensor.Array, error) {
+func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relProj, relProjRows, idx, inRange, band tensor.Array, threshold float32) (tensor.Array, error) {
 	return nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
 }
 

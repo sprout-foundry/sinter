@@ -90,6 +90,9 @@ type attnWeights struct {
 	qScale   tensor.Array // [heads, headDim]
 	relScale tensor.Array // [heads, dRel]
 	relProj  tensor.Array // [dRel, relExtent]
+	// relProjRows is relProj transposed, [relExtent, dRel]: one key's
+	// projection column as a contiguous row for the decode attention.
+	relProjRows tensor.Array
 
 	// Depthwise convs on K and V.
 	kConv *shortConvWeights
@@ -328,6 +331,9 @@ func loadAttention(sf *llm.SafetensorsFile, cfg *Config, i int, p string, b tens
 	}
 	if a.relProj, err = sf.Get(ap+".rel_logits_proj.proj", b, s); err != nil {
 		return nil, fmt.Errorf("rel_logits_proj.proj: %w", err)
+	}
+	if a.relProjRows, err = rowMajorTranspose(a.relProj, b, s); err != nil {
+		return nil, fmt.Errorf("rel_logits_proj.proj rows: %w", err)
 	}
 
 	if a.kConv, err = loadShortConv(sf, cfg, ap+".k_sconv", i, b, s); err != nil {
@@ -576,6 +582,7 @@ func (a *attnWeights) free() {
 	freeArr(a.qScale)
 	freeArr(a.relScale)
 	freeArr(a.relProj)
+	freeArr(a.relProjRows)
 	if a.kConv != nil {
 		a.kConv.free()
 	}

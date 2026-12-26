@@ -382,7 +382,7 @@ func (m *Model) compiledAttention(st *compiledState, lw *layerWeights, qIn, kIn,
 			band, idx, inRange, tau = st.ringBand, st.ringDistIdx, st.ringOnes, o.scalar(1)
 		}
 		if tau != nil {
-			ctx, _ = m.decodeAttention(q, kBuf, vBuf, in.sink, in.rel, a.relScale, tau, a.relProj, idx, inRange, band, float32(cfg.RelL2ClipThreshold))
+			ctx, _ = m.decodeAttention(q, kBuf, vBuf, in.sink, in.rel, a.relScale, tau, a.relProj, a.relProjRows, idx, inRange, band, float32(cfg.RelL2ClipThreshold))
 		}
 	}
 	if ctx == nil {
