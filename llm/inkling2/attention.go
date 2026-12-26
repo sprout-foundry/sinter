@@ -203,7 +203,10 @@ func (m *Model) attention(lw *layerWeights, qIn, kIn, vIn, pos tensor.Array, seq
 	}
 	defer gated.Free()
 
-	out, err := a.oProj.Forward(gated, m.b, m.s)
+	out, err := m.projectDense(a.oProj, gated)
+	if out == nil && err == nil {
+		out, err = a.oProj.Forward(gated, m.b, m.s)
+	}
 	if err != nil {
 		return nil, nil, fmt.Errorf("o_proj: %w", err)
 	}

@@ -149,3 +149,7 @@ func (m *Model) sortedExpertMatMul(x tensor.Array, p int, e *expertWeight, tiles
 func (m *Model) convPrefill(x, weight, state, res tensor.Array, dt tensor.Dtype) (tensor.Array, tensor.Array, error) {
 	return nil, nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
 }
+
+func (m *Model) projectDense(l *llm.Linear, x tensor.Array) (tensor.Array, error) {
+	return nil, nil
+}

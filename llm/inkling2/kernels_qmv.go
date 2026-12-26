@@ -5,6 +5,7 @@ package inkling2
 import (
 	"fmt"
 	"math"
+	"os"
 	"sync"
 
 	"github.com/sprout-foundry/sinter/llm"
@@ -287,7 +288,73 @@ func (m *Model) project(l *llm.Linear, x tensor.Array) (tensor.Array, error) {
 			}
 		}
 	}
+	if y, err := m.projectDense(l, x); y != nil || err != nil {
+		return y, err
+	}
 	return l.Forward(x, m.b, m.s)
+}
+
+// projectDenseRows is the row count from which a quantized projection
+// dequantizes its weight to fp16 and runs a dense matmul: at a 2048-row
+// prefill chunk MLX's dense fp16 kernels outrun its quantized ones by a
+// third, and below a few hundred rows the dequantization does not pay.
+const projectDenseRows = 512
+
+var noDenseProject = os.Getenv("INKLING2_NO_DENSE_PROJECT") != ""
+
+// projectDense is l.Forward for a many-row x through an fp16 copy of the
+// weight made for this call, or nil when l does not qualify. The result
+// keeps x's dtype.
+func (m *Model) projectDense(l *llm.Linear, x tensor.Array) (tensor.Array, error) {
+	xs := x.Shape()
+	in := xs[len(xs)-1]
+	if noDenseProject || !l.IsQuantized() || l.Bias() != nil || l.QMode() != "affine" || x.Size()/in < projectDenseRows {
+		return nil, nil
+	}
+	var owned []tensor.Array
+	defer func() {
+		for _, a := range owned {
+			freeArr(a)
+		}
+	}()
+	half := func(a tensor.Array) (tensor.Array, error) {
+		if a.Dtype() == tensor.Float16 {
+			return a, nil
+		}
+		h, err := m.b.AsType(a, tensor.Float16, m.s)
+		if err == nil {
+			owned = append(owned, h)
+		}
+		return h, err
+	}
+	xh, err := half(x)
+	if err != nil {
+		return nil, err
+	}
+	sc, err := half(l.QScales())
+	if err != nil {
+		return nil, err
+	}
+	bi, err := half(l.QBiases())
+	if err != nil {
+		return nil, err
+	}
+	w, err := m.b.Dequantize(l.QW(), sc, bi, l.QGroupSize(), l.QBits(), l.QMode(), m.s)
+	if err != nil {
+		return nil, err
+	}
+	owned = append(owned, w)
+	wt, err := m.b.Transpose(w, m.s)
+	if err != nil {
+		return nil, err
+	}
+	owned = append(owned, wt)
+	out, err := m.b.MatMul(xh, wt, m.s)
+	if err != nil || x.Dtype() == tensor.Float16 {
+		return out, err
+	}
+	owned = append(owned, out)
+	return m.b.AsType(out, x.Dtype(), m.s)
 }
 
 // vocabLogits is the vocabulary head over h, through matvec4 for one fp32
