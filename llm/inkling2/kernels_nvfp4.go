@@ -132,19 +132,21 @@ const nvfp4SwigluStoreSource = `
   }
 `
 
-// The kernel's tiling: two simdgroups per 64-thread group, each lane
-// covering nvfp4VPT values (one scale group) per step. nvfp4LPR lanes sum a
-// row and each lane group carries nvfp4R consecutive rows, which keeps the
-// interleaved gate and up rows together for the SwiGLU store. Splitting a
-// row over 8 lanes rather than 32 keeps every lane busy on the last step of
-// the down projection's 72 scale groups; the decode step measured 16.9 ms
-// against 17.9 for 32 lanes by 4 rows.
-const (
-	nvfp4VPT = 16
-	nvfp4LPR = 8
-	nvfp4R   = 2
-	nvfp4BN  = 2 * 32 / nvfp4LPR * nvfp4R
+// nvfp4Tiling is the kernel's layout: two simdgroups per 64-thread group,
+// each lane covering vpt values per step, lpr lanes summing a row and each
+// lane group carrying r consecutive rows (two for SwiGLU, which keeps an
+// interleaved gate and up row together). Both of the model's shapes split
+// K into nine even steps; the decode step measured 16.6 ms against 17.9 for
+// one row over all 32 lanes.
+type nvfp4Tiling struct{ vpt, lpr, r int }
+
+var (
+	nvfp4GateUpTiling = nvfp4Tiling{vpt: 32, lpr: 8, r: 2}
+	nvfp4DownTiling   = nvfp4Tiling{vpt: 32, lpr: 4, r: 1}
 )
+
+// rows is the tiling's rows per threadgroup.
+func (t nvfp4Tiling) rows() int { return 2 * 32 / t.lpr * t.r }
 
 var (
 	nvfp4KernelsMu sync.Mutex
@@ -208,6 +210,14 @@ func (m *Model) nvfp4GatherMatVec(x, w, scales, global, idx tensor.Array, groupS
 	}
 
 	swiglu := caps != nil
+	t := nvfp4DownTiling
+	if swiglu {
+		t = nvfp4GateUpTiling
+	}
+	bn := t.rows()
+	if N%bn != 0 || K%t.vpt != 0 {
+		return nil
+	}
 	key := fmt.Sprintf("%d_%d_%d_%d_%v_%v", K, N, P, xrows, x.Dtype(), swiglu)
 	nvfp4KernelsMu.Lock()
 	defer nvfp4KernelsMu.Unlock()
@@ -233,7 +243,7 @@ func (m *Model) nvfp4GatherMatVec(x, w, scales, global, idx tensor.Array, groupS
 	if err := cfg.AddOutputArg(outShape, mlx.Dtype(x.Dtype())); err != nil {
 		return nil
 	}
-	if err := cfg.SetGrid(N/nvfp4BN*P*64, 1, 1); err != nil {
+	if err := cfg.SetGrid(N/bn*P*64, 1, 1); err != nil {
 		return nil
 	}
 	if err := cfg.SetThreadGroup(64, 1, 1); err != nil {
@@ -245,7 +255,7 @@ func (m *Model) nvfp4GatherMatVec(x, w, scales, global, idx tensor.Array, groupS
 	for _, a := range []struct {
 		name string
 		v    int
-	}{{"BN", nvfp4BN}, {"ROWS_PER_SIMD", nvfp4BN / 2}, {"LPR", nvfp4LPR}, {"R", nvfp4R}, {"VPT", nvfp4VPT}, {"K", K}, {"N", N}, {"P", P}, {"ROWS", xrows}} {
+	}{{"BN", bn}, {"ROWS_PER_SIMD", bn / 2}, {"LPR", t.lpr}, {"R", t.r}, {"VPT", t.vpt}, {"K", K}, {"N", N}, {"P", P}, {"ROWS", xrows}} {
 		if err := cfg.AddTemplateArgInt(a.name, a.v); err != nil {
 			return nil
 		}
