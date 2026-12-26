@@ -175,9 +175,17 @@ func (m *Model) compiledRunLayer(st *compiledState, lw *layerWeights, h, blocks,
 		mlpIn = gated
 	}
 
-	normed, err := o.rmsNorm(mlpIn, lw.postAttnNorm, float32(cfg.RMSNormEPS))
-	if err != nil {
-		return nil, nil, fmt.Errorf("post_attention_layernorm: %w", err)
+	// One token's router kernel applies post_attention_layernorm itself and
+	// hands the normalized row on to the experts.
+	var normed, routerLogits tensor.Array
+	if st.rows == 1 && scratchBarrier == nil {
+		routerLogits, normed, _ = m.routerNorm(lw.mlp.gate.W(), mlpIn, o.m.w.float32For(lw.postAttnNorm, mlpIn), eps)
+	}
+	defer freeArr(routerLogits)
+	if normed == nil {
+		if normed, err = o.rmsNorm(mlpIn, lw.postAttnNorm, eps); err != nil {
+			return nil, nil, fmt.Errorf("post_attention_layernorm: %w", err)
+		}
 	}
 	defer normed.Free()
 
@@ -188,7 +196,7 @@ func (m *Model) compiledRunLayer(st *compiledState, lw *layerWeights, h, blocks,
 	kernel := lw.postMLPConv.Shape()[1]
 	var mlpConv, newPostMLP tensor.Array
 	if st.rows == 1 && scratchBarrier == nil {
-		if down, weights, merr := m.moeOneToken(lw.mlp, normed); merr == nil {
+		if down, weights, merr := m.moeOneToken(lw.mlp, normed, routerLogits); merr == nil {
 			mlpConv, newPostMLP, err = m.convStepMix(down, weights, lw.postMLPConv, mlpWindow, residual, kernel, m.dtype)
 			down.Free()
 			weights.Free()

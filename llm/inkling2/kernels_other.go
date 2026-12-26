@@ -20,6 +20,10 @@ func (m *Model) fusedMessageGates3(gates [3]*messageGateWeights, xs [3]tensor.Ar
 	return nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
 }
 
+func (m *Model) routerNorm(w, x, normWeight tensor.Array, eps float32) (logits, normed tensor.Array, err error) {
+	return nil, nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}
+
 func (m *Model) fusedExpertRouting(logits, bias tensor.Array, topK int, routeScale float32) (tensor.Array, tensor.Array, error) {
 	return nil, nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
 }

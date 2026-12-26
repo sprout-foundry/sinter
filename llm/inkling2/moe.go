@@ -339,9 +339,18 @@ func (m *Model) moe(mw *moeWeights, x tensor.Array) (tensor.Array, error) {
 // moeRoute picks each token's experts: flat is [L, H]; idx and normed (the
 // routing weights) are [L, k].
 func (m *Model) moeRoute(mw *moeWeights, flat tensor.Array) (idx, normed tensor.Array, err error) {
+	return m.moeRouteLogits(mw, flat, nil)
+}
+
+// moeRouteLogits is moeRoute with the router logits already computed, when
+// given.
+func (m *Model) moeRouteLogits(mw *moeWeights, flat, given tensor.Array) (idx, normed tensor.Array, err error) {
 	// Router logits: [L, numExperts]. One kernel for the single-token step.
 	var logits tensor.Array
-	if w := mw.gate.W(); w != nil && flat.Dtype() == tensor.Float32 && flat.Size() == flat.Shape()[len(flat.Shape())-1] {
+	if given != nil {
+		logits = m.b.RetainArray(given)
+	}
+	if w := mw.gate.W(); logits == nil && w != nil && flat.Dtype() == tensor.Float32 && flat.Size() == flat.Shape()[len(flat.Shape())-1] {
 		logits = m.fusedMatVec(w, flat, []int{flat.Shape()[0], w.Shape()[0]})
 	}
 	if logits == nil {
@@ -371,15 +380,16 @@ func (m *Model) moeExperts(mw *moeWeights, flat, idx tensor.Array) (tensor.Array
 
 // moeOneToken is moe for a [1, 1, H] token with the experts left unsummed:
 // down [1, k, 1, H] and the routing weights [1, k], for a consumer that
-// folds the weighted sum into its own kernel.
-func (m *Model) moeOneToken(mw *moeWeights, x tensor.Array) (down, weights tensor.Array, err error) {
+// folds the weighted sum into its own kernel. logits, when given, are the
+// token's router logits.
+func (m *Model) moeOneToken(mw *moeWeights, x, logits tensor.Array) (down, weights tensor.Array, err error) {
 	shape := x.Shape()
 	flat, err := m.b.Reshape(x, []int{1, shape[len(shape)-1]}, m.s)
 	if err != nil {
 		return nil, nil, fmt.Errorf("moe reshape: %w", err)
 	}
 	defer flat.Free()
-	idx, weights, err := m.moeRoute(mw, flat)
+	idx, weights, err := m.moeRouteLogits(mw, flat, logits)
 	if err != nil {
 		return nil, nil, err
 	}
