@@ -22,8 +22,8 @@ import (
 // key's bias is computed as relBiasSource does. The second kernel merges the
 // blocks' partial softmax sums the way MLX's two-pass attention does.
 
-// attnPartialSource: q [HQ, D] float32 (unscaled), k, v [HKV, CAP, D]
-// float32, sinks [HQ], rel [HQ, DR] float32, rscale [HQ, DR] dtype ST,
+// attnPartialSource: q [HQ, D] (unscaled), k, v [HKV, CAP, D] float32,
+// sinks [HQ], rel [HQ, DR], rscale [HQ, DR] dtype ST,
 // thresh [1], tau [1], proj [DR, R] dtype PT, idx [N] int32, inRange [N],
 // band [N] float32 (0 or -1e9), qscale [1]; outputs po [HQ, B, D], pm,
 // ps [HQ, B].
@@ -68,13 +68,13 @@ const attnPartialSource = `
     float vr[DR];
     float rs = 0.0f;
     for (int d = 0; d < DR; d++) {
-        vr[d] = rel[h * DR + d] * float(rscale[h * DR + d]);
+        vr[d] = float(rel[h * DR + d]) * float(rscale[h * DR + d]);
         rs += vr[d] * vr[d];
     }
     float rr = min(thresh[0] / (metal::sqrt(rs) + 1e-6f), 1.0f) * tau[0];
     float qv[PER];
     for (int i = 0; i < PER; i++) {
-        qv[i] = qscale[0] * q[h * D + lane * PER + i];
+        qv[i] = qscale[0] * float(q[h * D + lane * PER + i]);
     }
     const device float* kb = k + (size_t(kvh) * CAP + n0) * D + lane * PER;
     const device float* vb = v + (size_t(kvh) * CAP + n0) * D + lane * PER;
@@ -191,14 +191,15 @@ const attnMergeSource = `
     MERGE_OUT(t, sum == 0.0f ? acc : acc / sum);
 `
 
-// The merge's stores: plain, or times the sigmoid of gate [HQ * D] float32,
-// computed as MLX's Sigmoid op so the product matches the backend's.
+// The merge's stores: plain, or times the sigmoid of gate [HQ * D] dtype GT,
+// computed and rounded as MLX's Sigmoid op so the product matches the
+// backend's.
 const (
 	attnMergeStorePlain = "#define MERGE_OUT(t, r) out[t] = r\n"
 	attnMergeStoreGate  = `#define MERGE_OUT(t, r) do { \
         float gx_ = gate[t]; \
         float gy_ = 1 / (1 + metal::precise::exp(metal::abs(gx_))); \
-        out[t] = (r) * (gx_ < 0 ? gy_ : 1 - gy_); \
+        out[t] = (r) * float(GT(gx_ < 0 ? gy_ : 1 - gy_)); \
     } while (0)
 `
 )
@@ -232,7 +233,12 @@ func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relPro
 		ss[0] != hq || rel.Size() != hq*ss[1] || ps[0] != ss[1] || tau.Size() != 1 {
 		return nil, fmt.Errorf("inkling2: decode attention inputs do not fit")
 	}
-	for _, a := range []tensor.Array{q, kBuf, vBuf, sinks, rel, tau, inRange, band} {
+	for _, a := range []tensor.Array{q, sinks, rel} {
+		if a.Dtype() != tensor.Float32 && a.Dtype() != tensor.BFloat16 {
+			return nil, fmt.Errorf("inkling2: decode attention input dtype %v", a.Dtype())
+		}
+	}
+	for _, a := range []tensor.Array{kBuf, vBuf, tau, inRange, band} {
 		if a.Dtype() != tensor.Float32 {
 			return nil, fmt.Errorf("inkling2: decode attention needs float32 inputs")
 		}
@@ -254,7 +260,7 @@ func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relPro
 	if err != nil {
 		return nil, err
 	}
-	if gate != nil && (gate.Size() != hq*d || gate.Dtype() != tensor.Float32) {
+	if gate != nil && (gate.Size() != hq*d || (gate.Dtype() != tensor.Float32 && gate.Dtype() != tensor.BFloat16)) {
 		return nil, fmt.Errorf("inkling2: decode attention gate %v does not fit", gate.Shape())
 	}
 	mergeIn := []string{"po", "pm", "ps"}
@@ -324,6 +330,9 @@ func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relPro
 	mergeArgs := []*mlx.Array{outs[0], outs[1], outs[2]}
 	if gate != nil {
 		mergeArgs = append(mergeArgs, arr(gate))
+		if err := cfg2.AddTemplateArgDtype("GT", mlx.Dtype(gate.Dtype())); err != nil {
+			return nil, err
+		}
 	}
 	res, err := merge.Apply(mergeArgs, cfg2, s)
 	if err != nil {
