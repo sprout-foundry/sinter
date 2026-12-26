@@ -57,12 +57,32 @@ const attnPartialSource = `
 
     // Key n0 + 32 * s + lane is lane's slot s: its mask, bias and score.
     bool live[S];
-    float score[S];
+    bool anyLive = false;
     #pragma unroll
     for (int sl = 0; sl < S; sl++) {
         int j = 32 * sl + int(lane);
         int nj = n0 + j;
         live[sl] = j < CHUNK && nj < N && band[min(nj, N - 1)] > -1e8f;
+        anyLive = anyLive || live[sl];
+    }
+    size_t base = size_t(h) * B + blk;
+    // A block past the live keys, as in a buffer padded beyond the
+    // context, skips its K/V reads; a later block holds no sink.
+    if (blk != 0 && !simd_any(anyLive)) {
+        for (int i = 0; i < PER; i++) {
+            po[base * D + lane * PER + i] = 0.0f;
+        }
+        if (lane == 0) {
+            pm[base] = -INFINITY;
+            ps[base] = 0.0f;
+        }
+        return;
+    }
+    float score[S];
+    #pragma unroll
+    for (int sl = 0; sl < S; sl++) {
+        int j = 32 * sl + int(lane);
+        int nj = n0 + j;
         score[sl] = -INFINITY;
         float bias = 0.0f;
         if (live[sl]) {
@@ -138,7 +158,6 @@ const attnPartialSource = `
             }
         }
     }
-    size_t base = size_t(h) * B + blk;
     for (int i = 0; i < PER; i++) {
         po[base * D + lane * PER + i] = o[i];
     }
