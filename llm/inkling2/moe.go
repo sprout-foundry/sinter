@@ -750,7 +750,7 @@ func (m *Model) expertMLPOps(gateUp tensor.Array, inter int) (tensor.Array, erro
 }
 
 // gatherExpert dispatches each token to its selected experts. One token's
-// NVFP4 matvec goes through the fused kernel, which is faster than MLX's
+// NVFP4 or MXFP8 matvec goes through the fused kernel, which is faster than MLX's
 // gather_qmv at these shapes; everything else is MLX.
 func (m *Model) gatherExpert(x tensor.Array, e *expertWeight, idx tensor.Array, sorted bool) (tensor.Array, error) {
 	if out := m.fusedGatherExpert(x, e, idx); out != nil {
@@ -764,7 +764,7 @@ func (m *Model) gatherExpert(x tensor.Array, e *expertWeight, idx tensor.Array, 
 	return out, nil
 }
 
-// fusedGatherExpert is the one-token NVFP4 path of gatherExpert, or nil
+// fusedGatherExpert is the one-token fused path of gatherExpert, or nil
 // when the inputs do not fit it. x is flattened to [xrows, K] with one row
 // per pair or one row for all pairs, idx to [P].
 func (m *Model) fusedGatherExpert(x tensor.Array, e *expertWeight, idx tensor.Array) tensor.Array {
@@ -778,10 +778,10 @@ func (m *Model) fusedGatherExpertSwiglu(x tensor.Array, e *expertWeight, idx ten
 }
 
 func (m *Model) fusedGatherExpertWith(x tensor.Array, e *expertWeight, idx tensor.Array, swiglu bool) tensor.Array {
-	if noFusedExpert || e.mode != "nvfp4" || e.bits != 4 || e.groupSize != 16 || e.globalSc == nil {
+	if noFusedExpert || !(e.mode == "nvfp4" && e.globalSc != nil || e.mode == "mxfp8" && e.globalSc == nil) {
 		return nil
 	}
-	K := e.packed.Shape()[2] * 8
+	K := e.packed.Shape()[2] * 32 / e.bits
 	xs, is := x.Shape(), idx.Shape()
 	if xs[len(xs)-1] != K || len(is) != 2 || is[0] != 1 {
 		return nil

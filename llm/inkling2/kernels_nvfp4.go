@@ -107,6 +107,72 @@ const nvfp4MatVecSource = `
   }
 `
 
+// mxfp8MatVecSource is nvfp4MatVecSource for MXFP8 experts: w [E, N, K/4]
+// uint32 holding four E4M3 bytes (lowest first), scales [E, N, K/32] uint8
+// holding E8M0, no global scale. The E4M3 decode is MLX's: the byte's low
+// seven bits shifted into a half, times 256.
+const mxfp8MatVecSource = `
+  constexpr int WORDS = VPT / 4;
+  constexpr int NG = VPT < 32 ? 1 : VPT / 32;
+  constexpr int STEP = VPT * LPR;
+  constexpr int WROW = K / 4;
+  constexpr int GROW = K / 32;
+
+  const int simd_lane = thread_index_in_simdgroup;
+  const int sub = simd_lane % LPR;
+  const int slot = simd_lane / LPR;
+  const int tg = threadgroup_position_in_grid.x;
+  const int tile = tg % (N / BN);
+  const int pair = tg / (N / BN);
+  const int row0 = tile * BN + simdgroup_index_in_threadgroup * ROWS_PER_SIMD + slot * R;
+
+  const uint e = uint(idx[pair]);
+  const device uint32_t* we = w + (size_t)e * N * WROW;
+  const device uint8_t* se = scales + (size_t)e * N * GROW;
+  const device T* xp = x + (size_t)(pair / (P / ROWS)) * K;
+
+  float result[R] = {0};
+  for (int kk = 0; kk < K; kk += STEP) {
+    if (kk + sub * VPT + VPT > K) {
+      break;
+    }
+    float xv[VPT];
+    const device T* xc = xp + kk + sub * VPT;
+    #pragma unroll
+    for (int i = 0; i < VPT; i++) { xv[i] = float(xc[i]); }
+
+    #pragma unroll
+    for (int r = 0; r < R; r++) {
+      const int row = row0 + r;
+      const device uint32_t* wr = we + (size_t)row * WROW + kk / 4 + sub * WORDS;
+      float acc[NG] = {0};
+      #pragma unroll
+      for (int wi = 0; wi < WORDS; wi++) {
+        // Bytes {0, 2} and {1, 3} of the word as half2.
+        const uint q = wr[wi];
+        half2 v02 = as_type<half2>(((q & 0x007f007fu) << 7) | ((q & 0x00800080u) << 8));
+        half2 v13 = as_type<half2>(((q & 0x7f007f00u) >> 1) | (q & 0x80008000u));
+        float2 f02 = float2(v02);
+        float2 f13 = float2(v13);
+        const int i0 = wi * 4;
+        acc[i0 / 32] += xv[i0 + 0] * f02.x + xv[i0 + 1] * f13.x + xv[i0 + 2] * f02.y + xv[i0 + 3] * f13.y;
+      }
+      #pragma unroll
+      for (int gi = 0; gi < NG; gi++) {
+        uint32_t sb = se[(size_t)row * GROW + (kk + sub * VPT) / 32 + gi];
+        float sv = as_type<float>(sb == 0 ? 0x400000u : sb << 23);
+        result[r] += acc[gi] * sv * 256.0f;
+      }
+    }
+  }
+  #pragma unroll
+  for (int r = 0; r < R; r++) {
+    for (int off = LPR / 2; off > 0; off /= 2) {
+      result[r] += simd_shuffle_xor(result[r], off);
+    }
+  }
+`
+
 const nvfp4StoreSource = `
   if (sub == 0) {
     #pragma unroll
@@ -135,14 +201,16 @@ const nvfp4SwigluStoreSource = `
 // nvfp4Tiling is the kernel's layout: two simdgroups per 64-thread group,
 // each lane covering vpt values per step, lpr lanes summing a row and each
 // lane group carrying r consecutive rows (two for SwiGLU, which keeps an
-// interleaved gate and up row together). Both of the model's shapes split
-// K into nine even steps; the decode step measured 16.6 ms against 17.9 for
-// one row over all 32 lanes.
+// interleaved gate and up row together). Each of the model's shapes splits
+// K into whole steps, so no lane idles on the last one; the decode step
+// measured 16.7 ms against 17.9 for one row over all 32 lanes.
 type nvfp4Tiling struct{ vpt, lpr, r int }
 
 var (
-	nvfp4GateUpTiling = nvfp4Tiling{vpt: 32, lpr: 8, r: 2}
+	nvfp4GateUpTiling = nvfp4Tiling{vpt: 16, lpr: 8, r: 2}
 	nvfp4DownTiling   = nvfp4Tiling{vpt: 32, lpr: 4, r: 1}
+	mxfp8GateUpTiling = nvfp4Tiling{vpt: 16, lpr: 8, r: 2}
+	mxfp8DownTiling   = nvfp4Tiling{vpt: 16, lpr: 8, r: 1}
 )
 
 // rows is the tiling's rows per threadgroup.
@@ -157,7 +225,8 @@ var (
 
 // fusedNvfp4GatherMatVec runs the expert gather matvec through the custom
 // kernel when the shapes fit it: NVFP4 experts (4-bit, group 16, fp8
-// scales plus a per-expert global scale), one token, x with either one row
+// scales plus a per-expert global scale) or MXFP8 ones (8-bit, group 32,
+// E8M0 scales), one token, x with either one row
 // shared by every pair or one row per pair, K a multiple of 16 and N a
 // multiple of 16. It returns nil when anything does not fit, so the caller
 // can fall back to MLX.
@@ -179,10 +248,13 @@ func (m *Model) fusedNvfp4GatherSwiglu(x, w, scales, global, idx tensor.Array, g
 	return m.nvfp4GatherMatVec(x, w, scales, global, idx, groupSize, bits, mode, []tensor.Array{m.o.scalar(gateCap), m.o.scalar(upCap)})
 }
 
-// nvfp4GatherMatVec runs the kernel, ending in the SwiGLU when caps holds
-// the gate and up softcaps.
+// nvfp4GatherMatVec runs the NVFP4 kernel, or the MXFP8 one for 8-bit
+// experts with group 32 and no global scale, ending in the SwiGLU when caps
+// holds the gate and up softcaps.
 func (m *Model) nvfp4GatherMatVec(x, w, scales, global, idx tensor.Array, groupSize, bits int, mode string, caps []tensor.Array) tensor.Array {
-	if mode != "nvfp4" || bits != 4 || groupSize != 16 || global == nil {
+	nv := mode == "nvfp4" && bits == 4 && groupSize == 16 && global != nil
+	mx := mode == "mxfp8" && bits == 8 && groupSize == 32 && global == nil
+	if !nv && !mx {
 		return nil
 	}
 	if x.Dtype() != tensor.BFloat16 && x.Dtype() != tensor.Float32 {
@@ -192,16 +264,16 @@ func (m *Model) nvfp4GatherMatVec(x, w, scales, global, idx tensor.Array, groupS
 	if len(ws) != 3 || len(ss) != 3 || len(xs) != 2 || len(is) != 1 {
 		return nil
 	}
-	K, N, P := ws[2]*8, ws[1], is[0]
+	K, N, P := ws[2]*32/bits, ws[1], is[0]
 	xrows := xs[0]
-	if xs[1] != K || ss[1] != N || ss[2] != K/16 || P == 0 || N%16 != 0 || K%16 != 0 {
+	if xs[1] != K || ss[1] != N || ss[2] != K/groupSize || P == 0 || N%16 != 0 || K%groupSize != 0 {
 		return nil
 	}
 	// Either one x row for every pair, or one per pair.
 	if !(xrows == 1 || xrows == P) || P%xrows != 0 {
 		return nil
 	}
-	if (idx.Dtype() != tensor.UInt32 && idx.Dtype() != tensor.Int32) || global.Shape()[0] != ws[0] {
+	if (idx.Dtype() != tensor.UInt32 && idx.Dtype() != tensor.Int32) || (nv && global.Shape()[0] != ws[0]) {
 		return nil
 	}
 	_, st, err := m.kernelBackend()
@@ -210,24 +282,29 @@ func (m *Model) nvfp4GatherMatVec(x, w, scales, global, idx tensor.Array, groupS
 	}
 
 	swiglu := caps != nil
-	t := nvfp4DownTiling
-	if swiglu {
-		t = nvfp4GateUpTiling
-	}
+	t := map[[2]bool]nvfp4Tiling{
+		{true, false}: nvfp4DownTiling, {true, true}: nvfp4GateUpTiling,
+		{false, false}: mxfp8DownTiling, {false, true}: mxfp8GateUpTiling,
+	}[[2]bool{nv, swiglu}]
 	bn := t.rows()
 	if N%bn != 0 || K%t.vpt != 0 {
 		return nil
 	}
-	key := fmt.Sprintf("%d_%d_%d_%d_%v_%v", K, N, P, xrows, x.Dtype(), swiglu)
+	key := fmt.Sprintf("%s_%d_%d_%d_%d_%v_%v", mode, K, N, P, xrows, x.Dtype(), swiglu)
 	nvfp4KernelsMu.Lock()
 	defer nvfp4KernelsMu.Unlock()
 	k, ok := nvfp4Kernels[key]
 	if !ok {
-		inputs, src := []string{"w", "scales", "global", "x", "idx"}, nvfp4MatVecSource+nvfp4StoreSource
-		if swiglu {
-			inputs, src = append(inputs, "gateCap", "upCap"), nvfp4MatVecSource+nvfp4SwigluStoreSource
+		inputs, src := []string{"w", "scales", "global", "x", "idx"}, nvfp4MatVecSource
+		if mx {
+			inputs, src = []string{"w", "scales", "x", "idx"}, mxfp8MatVecSource
 		}
-		k, err = mlx.NewMetalKernel("nvfp4_gather_matvec_"+key, inputs, []string{"out"}, src, true, false)
+		if swiglu {
+			inputs, src = append(inputs, "gateCap", "upCap"), src+nvfp4SwigluStoreSource
+		} else {
+			src += nvfp4StoreSource
+		}
+		k, err = mlx.NewMetalKernel("gather_matvec_"+key, inputs, []string{"out"}, src, true, false)
 		if err != nil {
 			return nil
 		}
@@ -260,7 +337,10 @@ func (m *Model) nvfp4GatherMatVec(x, w, scales, global, idx tensor.Array, groupS
 			return nil
 		}
 	}
-	in := []*mlx.Array{w.(*mlx.Array), scales.(*mlx.Array), global.(*mlx.Array), x.(*mlx.Array), idx.(*mlx.Array)}
+	in := []*mlx.Array{w.(*mlx.Array), scales.(*mlx.Array), x.(*mlx.Array), idx.(*mlx.Array)}
+	if nv {
+		in = []*mlx.Array{w.(*mlx.Array), scales.(*mlx.Array), global.(*mlx.Array), x.(*mlx.Array), idx.(*mlx.Array)}
+	}
 	for _, c := range caps {
 		in = append(in, c.(*mlx.Array))
 	}
