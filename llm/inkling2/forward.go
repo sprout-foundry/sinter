@@ -578,7 +578,7 @@ func (m *Model) runLayer(lw *layerWeights, h, blocks, messages, pos tensor.Array
 		}
 		out = cast
 	}
-	if err := m.storeConvStates(cache, slot, cs); err != nil {
+	if err := m.storeConvStates(cache, slot, cs, seqLen > 1); err != nil {
 		out.Free()
 		freeArr(newBlocks)
 		return nil, nil, err

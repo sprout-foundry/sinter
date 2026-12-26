@@ -143,7 +143,7 @@ func (m *Model) applyMessageGate(gate *messageGateWeights, x, messages tensor.Ar
 		if perr != nil {
 			return nil, perr
 		}
-		msg.Free()
+		defer packed.Free()
 		msg = packed
 	}
 

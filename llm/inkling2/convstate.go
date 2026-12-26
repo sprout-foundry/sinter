@@ -62,8 +62,11 @@ func (m *Model) loadConvStates(cache *llm.KVCache, slot int) (*convStates, error
 }
 
 // storeConvStates packs the four states into the slot's two cache arrays.
-// Ownership of the arrays transfers to the cache.
-func (m *Model) storeConvStates(cache *llm.KVCache, slot int, cs *convStates) error {
+// Ownership of the arrays transfers to the cache. With materialize the packed
+// arrays are evaluated now: the states are slices of the convs' whole padded
+// inputs, and a multi-row call would otherwise keep every visit's inputs
+// alive until the cache flushes.
+func (m *Model) storeConvStates(cache *llm.KVCache, slot int, cs *convStates, materialize bool) error {
 	kv, err := m.joinConv(cs.kvKey, cs.kvValue)
 	if err != nil {
 		return err
@@ -77,6 +80,18 @@ func (m *Model) storeConvStates(cache *llm.KVCache, slot int, cs *convStates) er
 		freeArr(kv)
 		freeArr(hidden)
 		return nil
+	}
+	if materialize {
+		for _, a := range []tensor.Array{kv, hidden} {
+			if a == nil {
+				continue
+			}
+			if err := a.AsyncEval(); err != nil {
+				freeArr(kv)
+				freeArr(hidden)
+				return fmt.Errorf("conv state eval: %w", err)
+			}
+		}
 	}
 	if err := cache.SetConvState(slot, kv, hidden); err != nil {
 		freeArr(kv)
