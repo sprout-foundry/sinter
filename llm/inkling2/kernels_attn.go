@@ -318,6 +318,8 @@ var (
 	attnTK           = 8
 )
 
-// attnMaxKeys is where MLX's two-pass attention takes over; it splits the
-// keys across threadgroups as well, and is faster over long buffers.
-var attnMaxKeys = 1024
+// attnMaxKeys is where MLX's two-pass attention takes over. It reads every
+// key of the buffer, so the kernels here, which skip the padding past the
+// context, are faster on the compiled step's headroom; over long, mostly
+// full buffers the two are even.
+var attnMaxKeys = 8192
