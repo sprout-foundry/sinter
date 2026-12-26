@@ -243,7 +243,7 @@ const nvfp4SwigluStoreSource = `
 type nvfp4Tiling struct{ vpt, lpr, r int }
 
 var (
-	nvfp4GateUpTiling = nvfp4Tiling{vpt: 16, lpr: 8, r: 2}
+	nvfp4GateUpTiling = nvfp4Tiling{vpt: 32, lpr: 8, r: 2}
 	nvfp4DownTiling   = nvfp4Tiling{vpt: 32, lpr: 4, r: 1}
 	mxfp8GateUpTiling = nvfp4Tiling{vpt: 16, lpr: 8, r: 2}
 	mxfp8DownTiling   = nvfp4Tiling{vpt: 16, lpr: 8, r: 1}
