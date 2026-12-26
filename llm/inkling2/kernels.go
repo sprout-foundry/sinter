@@ -139,63 +139,41 @@ const depthAttentionSource = `
 
 // routingSource is the reference's expert routing: sigmoid scores, the
 // selection bias, top-k with ties going to the lower expert id, and the
-// normalized, scaled weights, all in one launch. One simdgroup handles one
-// token; each lane strides over the experts.
+// normalized, scaled weights, all in one launch. One threadgroup handles one
+// token with a thread per expert: each counts the experts that beat its
+// biased score, and the k with a count below k store themselves at that
+// rank.
 //
 // logits [rows, E], bias [E]; inds [rows, K] uint32, weights [rows, K].
 const routingSource = `
-    constexpr int R = (E + 31) / 32;
-    uint token = thread_position_in_grid.x / 32;
-    uint lane = thread_index_in_simdgroup;
+    uint token = threadgroup_position_in_grid.x;
+    int e = thread_position_in_threadgroup.x;
+    threadgroup float ranked[E];
+    threadgroup float picked[K];
     auto row = logits + size_t(token) * E;
-
-    float score[R];
-    float biased[R];
-    for (int i = 0; i < R; i++) {
-        int e = lane + 32 * i;
-        score[i] = 0.0f;
-        biased[i] = -INFINITY;
-        if (e < E) {
-            float x = row[e] * multiplier[0];
-            float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
-            score[i] = x < 0 ? y : 1.0f - y;
-            biased[i] = score[i] + bias[e];
-        }
+    float x = row[e] * multiplier[0];
+    float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+    float score = x < 0 ? y : 1.0f - y;
+    float biased = score + bias[e];
+    ranked[e] = biased;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    int rank = 0;
+    for (int j = 0; j < E; j++) {
+        float o = ranked[j];
+        rank += (o > biased || (o == biased && j < e)) ? 1 : 0;
     }
-
-    float w[K];
-    for (int k = 0; k < K; k++) {
-        float best = -INFINITY;
-        int best_e = E;
-        for (int i = 0; i < R; i++) {
-            int e = lane + 32 * i;
-            if (biased[i] > best || (biased[i] == best && e < best_e)) {
-                best = biased[i];
-                best_e = e;
-            }
-        }
-        float top = simd_max(best);
-        int winner = simd_min(best == top ? best_e : E);
-        float s = 0.0f;
-        for (int i = 0; i < R; i++) {
-            if (lane + 32 * i == winner) {
-                s = score[i];
-                biased[i] = -INFINITY;
-            }
-        }
-        w[k] = simd_sum(s);
-        if (lane == 0) {
-            inds[size_t(token) * K + k] = winner;
-        }
+    if (rank < K) {
+        inds[size_t(token) * K + rank] = e;
+        picked[rank] = score;
     }
-
-    float total = 0.0f;
-    for (int k = 0; k < K; k++) {
-        total = w[k] + total;
-    }
-    if (lane == 0) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (e == 0) {
+        float total = 0.0f;
         for (int k = 0; k < K; k++) {
-            weights[size_t(token) * K + k] = w[k] / (total + eps[0]) * scale[0];
+            total = picked[k] + total;
+        }
+        for (int k = 0; k < K; k++) {
+            weights[size_t(token) * K + k] = picked[k] / (total + eps[0]) * scale[0];
         }
     }
 `
@@ -401,10 +379,13 @@ func (m *Model) fusedExpertRouting(logits, bias tensor.Array, topK int, routeSca
 	if err := cfg.AddOutputArg(outShape, mlx.Float32); err != nil {
 		return nil, nil, err
 	}
-	if err := cfg.SetGrid(rows*32, 1, 1); err != nil {
+	if numExperts%32 != 0 || numExperts > 1024 || topK > numExperts {
+		return nil, nil, fmt.Errorf("inkling2: expert routing kernel needs a multiple of 32 experts up to 1024, got %d", numExperts)
+	}
+	if err := cfg.SetGrid(rows*numExperts, 1, 1); err != nil {
 		return nil, nil, err
 	}
-	if err := cfg.SetThreadGroup(256, 1, 1); err != nil {
+	if err := cfg.SetThreadGroup(numExperts, 1, 1); err != nil {
 		return nil, nil, err
 	}
 	if err := cfg.AddTemplateArgInt("E", numExperts); err != nil {
