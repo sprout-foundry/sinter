@@ -69,6 +69,7 @@ func (m *Model) prefill(ids tensor.Array, seqLen, startPos int, cache *llm.KVCac
 func (m *Model) forward(ids tensor.Array, seqLen, startPos int, cache *llm.KVCache, needLogits bool) ([]float32, error) {
 	cfg := m.cfg
 	defer m.freePrefillTables()
+	defer m.drainPrefillQueue()
 
 	h, err := m.w.embedTokens.Lookup(ids, m.b, m.s)
 	if err != nil {

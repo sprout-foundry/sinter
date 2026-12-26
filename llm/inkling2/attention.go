@@ -173,14 +173,7 @@ func (m *Model) attention(lw *layerWeights, qIn, kIn, vIn, pos tensor.Array, seq
 	}
 	defer ctx.Free()
 	if seqLen > 1 {
-		// Materialize now. MLX evaluates lazily, and until the attention
-		// output is realized every layer's mask and key/value intermediates
-		// in the chunk stay live: tens of GB on top of the weights (Inkling:
-		// +20 GB at a 512-token chunk). One eval per layer keeps the peak at
-		// roughly the weights plus one layer's working set. It must block:
-		// attendPrefill frees its intermediates on return, which must not
-		// race a pending read of them.
-		if err := ctx.Eval(); err != nil {
+		if err := m.queuePrefillLayer(ctx); err != nil {
 			return nil, nil, fmt.Errorf("attention eval: %w", err)
 		}
 	}
@@ -1127,6 +1120,35 @@ func (m *Model) prefillTable(seqLen, kvLen, startPos, kvStart, window, extent in
 	}
 	m.prefillTabs[key] = t
 	return t, nil
+}
+
+// queuePrefillLayer schedules a prefill layer's attention output and waits
+// for the previous layer's. MLX evaluates lazily, and until a chunk's graph
+// is realized every layer's intermediates stay live: tens of GB at a
+// 2048-token chunk. Waiting on each layer keeps the peak near the weights
+// plus a layer's working set; waiting on the one before lets the GPU run
+// that layer while the next one's graph is built, for about one more
+// working set.
+func (m *Model) queuePrefillLayer(a tensor.Array) error {
+	if err := a.AsyncEval(); err != nil {
+		return err
+	}
+	prev := m.prefillQueued
+	m.prefillQueued = m.b.RetainArray(a)
+	if prev == nil {
+		return nil
+	}
+	defer prev.Free()
+	return prev.Eval()
+}
+
+// drainPrefillQueue waits for the last queued prefill layer.
+func (m *Model) drainPrefillQueue() {
+	if m.prefillQueued != nil {
+		_ = m.prefillQueued.Eval()
+		m.prefillQueued.Free()
+		m.prefillQueued = nil
+	}
 }
 
 // freePrefillTables drops the tables built during a forward pass.

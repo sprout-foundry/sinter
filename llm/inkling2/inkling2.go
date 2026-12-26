@@ -49,6 +49,10 @@ type Model struct {
 	// chunk geometry; freed when the pass ends.
 	prefillTabs map[prefillKey]*prefillTab
 
+	// prefillQueued is the last prefill layer output handed to the GPU,
+	// waited on when the next one is queued (see queuePrefillLayer).
+	prefillQueued tensor.Array
+
 	// cd is the compiled decode closure, live only for the duration of a
 	// generation. Nil outside compiled decode.
 	cd *compiledDecode
