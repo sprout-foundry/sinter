@@ -22,9 +22,8 @@ import (
 // [E] float32. x is [ROWS, K] in dtype T; row = pair / (P / ROWS). idx is
 // [P] int32 or uint32. out is [P, N] in T.
 //
-// The grid is 1-D: (N/BN)*P*64 threads in 64-thread groups, tile fastest.
-// Custom kernels get no threadgroup memory, so everything stays in
-// registers.
+// The grid is 1-D: (N/BN)*P*64 threads in 64-thread groups, tile fastest,
+// or with MIX one group of P simdgroups per tile.
 const nvfp4MatVecSource = `
   constexpr int WORDS = VPT / 8;
   constexpr int NG = VPT / 16;
