@@ -427,7 +427,7 @@ func (m *Model) compiledAttention(st *compiledState, lw *layerWeights, qIn, kIn,
 	}
 	defer gated.Free()
 
-	out, err := a.oProj.Forward(gated, m.b, m.s)
+	out, err := m.project(a.oProj, gated)
 	if err != nil {
 		return nil, fmt.Errorf("o_proj: %w", err)
 	}

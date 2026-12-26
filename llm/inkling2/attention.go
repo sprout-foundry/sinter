@@ -305,7 +305,7 @@ func (m *Model) keyValueConvRows(x tensor.Array, c *shortConvWeights, dynamicIn,
 	if rows >= 1 && rows <= 8 {
 		var dyn tensor.Array
 		var err error
-		dyn, err = c.dynamicProj.Forward(dynamicIn, m.b, m.s)
+		dyn, err = m.project(c.dynamicProj, dynamicIn)
 		if err != nil {
 			return nil, nil, fmt.Errorf("dynamic conv proj: %w", err)
 		}
@@ -878,7 +878,7 @@ func (m *Model) projectInputs(lw *layerWeights, qIn, kIn, vIn, qkv tensor.Array)
 	if !shared && a.inProjQ != nil && qNormed.Shape()[1] == 1 {
 		proj = a.inProjQ
 	}
-	merged, err := proj.Forward(qNormed, m.b, m.s)
+	merged, err := m.project(proj, qNormed)
 	if err != nil {
 		return nil, fmt.Errorf("input projections: %w", err)
 	}
@@ -935,11 +935,11 @@ func (m *Model) projectInputs(lw *layerWeights, qIn, kIn, vIn, qkv tensor.Array)
 			return nil, fmt.Errorf("v norm: %w", err)
 		}
 	}
-	if p.k, err = a.kProj.Forward(p.kNormed, m.b, m.s); err != nil {
+	if p.k, err = m.project(a.kProj, p.kNormed); err != nil {
 		p.free()
 		return nil, fmt.Errorf("k_proj: %w", err)
 	}
-	if p.v, err = a.vProj.Forward(p.vNormed, m.b, m.s); err != nil {
+	if p.v, err = m.project(a.vProj, p.vNormed); err != nil {
 		p.free()
 		return nil, fmt.Errorf("v_proj: %w", err)
 	}

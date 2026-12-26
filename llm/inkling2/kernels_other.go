@@ -5,6 +5,7 @@ package inkling2
 import (
 	"fmt"
 
+	"github.com/sprout-foundry/sinter/llm"
 	"github.com/sprout-foundry/sinter/tensor"
 )
 
@@ -28,6 +29,10 @@ var decodeAttnKernel = false
 
 func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relProj, idx, inRange, band tensor.Array, threshold float32) (tensor.Array, error) {
 	return nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
+}
+
+func (m *Model) project(l *llm.Linear, x tensor.Array) (tensor.Array, error) {
+	return l.Forward(x, m.b, m.s)
 }
 
 func (m *Model) fusedExpertRouting(logits, bias tensor.Array, topK int, routeScale float32) (tensor.Array, tensor.Array, error) {

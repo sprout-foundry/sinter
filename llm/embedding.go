@@ -42,6 +42,12 @@ func (e *Embedding) EmbeddingIsQuantized() bool { return e.qW != nil }
 // W returns the full-precision weight tensor (or nil if quantized-only).
 func (e *Embedding) W() tensor.Array { return e.w }
 
+// Quantized returns the packed weight and its quantization, nil w when the
+// embedding is full precision.
+func (e *Embedding) Quantized() (w, scales, biases tensor.Array, groupSize, bits int, mode string) {
+	return e.qW, e.qScales, e.qBiases, e.qGroupSize, e.qBits, e.qMode
+}
+
 // WT returns the transposed weight for logits projection (or nil if quantized-only).
 func (e *Embedding) WT() tensor.Array { return e.wT }
 
