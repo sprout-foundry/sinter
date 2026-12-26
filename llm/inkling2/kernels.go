@@ -118,27 +118,36 @@ const depthAttentionSource = `
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float w[N * Q];
-    for (int i = 0; i < N * Q; i++) {
+    // One thread per score sums its simdgroup partials, then one thread per
+    // query takes the softmax, rather than every thread doing all of it.
+    threadgroup float ws[N * Q];
+    if (tid < uint(N * Q)) {
         float t = 0.0f;
         for (int s = 0; s < TG / 32; s++) {
-            t += buf[i][s];
+            t += buf[tid][s];
         }
-        w[i] = t * scale[0];
+        ws[tid] = t * scale[0];
     }
-    for (int j = 0; j < Q; j++) {
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid < uint(Q)) {
+        int j = tid;
         float m = -INFINITY;
         for (int i = 0; i < N; i++) {
-            m = max(m, w[i * Q + j]);
+            m = max(m, ws[i * Q + j]);
         }
         float z = 0.0f;
         for (int i = 0; i < N; i++) {
-            w[i * Q + j] = metal::exp(w[i * Q + j] - m);
-            z += w[i * Q + j];
+            ws[i * Q + j] = metal::exp(ws[i * Q + j] - m);
+            z += ws[i * Q + j];
         }
         for (int i = 0; i < N; i++) {
-            w[i * Q + j] /= z;
+            ws[i * Q + j] /= z;
         }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float w[N * Q];
+    for (int i = 0; i < N * Q; i++) {
+        w[i] = ws[i];
     }
 
     if (D % 4 == 0) {
