@@ -15,7 +15,7 @@ import (
 // TestSortedExpertMatMulMatchesGatherQMM checks the grouped expert GEMM and
 // its epilogues against gather_qmm on one layer per quant mode, with skewed
 // routing: empty experts, segments shorter and longer than a tile, and a
-// partial last tile.
+// partial last tile. The weighted epilogue scatters its rows in reverse.
 func TestSortedExpertMatMulMatchesGatherQMM(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -46,6 +46,12 @@ func TestSortedExpertMatMulMatchesGatherQMM(t *testing.T) {
 	}
 	weights, _ := b.NewArrayFromFloat32(rowW, []int{n})
 	defer weights.Free()
+	rev := make([]int32, n)
+	for i := range rev {
+		rev[i] = int32(n - 1 - i)
+	}
+	reversed, _ := b.NewArrayFromInt32(rev, []int{n})
+	defer reversed.Free()
 
 	tiles, maxTiles, err := m.sortedExpertTiles(idx, numExperts)
 	if err != nil {
@@ -107,7 +113,7 @@ func TestSortedExpertMatMulMatchesGatherQMM(t *testing.T) {
 			defer x.Free()
 			ref := gatherRef(x, lw.mlp.gateUp)
 			defer ref.Free()
-			got, err := m.sortedExpertMatMul(x, n, lw.mlp.gateUp, tiles, maxTiles, sortedGemmPlain, nil)
+			got, err := m.sortedExpertMatMul(x, n, lw.mlp.gateUp, tiles, maxTiles, sortedGemmPlain, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -121,7 +127,7 @@ func TestSortedExpertMatMulMatchesGatherQMM(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer refAct.Free()
-			act, err := m.sortedExpertMatMul(x, n, lw.mlp.gateUp, tiles, maxTiles, sortedGemmSwiglu, nil)
+			act, err := m.sortedExpertMatMul(x, n, lw.mlp.gateUp, tiles, maxTiles, sortedGemmSwiglu, nil, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -134,9 +140,15 @@ func TestSortedExpertMatMulMatchesGatherQMM(t *testing.T) {
 			defer down.Free()
 			w2, _ := b.Reshape(weights, []int{n, 1}, s)
 			defer w2.Free()
-			refW, _ := b.Multiply(down, w2, s)
+			scaled, _ := b.Multiply(down, w2, s)
+			defer scaled.Free()
+			// Row r goes to row n-1-r.
+			refW, err := m.takeRows(scaled, reversed, n, scaled.Shape()[1])
+			if err != nil {
+				t.Fatal(err)
+			}
 			defer refW.Free()
-			gotW, err := m.sortedExpertMatMul(act, n, lw.mlp.down, tiles, maxTiles, sortedGemmWeighted, weights)
+			gotW, err := m.sortedExpertMatMul(act, n, lw.mlp.down, tiles, maxTiles, sortedGemmWeighted, weights, reversed)
 			if err != nil {
 				t.Fatal(err)
 			}

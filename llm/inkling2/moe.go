@@ -674,20 +674,9 @@ func (m *Model) moeSorted(mw *moeWeights, flat, idx, normed tensor.Array, shape 
 		return nil, fmt.Errorf("moe sorted weights: %w", err)
 	}
 	defer weights.Free()
-	weighted, err := m.sortedExpertMLP(mw, rows, experts, weights, n, hidden)
+	unsorted, err := m.sortedExpertMLP(mw, rows, experts, weights, order, n, hidden)
 	if err != nil {
 		return nil, err
-	}
-	defer weighted.Free()
-
-	inv, err := argsort(order, s)
-	if err != nil {
-		return nil, fmt.Errorf("moe unsort: %w", err)
-	}
-	defer inv.Free()
-	unsorted, err := m.takeRows(weighted, inv, n, hidden)
-	if err != nil {
-		return nil, fmt.Errorf("moe unsort rows: %w", err)
 	}
 	defer unsorted.Free()
 	perToken, err := b.Reshape(unsorted, []int{seqLen, k, hidden}, s)
@@ -704,8 +693,9 @@ func (m *Model) moeSorted(mw *moeWeights, flat, idx, normed tensor.Array, shape 
 }
 
 // sortedExpertMLP runs the experts over rows [n, hidden] sorted by expert
-// and scales each output row by its router weight, giving [n, hidden].
-func (m *Model) sortedExpertMLP(mw *moeWeights, rows, experts, weights tensor.Array, n, hidden int) (tensor.Array, error) {
+// and scales each output row by its router weight. Sorted row i is pair
+// order[i]; the result [n, hidden] is back in pair order.
+func (m *Model) sortedExpertMLP(mw *moeWeights, rows, experts, weights, order tensor.Array, n, hidden int) (tensor.Array, error) {
 	b, s := m.b, m.s
 	if m.b.Name() == "metal" && sortedGemmFits(mw.gateUp) && sortedGemmFits(mw.down) {
 		tiles, maxTiles, err := m.sortedExpertTiles(experts, m.cfg.NRoutedExperts)
@@ -713,12 +703,12 @@ func (m *Model) sortedExpertMLP(mw *moeWeights, rows, experts, weights tensor.Ar
 			return nil, err
 		}
 		defer tiles.Free()
-		act, err := m.sortedExpertMatMul(rows, n, mw.gateUp, tiles, maxTiles, sortedGemmSwiglu, nil)
+		act, err := m.sortedExpertMatMul(rows, n, mw.gateUp, tiles, maxTiles, sortedGemmSwiglu, nil, nil)
 		if err != nil {
 			return nil, fmt.Errorf("moe gate_up: %w", err)
 		}
 		defer act.Free()
-		out, err := m.sortedExpertMatMul(act, n, mw.down, tiles, maxTiles, sortedGemmWeighted, weights)
+		out, err := m.sortedExpertMatMul(act, n, mw.down, tiles, maxTiles, sortedGemmWeighted, weights, order)
 		if err != nil {
 			return nil, fmt.Errorf("moe down: %w", err)
 		}
@@ -749,7 +739,17 @@ func (m *Model) sortedExpertMLP(mw *moeWeights, rows, experts, weights tensor.Ar
 	if err != nil {
 		return nil, fmt.Errorf("moe weight apply: %w", err)
 	}
-	return weighted, nil
+	defer weighted.Free()
+	inv, err := argsort(order, s)
+	if err != nil {
+		return nil, fmt.Errorf("moe unsort: %w", err)
+	}
+	defer inv.Free()
+	unsorted, err := m.takeRows(weighted, inv, n, hidden)
+	if err != nil {
+		return nil, fmt.Errorf("moe unsort rows: %w", err)
+	}
+	return unsorted, nil
 }
 
 // sortedExpertDtype is the activation dtype of the sorted expert matmuls.

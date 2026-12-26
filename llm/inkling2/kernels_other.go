@@ -142,6 +142,6 @@ func (m *Model) sortedExpertTiles(experts tensor.Array, numExperts int) (tensor.
 	return nil, 0, fmt.Errorf("inkling2: fused kernels need the Metal backend")
 }
 
-func (m *Model) sortedExpertMatMul(x tensor.Array, p int, e *expertWeight, tiles tensor.Array, maxTiles, epi int, rowWeight tensor.Array) (tensor.Array, error) {
+func (m *Model) sortedExpertMatMul(x tensor.Array, p int, e *expertWeight, tiles tensor.Array, maxTiles, epi int, rowWeight, rowDest tensor.Array) (tensor.Array, error) {
 	return nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
 }
