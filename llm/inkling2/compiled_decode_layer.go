@@ -18,18 +18,41 @@ func (m *Model) compiledRunLayer(st *compiledState, lw *layerWeights, h, blocks,
 	o := m.o
 
 	blockResidual := h
+	eps := float32(cfg.RMSNormEPS)
+	boundary := cfg.isBlockBoundary(lw.index)
 
-	normedResidual, err := o.unweightedRMSNorm(blockResidual, float32(cfg.RMSNormEPS), nil)
-	if err != nil {
-		return nil, nil, fmt.Errorf("block residual norm: %w", err)
+	// The depth attention kernels normalize their state input themselves;
+	// the normalized residual is built only for a block boundary's snapshot
+	// or when a kernel declines.
+	var normedResidual tensor.Array
+	residualNorm := func() (tensor.Array, error) {
+		if normedResidual == nil {
+			n, err := o.unweightedRMSNorm(blockResidual, eps, nil)
+			if err != nil {
+				return nil, fmt.Errorf("block residual norm: %w", err)
+			}
+			normedResidual = n
+		}
+		return normedResidual, nil
 	}
-	defer normedResidual.Free()
+	defer func() { freeArr(normedResidual) }()
+	normedBlockAttention := func(query, blocks, x tensor.Array, normed func() (tensor.Array, error)) (tensor.Array, error) {
+		if out, err := m.fusedBlockAttentionNorm(query, blocks, x, eps); err == nil {
+			return out, nil
+		}
+		n, err := normed()
+		if err != nil {
+			return nil, err
+		}
+		return m.blockAttention(query, blocks, n)
+	}
 
 	attnIn := h
 	var attnInOwned tensor.Array
 	var qSrc, kSrc, vSrc tensor.Array
+	var err error
 	if lw.attentionInputQuery != nil {
-		attnIn, err = m.blockAttention(lw.attentionInputQuery, blocks, normedResidual)
+		attnIn, err = normedBlockAttention(lw.attentionInputQuery, blocks, blockResidual, residualNorm)
 		if err != nil {
 			return nil, nil, fmt.Errorf("attention_input: %w", err)
 		}
@@ -85,7 +108,7 @@ func (m *Model) compiledRunLayer(st *compiledState, lw *layerWeights, h, blocks,
 	}
 
 	attnRes := blockResidual
-	if cfg.isBlockBoundary(lw.index) {
+	if boundary {
 		attnRes = nil
 	}
 	attnOut, err := m.compiledAttention(st, lw, qIn, kIn, vIn, attnRes, slot)
@@ -101,20 +124,27 @@ func (m *Model) compiledRunLayer(st *compiledState, lw *layerWeights, h, blocks,
 	// MLP and the post-MLP conv add to.
 	residual := attnOut
 	var newBlocks tensor.Array
-	if cfg.isBlockBoundary(lw.index) {
-		if newBlocks, err = m.appendBlock(blocks, normedResidual); err != nil {
+	if boundary {
+		snap, nerr := residualNorm()
+		if nerr != nil {
+			return nil, nil, nerr
+		}
+		if newBlocks, err = m.appendBlock(blocks, snap); err != nil {
 			return nil, nil, err
 		}
 		blocks = newBlocks
 	}
 
-	mlpNorm, err := o.unweightedRMSNorm(residual, float32(cfg.RMSNormEPS), nil)
-	if err != nil {
-		return nil, nil, fmt.Errorf("mlp input norm: %w", err)
-	}
-	defer mlpNorm.Free()
-
-	mlpIn, err := m.blockAttention(lw.mlpInputQuery, blocks, mlpNorm)
+	var mlpNorm tensor.Array
+	defer func() { freeArr(mlpNorm) }()
+	mlpIn, err := normedBlockAttention(lw.mlpInputQuery, blocks, residual, func() (tensor.Array, error) {
+		n, err := o.unweightedRMSNorm(residual, eps, nil)
+		if err != nil {
+			return nil, fmt.Errorf("mlp input norm: %w", err)
+		}
+		mlpNorm = n
+		return n, nil
+	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("mlp_input: %w", err)
 	}

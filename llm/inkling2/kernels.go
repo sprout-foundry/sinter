@@ -23,8 +23,9 @@ import (
 // the block axis where each learned query scores every snapshot. One
 // threadgroup reduces one (position, query) row over the hidden axis.
 //
-// Layouts: blocks [K, rows, D] (contiguous), partial [rows, D], queries
-// [Q, D]; out [rows, Q, D].
+// Layouts: blocks [K, rows, D] (contiguous), partial [rows, D] dtype PT,
+// queries [Q, D]; out [rows, Q, D]. With NORM, partial is RMS-normalized
+// with eps first.
 const depthAttentionSource = `
     constexpr int N = K + 1;
     uint row = threadgroup_position_in_grid.x;
@@ -32,6 +33,43 @@ const depthAttentionSource = `
     uint tid = thread_position_in_threadgroup.x;
     uint lane = thread_index_in_simdgroup;
     uint sg = simdgroup_index_in_threadgroup;
+
+    float inv = 1.0f;
+    if (NORM) {
+        // The row's unweighted RMS norm, summed in the order of MLX's
+        // rms_single_row so the result matches the RMSNorm op bit for bit:
+        // virtual threads of four contiguous reads, grouped by 32 per
+        // simd_sum, then one simd_sum over the group sums.
+        constexpr int VS = ((D + 3) / 4 + 31) / 32;
+        threadgroup float sums[32];
+        threadgroup float invShared[1];
+        if (sg == 0) {
+            sums[lane] = 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        const device PT* pr = partial + size_t(row) * D;
+        for (int vs = sg; vs < VS; vs += TG / 32) {
+            int base = (vs * 32 + lane) * 4;
+            float a = 0.0f;
+            for (int i = 0; i < 4; i++) {
+                float v = base + i < D ? float(pr[base + i]) : 0.0f;
+                a += v * v;
+            }
+            a = simd_sum(a);
+            if (lane == 0) {
+                sums[vs] = a;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            float a = simd_sum(sums[lane]);
+            if (lane == 0) {
+                invShared[0] = metal::precise::rsqrt(a / float(uint(D)) + eps[0]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        inv = invShared[0];
+    }
 
     float acc[N * Q];
     for (int i = 0; i < N * Q; i++) {
@@ -42,7 +80,7 @@ const depthAttentionSource = `
         for (int i = 0; i < K; i++) {
             x[i] = blocks[(size_t(i) * rows + row) * D + d];
         }
-        x[K] = partial[size_t(row) * D + d];
+        x[K] = NORM ? float(partial[size_t(row) * D + d]) * inv : float(partial[size_t(row) * D + d]);
         for (int j = 0; j < Q; j++) {
             float qv = queries[j * D + d];
             for (int i = 0; i < N; i++) {
@@ -88,7 +126,7 @@ const depthAttentionSource = `
         for (int i = 0; i < K; i++) {
             x[i] = blocks[(size_t(i) * rows + row) * D + d];
         }
-        x[K] = partial[size_t(row) * D + d];
+        x[K] = NORM ? float(partial[size_t(row) * D + d]) * inv : float(partial[size_t(row) * D + d]);
         for (int j = 0; j < Q; j++) {
             float o = 0.0f;
             for (int i = 0; i < N; i++) {
@@ -200,8 +238,24 @@ func rowThreads(dim int) int {
 // float32, h is [B, L, H] float32, query is [H] or [Q, H] float32. The result
 // has the shape blockAttention returns.
 func (m *Model) fusedBlockAttention(query, blocks, h tensor.Array) (tensor.Array, error) {
-	if query.Dtype() != tensor.Float32 || h.Dtype() != tensor.Float32 {
+	return m.depthAttention(query, blocks, h, nil)
+}
+
+// fusedBlockAttentionNorm is fusedBlockAttention of h's unweighted RMS norm
+// with eps, bit-identical to normalizing h with unweightedRMSNorm first. h may
+// be float32 or bfloat16.
+func (m *Model) fusedBlockAttentionNorm(query, blocks, h tensor.Array, eps float32) (tensor.Array, error) {
+	return m.depthAttention(query, blocks, h, &eps)
+}
+
+func (m *Model) depthAttention(query, blocks, h tensor.Array, eps *float32) (tensor.Array, error) {
+	hdt := h.Dtype()
+	if query.Dtype() != tensor.Float32 || (hdt != tensor.Float32 && (eps == nil || hdt != tensor.BFloat16)) {
 		return nil, fmt.Errorf("inkling2: depth attention needs float32 inputs")
+	}
+	// Past 4096 MLX's RMSNorm loops over the row in another order.
+	if eps != nil && h.Shape()[len(h.Shape())-1] > 4096 {
+		return nil, fmt.Errorf("inkling2: normalizing depth attention needs hidden <= 4096")
 	}
 	// MLX elides a kernel fed a zero-size input, so an empty block stack
 	// must take the op-by-op path.
@@ -217,7 +271,7 @@ func (m *Model) fusedBlockAttention(query, blocks, h tensor.Array) (tensor.Array
 	kernelsMu.Lock()
 	if depthKernel == nil {
 		k, kerr := mlx.NewMetalKernel("depth_attention",
-			[]string{"blocks", "partial", "queries", "scale"},
+			[]string{"blocks", "partial", "queries", "scale", "eps"},
 			[]string{"out"}, depthAttentionSource, true, false)
 		if kerr != nil {
 			kernelsMu.Unlock()
@@ -268,8 +322,18 @@ func (m *Model) fusedBlockAttention(query, blocks, h tensor.Array) (tensor.Array
 			return nil, err
 		}
 	}
+	var epsV float32
+	if eps != nil {
+		epsV = *eps
+	}
+	if err := cfg.AddTemplateArgBool("NORM", eps != nil); err != nil {
+		return nil, err
+	}
+	if err := cfg.AddTemplateArgDtype("PT", mlx.Dtype(hdt)); err != nil {
+		return nil, err
+	}
 	outs, err := k.Apply([]*mlx.Array{
-		blocks.(*mlx.Array), h.(*mlx.Array), query.(*mlx.Array), m.o.scalar(scale).(*mlx.Array),
+		blocks.(*mlx.Array), h.(*mlx.Array), query.(*mlx.Array), m.o.scalar(scale).(*mlx.Array), m.o.scalar(epsV).(*mlx.Array),
 	}, cfg, s)
 	if err != nil {
 		return nil, fmt.Errorf("inkling2: depth attention: %w", err)
