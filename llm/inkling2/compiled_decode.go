@@ -172,6 +172,15 @@ func (m *Model) copyPrefillWindow(cd *compiledDecode, slot int, srcK, srcV tenso
 			}
 			buf = next
 		}
+		if n <= from {
+			// Nothing was copied: write a zero row so the buffer is
+			// allocated rather than a broadcast zero, which the in-place
+			// row write needs.
+			if buf, err = m.materializeZeros(buf); err != nil {
+				freeArr(bufs[0])
+				return fmt.Errorf("inkling2: compiled decode: alloc kv buf: %w", err)
+			}
+		}
 		if err := buf.Eval(); err != nil {
 			buf.Free()
 			freeArr(bufs[0])
@@ -181,6 +190,21 @@ func (m *Model) copyPrefillWindow(cd *compiledDecode, slot int, srcK, srcV tenso
 	}
 	cd.kBufs[slot], cd.vBufs[slot] = bufs[0], bufs[1]
 	return nil
+}
+
+// materializeZeros turns a broadcast zero buffer [1, heads, len, D] into an
+// allocated one, consuming buf.
+func (m *Model) materializeZeros(buf tensor.Array) (tensor.Array, error) {
+	shape := buf.Shape()
+	row, err := m.b.Zeros([]int{shape[0], shape[1], 1, shape[3]}, buf.Dtype(), m.s)
+	if err != nil {
+		buf.Free()
+		return nil, err
+	}
+	out, err := m.b.SliceUpdate(buf, row, []int{0, 0, 0, 0}, []int{shape[0], shape[1], 1, shape[3]}, m.s)
+	row.Free()
+	buf.Free()
+	return out, err
 }
 
 // compiledDecodePlaceholders allocates the trace inputs.

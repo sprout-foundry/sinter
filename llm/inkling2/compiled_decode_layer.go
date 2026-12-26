@@ -263,34 +263,25 @@ func (m *Model) compiledAttention(st *compiledState, lw *layerWeights, qIn, kIn,
 	defer vFlat.Free()
 	k, v = kFlat, vFlat
 
-	// Scatter the new row(s) into the fixed-capacity buffers. A full slot
-	// takes the rows contiguously at pos0. A ring slot writes one row at a
-	// time at its own residue, since consecutive rows may wrap the ring.
+	// A single-row decode step writes in place, and the buffers are the
+	// step's own inputs, retained so the state handed back owns them like a
+	// scattered copy.
 	var kBuf, vBuf tensor.Array
-	if lw.isLocal {
-		if st.rows == 1 {
-			kBuf, err = m.writeRow(st.kBufs[slot], k, st.ringWriteAt)
-		} else {
-			kBuf, err = m.writeRingRows(st.kBufs[slot], k, st.ringWriteAt, st.rows)
+	if st.rows == 1 && kvWriteInPlace {
+		at := st.writeAt
+		if lw.isLocal {
+			at = st.ringWriteAt
 		}
-	} else {
-		kBuf, err = m.writeRow(st.kBufs[slot], k, st.writeAt)
-	}
-	if err != nil {
-		return nil, fmt.Errorf("k scatter: %w", err)
-	}
-	if lw.isLocal {
-		if st.rows == 1 {
-			vBuf, err = m.writeRow(st.vBufs[slot], v, st.ringWriteAt)
-		} else {
-			vBuf, err = m.writeRingRows(st.vBufs[slot], v, st.ringWriteAt, st.rows)
+		qAfter, err := m.writeKVRowInPlace(st.kBufs[slot], st.vBufs[slot], k, v, at, q)
+		if err != nil {
+			return nil, fmt.Errorf("kv write: %w", err)
 		}
-	} else {
-		vBuf, err = m.writeRow(st.vBufs[slot], v, st.writeAt)
-	}
-	if err != nil {
-		kBuf.Free()
-		return nil, fmt.Errorf("v scatter: %w", err)
+		defer qAfter.Free()
+		q = qAfter
+		kBuf = mlx.RetainArray(st.kBufs[slot].(*mlx.Array))
+		vBuf = mlx.RetainArray(st.vBufs[slot].(*mlx.Array))
+	} else if kBuf, vBuf, err = m.scatterKV(st, lw, slot, k, v); err != nil {
+		return nil, err
 	}
 	st.kBufs[slot] = kBuf
 	st.vBufs[slot] = vBuf
@@ -505,6 +496,31 @@ func (m *Model) relativeBiasTensorPos(st *compiledState, a *attnWeights, lw *lay
 		gathered = zeroed
 	}
 	return m.b.Add(gathered, band, m.s)
+}
+
+// scatterKV writes the new row(s) into copies of the slot's fixed-capacity
+// buffers. A full slot takes the rows contiguously at pos0. A ring slot
+// writes one row at a time at its own residue, since consecutive rows may
+// wrap the ring.
+func (m *Model) scatterKV(st *compiledState, lw *layerWeights, slot int, k, v tensor.Array) (kBuf, vBuf tensor.Array, err error) {
+	write := func(buf, row tensor.Array) (tensor.Array, error) {
+		switch {
+		case !lw.isLocal:
+			return m.writeRow(buf, row, st.writeAt)
+		case st.rows == 1:
+			return m.writeRow(buf, row, st.ringWriteAt)
+		default:
+			return m.writeRingRows(buf, row, st.ringWriteAt, st.rows)
+		}
+	}
+	if kBuf, err = write(st.kBufs[slot], k); err != nil {
+		return nil, nil, fmt.Errorf("k scatter: %w", err)
+	}
+	if vBuf, err = write(st.vBufs[slot], v); err != nil {
+		kBuf.Free()
+		return nil, nil, fmt.Errorf("v scatter: %w", err)
+	}
+	return kBuf, vBuf, nil
 }
 
 // writeRow writes a [1, heads, 1, dim] row into a K/V buffer at the sequence
