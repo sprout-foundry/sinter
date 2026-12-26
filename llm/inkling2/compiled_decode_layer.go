@@ -196,6 +196,10 @@ func (m *Model) compiledRunLayer(st *compiledState, lw *layerWeights, h, blocks,
 	kernel := lw.postMLPConv.Shape()[1]
 	var mlpConv, newPostMLP tensor.Array
 	if st.rows == 1 && scratchBarrier == nil {
+		mix := expertMix{convWeight: lw.postMLPConv, state: mlpWindow, res: residual, kernel: kernel, dtype: m.dtype}
+		mlpConv, newPostMLP, _ = m.moeOneTokenMix(lw.mlp, normed, routerLogits, mix)
+	}
+	if mlpConv == nil && st.rows == 1 && scratchBarrier == nil {
 		if down, weights, merr := m.moeOneToken(lw.mlp, normed, routerLogits); merr == nil {
 			mlpConv, newPostMLP, err = m.convStepMix(down, weights, lw.postMLPConv, mlpWindow, residual, kernel, m.dtype)
 			down.Free()

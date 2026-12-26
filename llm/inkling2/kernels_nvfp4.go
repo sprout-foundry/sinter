@@ -4,6 +4,7 @@ package inkling2
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"sync"
 
@@ -37,9 +38,9 @@ const nvfp4MatVecSource = `
   const int sub = simd_lane % LPR;
   const int slot = simd_lane / LPR;
   const int tg = threadgroup_position_in_grid.x;
-  const int tile = tg % (N / BN);
-  const int pair = tg / (N / BN);
-  const int row0 = tile * BN + simdgroup_index_in_threadgroup * ROWS_PER_SIMD + slot * R;
+  const int tile = MIX ? tg : tg % (N / BN);
+  const int pair = MIX ? int(simdgroup_index_in_threadgroup) : tg / (N / BN);
+  const int row0 = tile * BN + (MIX ? 0 : int(simdgroup_index_in_threadgroup) * ROWS_PER_SIMD) + slot * R;
 
   const uint e = uint(idx[pair]);
   const device uint32_t* we = w + (size_t)e * N * WROW;
@@ -122,9 +123,9 @@ const mxfp8MatVecSource = `
   const int sub = simd_lane % LPR;
   const int slot = simd_lane / LPR;
   const int tg = threadgroup_position_in_grid.x;
-  const int tile = tg % (N / BN);
-  const int pair = tg / (N / BN);
-  const int row0 = tile * BN + simdgroup_index_in_threadgroup * ROWS_PER_SIMD + slot * R;
+  const int tile = MIX ? tg : tg % (N / BN);
+  const int pair = MIX ? int(simdgroup_index_in_threadgroup) : tg / (N / BN);
+  const int row0 = tile * BN + (MIX ? 0 : int(simdgroup_index_in_threadgroup) * ROWS_PER_SIMD) + slot * R;
 
   const uint e = uint(idx[pair]);
   const device uint32_t* we = w + (size_t)e * N * WROW;
@@ -178,6 +179,42 @@ const nvfp4StoreSource = `
     #pragma unroll
     for (int r = 0; r < R; r++) {
       out[(size_t)pair * N + row0 + r] = T(result[r]);
+    }
+  }
+`
+
+// nvfp4MixStoreSource ends the down matvec with convStepMixSource for its
+// rows: with MIX each threadgroup holds one simdgroup per pair over the same
+// BN rows, so the pairs' outputs meet in threadgroup memory and are summed
+// and convolved there in convStepMixSource's order.
+//
+// mixW [P] float32, state [CK-1, N] float32, cw [N, CK] dtype CW, resIn
+// [N], denom [1]; out [N] OutT, nextState [CK-1, N] float32.
+const nvfp4MixStoreSource = `
+  threadgroup float ys[P][BN];
+  if (sub == 0) {
+    #pragma unroll
+    for (int r = 0; r < R; r++) {
+      ys[pair][slot * R + r] = result[r];
+    }
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  const uint t = thread_position_in_threadgroup.x;
+  if (t < uint(BN)) {
+    const int c = tile * BN + int(t);
+    float xv = 0.0f;
+    for (int p = 0; p < P; p++) {
+      xv += mixW[p] * ys[p][t];
+    }
+    float acc = 0.0f;
+    for (int j = 0; j < CK; j++) {
+      float tap = j == CK - 1 ? xv : state[j * N + c];
+      acc += float(cw[c * CK + j]) * tap;
+    }
+    float res = RES ? float(resIn[c]) : 0.0f;
+    out[c] = OutT((acc + xv) * denom[0] + res);
+    for (int j = 0; j < CK - 1; j++) {
+      nextState[j * N + c] = j == CK - 2 ? xv : state[(j + 1) * N + c];
     }
   }
 `
@@ -252,33 +289,44 @@ func (m *Model) fusedNvfp4GatherSwiglu(x, w, scales, global, idx tensor.Array, g
 // experts with group 32 and no global scale, ending in the SwiGLU when caps
 // holds the gate and up softcaps.
 func (m *Model) nvfp4GatherMatVec(x, w, scales, global, idx tensor.Array, groupSize, bits int, mode string, caps []tensor.Array) tensor.Array {
+	out, _ := m.nvfp4GatherMatVecWith(x, w, scales, global, idx, groupSize, bits, mode, caps, nil)
+	return out
+}
+
+// nvfp4GatherMatVecWith is nvfp4GatherMatVec, or with mix the down matvec
+// and its convStepMix in one kernel, returning the conv's output [1, 1, N]
+// and next state [1, kernel-1, N].
+func (m *Model) nvfp4GatherMatVecWith(x, w, scales, global, idx tensor.Array, groupSize, bits int, mode string, caps []tensor.Array, mix *expertMix) (tensor.Array, tensor.Array) {
 	nv := mode == "nvfp4" && bits == 4 && groupSize == 16 && global != nil
 	mx := mode == "mxfp8" && bits == 8 && groupSize == 32 && global == nil
 	if !nv && !mx {
-		return nil
+		return nil, nil
 	}
 	if x.Dtype() != tensor.BFloat16 && x.Dtype() != tensor.Float32 {
-		return nil
+		return nil, nil
 	}
 	ws, ss, xs, is := w.Shape(), scales.Shape(), x.Shape(), idx.Shape()
 	if len(ws) != 3 || len(ss) != 3 || len(xs) != 2 || len(is) != 1 {
-		return nil
+		return nil, nil
 	}
 	K, N, P := ws[2]*32/bits, ws[1], is[0]
 	xrows := xs[0]
 	if xs[1] != K || ss[1] != N || ss[2] != K/groupSize || P == 0 || N%16 != 0 || K%groupSize != 0 {
-		return nil
+		return nil, nil
 	}
 	// Either one x row for every pair, or one per pair.
 	if !(xrows == 1 || xrows == P) || P%xrows != 0 {
-		return nil
+		return nil, nil
 	}
 	if (idx.Dtype() != tensor.UInt32 && idx.Dtype() != tensor.Int32) || (nv && global.Shape()[0] != ws[0]) {
-		return nil
+		return nil, nil
+	}
+	if mix != nil && !m.expertMixFits(mix, x, N, P) {
+		return nil, nil
 	}
 	_, st, err := m.kernelBackend()
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 
 	swiglu := caps != nil
@@ -287,10 +335,14 @@ func (m *Model) nvfp4GatherMatVec(x, w, scales, global, idx tensor.Array, groupS
 		{false, false}: mxfp8DownTiling, {false, true}: mxfp8GateUpTiling,
 	}[[2]bool{nv, swiglu}]
 	bn := t.rows()
-	if N%bn != 0 || K%t.vpt != 0 {
-		return nil
+	threads := 64
+	if mix != nil {
+		bn, threads = bn/2, 32*P
 	}
-	key := fmt.Sprintf("%s_%d_%d_%d_%d_%v_%v", mode, K, N, P, xrows, x.Dtype(), swiglu)
+	if N%bn != 0 || K%t.vpt != 0 {
+		return nil, nil
+	}
+	key := fmt.Sprintf("%s_%d_%d_%d_%d_%v_%v_%v", mode, K, N, P, xrows, x.Dtype(), swiglu, mix != nil)
 	nvfp4KernelsMu.Lock()
 	defer nvfp4KernelsMu.Unlock()
 	k, ok := nvfp4Kernels[key]
@@ -299,14 +351,19 @@ func (m *Model) nvfp4GatherMatVec(x, w, scales, global, idx tensor.Array, groupS
 		if mx {
 			inputs, src = []string{"w", "scales", "x", "idx"}, mxfp8MatVecSource
 		}
-		if swiglu {
+		outputs := []string{"out"}
+		switch {
+		case swiglu:
 			inputs, src = append(inputs, "gateCap", "upCap"), src+nvfp4SwigluStoreSource
-		} else {
+		case mix != nil:
+			inputs, outputs = append(inputs, "mixW", "state", "cw", "resIn", "denom"), append(outputs, "nextState")
+			src += nvfp4MixStoreSource
+		default:
 			src += nvfp4StoreSource
 		}
-		k, err = mlx.NewMetalKernel("gather_matvec_"+key, inputs, []string{"out"}, src, true, false)
+		k, err = mlx.NewMetalKernel("gather_matvec_"+key, inputs, outputs, src, true, false)
 		if err != nil {
-			return nil
+			return nil, nil
 		}
 		nvfp4Kernels[key] = k
 	}
@@ -316,26 +373,35 @@ func (m *Model) nvfp4GatherMatVec(x, w, scales, global, idx tensor.Array, groupS
 	if swiglu {
 		outN = N / 2
 	}
-	outShape := []int{P, outN}
-	if err := cfg.AddOutputArg(outShape, mlx.Dtype(x.Dtype())); err != nil {
-		return nil
+	grid := N / bn * P * 64
+	if mix != nil {
+		grid = N / bn * threads
+		if cfg.AddOutputArg([]int{1, 1, N}, mlx.Dtype(mix.dtype)) != nil || cfg.AddOutputArg([]int{1, mix.kernel - 1, N}, mlx.Float32) != nil {
+			return nil, nil
+		}
+	} else if err := cfg.AddOutputArg([]int{P, outN}, mlx.Dtype(x.Dtype())); err != nil {
+		return nil, nil
 	}
-	if err := cfg.SetGrid(N/bn*P*64, 1, 1); err != nil {
-		return nil
+	if err := cfg.SetGrid(grid, 1, 1); err != nil {
+		return nil, nil
 	}
-	if err := cfg.SetThreadGroup(64, 1, 1); err != nil {
-		return nil
+	if err := cfg.SetThreadGroup(threads, 1, 1); err != nil {
+		return nil, nil
 	}
 	if err := cfg.AddTemplateArgDtype("T", mlx.Dtype(x.Dtype())); err != nil {
-		return nil
+		return nil, nil
 	}
+	rowsPerSimd := 32 / t.lpr * t.r
 	for _, a := range []struct {
 		name string
 		v    int
-	}{{"BN", bn}, {"ROWS_PER_SIMD", bn / 2}, {"LPR", t.lpr}, {"R", t.r}, {"VPT", t.vpt}, {"K", K}, {"N", N}, {"P", P}, {"ROWS", xrows}} {
+	}{{"BN", bn}, {"ROWS_PER_SIMD", rowsPerSimd}, {"LPR", t.lpr}, {"R", t.r}, {"VPT", t.vpt}, {"K", K}, {"N", N}, {"P", P}, {"ROWS", xrows}} {
 		if err := cfg.AddTemplateArgInt(a.name, a.v); err != nil {
-			return nil
+			return nil, nil
 		}
+	}
+	if err := cfg.AddTemplateArgBool("MIX", mix != nil); err != nil {
+		return nil, nil
 	}
 	in := []*mlx.Array{w.(*mlx.Array), scales.(*mlx.Array), x.(*mlx.Array), idx.(*mlx.Array)}
 	if nv {
@@ -344,15 +410,53 @@ func (m *Model) nvfp4GatherMatVec(x, w, scales, global, idx tensor.Array, groupS
 	for _, c := range caps {
 		in = append(in, c.(*mlx.Array))
 	}
+	if mix != nil {
+		res := mix.res
+		if res == nil {
+			if res, err = m.zeroVec(N); err != nil {
+				return nil, nil
+			}
+		}
+		for _, err := range []error{
+			cfg.AddTemplateArgInt("CK", mix.kernel),
+			cfg.AddTemplateArgBool("RES", mix.res != nil),
+			cfg.AddTemplateArgDtype("CW", mlx.Dtype(mix.convWeight.Dtype())),
+			cfg.AddTemplateArgDtype("OutT", mlx.Dtype(mix.dtype)),
+		} {
+			if err != nil {
+				return nil, nil
+			}
+		}
+		denom := float32(1.0 / math.Sqrt(float64(mix.kernel+1)))
+		in = append(in, mix.mixW.(*mlx.Array), mix.state.(*mlx.Array), mix.convWeight.(*mlx.Array), res.(*mlx.Array), m.o.scalar(denom).(*mlx.Array))
+	}
 	outs, err := k.Apply(in, cfg, st)
 	if err != nil {
-		return nil
+		return nil, nil
+	}
+	if mix != nil {
+		return outs[0], outs[1]
 	}
 	out := tensor.Array(outs[0])
 	r, rerr := m.b.Reshape(out, []int{1, P, 1, outN}, m.s)
 	out.Free()
 	if rerr != nil {
-		return nil
+		return nil, nil
 	}
-	return r
+	return r, nil
+}
+
+// expertMixFits reports whether mix can follow the down matvec of P pairs
+// with N outputs from fp32 rows x.
+func (m *Model) expertMixFits(mix *expertMix, x tensor.Array, n, p int) bool {
+	if x.Dtype() != tensor.Float32 || p > 32 || mix.mixW.Size() != p || mix.mixW.Dtype() != tensor.Float32 || mix.state == nil || mix.kernel < 2 {
+		return false
+	}
+	if st := mix.state.Shape(); len(st) != 3 || st[1] != mix.kernel-1 || st[2] != n || mix.state.Dtype() != tensor.Float32 {
+		return false
+	}
+	if cs := mix.convWeight.Shape(); len(cs) != 3 || cs[0] != n || cs[1] != mix.kernel || cs[2] != 1 {
+		return false
+	}
+	return mix.res == nil || mix.res.Size() == n
 }

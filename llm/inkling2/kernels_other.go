@@ -21,6 +21,10 @@ func (m *Model) fusedMessageGates3(gates [3]*messageGateWeights, xs [3]tensor.Ar
 	return nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
 }
 
+func (m *Model) nvfp4GatherMatVecWith(x, w, scales, global, idx tensor.Array, groupSize, bits int, mode string, caps []tensor.Array, mix *expertMix) (tensor.Array, tensor.Array) {
+	return nil, nil
+}
+
 func (m *Model) routerNorm(w, x, normWeight tensor.Array, eps float32) (logits, normed tensor.Array, err error) {
 	return nil, nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
 }

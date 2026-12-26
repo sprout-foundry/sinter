@@ -401,6 +401,61 @@ func (m *Model) moeOneToken(mw *moeWeights, x, logits tensor.Array) (down, weigh
 	return down, weights, nil
 }
 
+// expertMix is the convStepMix that follows a one-token down projection:
+// the routing weights mixW [1, P], the post-MLP conv weight [N, kernel, 1]
+// and state [1, kernel-1, N], the residual [1, 1, N] or nil, and the
+// output dtype.
+type expertMix struct {
+	mixW, convWeight, state, res tensor.Array
+	kernel                       int
+	dtype                        tensor.Dtype
+}
+
+// moeOneTokenMix is moeOneToken followed by convStepMix with mix's conv,
+// the weighted sum running inside the down projection's kernel. It returns
+// the conv's output and next state, or an error when the experts do not
+// take the fused kernels; mix.mixW is filled in here.
+func (m *Model) moeOneTokenMix(mw *moeWeights, x, logits tensor.Array, mix expertMix) (out, next tensor.Array, err error) {
+	if noFusedExpert || mw.down.mode != mw.gateUp.mode || !(mw.down.mode == "nvfp4" && mw.down.globalSc != nil || mw.down.mode == "mxfp8" && mw.down.globalSc == nil) {
+		return nil, nil, fmt.Errorf("inkling2: experts do not take the fused down mix")
+	}
+	shape := x.Shape()
+	flat, err := m.b.Reshape(x, []int{1, shape[len(shape)-1]}, m.s)
+	if err != nil {
+		return nil, nil, fmt.Errorf("moe reshape: %w", err)
+	}
+	defer flat.Free()
+	idx, weights, err := m.moeRouteLogits(mw, flat, logits)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer idx.Free()
+	defer weights.Free()
+	act := m.fusedGatherExpertSwiglu(flat, mw.gateUp, idx)
+	if act == nil {
+		return nil, nil, fmt.Errorf("inkling2: gate_up does not take the fused kernel")
+	}
+	defer act.Free()
+	p := idx.Size()
+	e := mw.down
+	rows, err := m.b.Reshape(act, []int{p, act.Size() / p}, m.s)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Free()
+	pairs, err := m.b.Reshape(idx, []int{p}, m.s)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer pairs.Free()
+	mix.mixW = weights
+	out, next = m.nvfp4GatherMatVecWith(rows, e.packed, e.scales, e.globalSc, pairs, e.groupSize, e.bits, e.mode, nil, &mix)
+	if out == nil {
+		return nil, nil, fmt.Errorf("inkling2: down does not take the fused mix kernel")
+	}
+	return out, next, nil
+}
+
 // fusedExpertFits reports whether gatherExpert would run the expert
 // through the fused NVFP4 matvec, given the expert's weights alone.
 func (m *Model) fusedExpertFits(e *expertWeight) bool {
