@@ -61,8 +61,19 @@ const routerNormSource = `
     }
     const device float* wp = w + size_t(e) * H;
     float acc = 0.0f;
-    for (int d = lane; d < H; d += 32) {
-        acc += (nw[d] * (x[d] * inv)) * wp[d];
+    if (H % 4 == 0) {
+        const device float4* x4 = (const device float4*)x;
+        const device float4* n4 = (const device float4*)nw;
+        const device float4* w4 = (const device float4*)wp;
+        for (int i = lane; i < H / 4; i += 32) {
+            float4 xv = n4[i] * (x4[i] * inv);
+            float4 wv = w4[i];
+            acc += xv.x * wv.x + xv.y * wv.y + xv.z * wv.z + xv.w * wv.w;
+        }
+    } else {
+        for (int d = lane; d < H; d += 32) {
+            acc += (nw[d] * (x[d] * inv)) * wp[d];
+        }
     }
     logits[e] = simd_sum(acc);
 `
