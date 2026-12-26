@@ -35,6 +35,10 @@ func (m *Model) project(l *llm.Linear, x tensor.Array) (tensor.Array, error) {
 	return l.Forward(x, m.b, m.s)
 }
 
+func (m *Model) vocabLogits(h tensor.Array) (tensor.Array, error) {
+	return m.logitsW.Logits(h, m.b, m.s)
+}
+
 func (m *Model) fusedExpertRouting(logits, bias tensor.Array, topK int, routeScale float32) (tensor.Array, tensor.Array, error) {
 	return nil, nil, fmt.Errorf("inkling2: fused kernels need the Metal backend")
 }

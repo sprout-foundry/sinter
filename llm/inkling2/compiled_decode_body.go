@@ -517,13 +517,7 @@ func (m *Model) logitsFromHiddenRows(h, blocks tensor.Array, rows int) (tensor.A
 		return nil, fmt.Errorf("inkling2: final norm: %w", err)
 	}
 	defer h.Free()
-	if w, sc, bi, gs, bits, mode := m.logitsW.Quantized(); useMatvec4 && w != nil && h.Size() == h.Shape()[len(h.Shape())-1] {
-		out := append(append([]int(nil), h.Shape()[:len(h.Shape())-1]...), w.Shape()[0])
-		if logits := m.matvec4Raw(w, sc, bi, gs, bits, mode, h, out); logits != nil {
-			return logits, nil
-		}
-	}
-	return m.logitsW.Logits(h, m.b, m.s)
+	return m.vocabLogits(h)
 }
 
 // scratchVisitLimit bounds the visits scratchVisitHook observes (tests).

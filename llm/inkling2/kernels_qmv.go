@@ -290,5 +290,17 @@ func (m *Model) project(l *llm.Linear, x tensor.Array) (tensor.Array, error) {
 	return l.Forward(x, m.b, m.s)
 }
 
+// vocabLogits is the vocabulary head over h, through matvec4 for one fp32
+// row.
+func (m *Model) vocabLogits(h tensor.Array) (tensor.Array, error) {
+	if w, sc, bi, gs, bits, mode := m.logitsW.Quantized(); useMatvec4 && w != nil && h.Dtype() == tensor.Float32 && h.Size() == h.Shape()[len(h.Shape())-1] {
+		out := append(append([]int(nil), h.Shape()[:len(h.Shape())-1]...), w.Shape()[0])
+		if logits := m.matvec4Raw(w, sc, bi, gs, bits, mode, h, out); logits != nil {
+			return logits, nil
+		}
+	}
+	return m.logitsW.Logits(h, m.b, m.s)
+}
+
 // useMatvec4 routes project's single rows through matvec4.
 var useMatvec4 = true

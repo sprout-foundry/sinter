@@ -367,7 +367,7 @@ func (m *Model) logitsFromHidden(h, blocks tensor.Array, seqLen int, cache *llm.
 	}
 	defer last.Free()
 
-	logits, err := m.logitsW.Logits(last, m.b, m.s)
+	logits, err := m.vocabLogits(last)
 	if err != nil {
 		return nil, fmt.Errorf("inkling2: logits: %w", err)
 	}
