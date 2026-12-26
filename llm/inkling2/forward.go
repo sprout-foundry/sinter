@@ -492,33 +492,44 @@ func (m *Model) runLayer(lw *layerWeights, h, blocks, messages, pos tensor.Array
 	}
 	defer attnOut.Free()
 
-	postAttnState := cs.attnPost
-	cs.attnPost = nil
-	attnOut, cs.attnPost, err = m.shortConv(attnOut, lw.postAttnConv, postAttnState, seqLen, nil)
-	freeArr(postAttnState)
-	if err != nil {
-		return nil, nil, fmt.Errorf("post_attention_convolution: %w", err)
-	}
-	convOut := attnOut
-	defer convOut.Free()
-
 	// A block boundary appends its pre-attention state as a snapshot and
 	// leaves the running residual alone; other layers add the attention
-	// output to it.
-	residual := convOut
+	// output to it, inside the conv kernel on prefill.
+	boundary := cfg.isBlockBoundary(lw.index)
+	postAttnState := cs.attnPost
+	cs.attnPost = nil
+	var residual tensor.Array
+	if seqLen > 1 && !boundary {
+		residual, cs.attnPost, err = m.shortConvAdd(attnOut, lw.postAttnConv, postAttnState, blockResidual, seqLen, tensor.Float32)
+		freeArr(postAttnState)
+		if err != nil {
+			return nil, nil, fmt.Errorf("post_attention_convolution: %w", err)
+		}
+		defer residual.Free()
+	} else {
+		convOut, next, err := m.shortConv(attnOut, lw.postAttnConv, postAttnState, seqLen, nil)
+		cs.attnPost = next
+		freeArr(postAttnState)
+		if err != nil {
+			return nil, nil, fmt.Errorf("post_attention_convolution: %w", err)
+		}
+		defer convOut.Free()
+		residual = convOut
+		if !boundary {
+			sum, err := m.b.Add(blockResidual, convOut, m.s)
+			if err != nil {
+				return nil, nil, fmt.Errorf("residual add: %w", err)
+			}
+			residual = sum
+			defer sum.Free()
+		}
+	}
 	var newBlocks tensor.Array
-	if cfg.isBlockBoundary(lw.index) {
+	if boundary {
 		newBlocks, err = m.appendBlock(blocks, normedResidual)
 		if err != nil {
 			return nil, nil, err
 		}
-	} else {
-		sum, err := m.b.Add(blockResidual, convOut, m.s)
-		if err != nil {
-			return nil, nil, fmt.Errorf("residual add: %w", err)
-		}
-		residual = sum
-		defer sum.Free()
 	}
 
 	mlpBlocks := blocks
@@ -565,24 +576,32 @@ func (m *Model) runLayer(lw *layerWeights, h, blocks, messages, pos tensor.Array
 	}
 	defer mlpOut.Free()
 
-	postMLPState := cs.mlpPost
-	cs.mlpPost = nil
-	mlpOut, cs.mlpPost, err = m.shortConv(mlpOut, lw.postMLPConv, postMLPState, seqLen, nil)
-	freeArr(postMLPState)
-	if err != nil {
-		freeArr(newBlocks)
-		return nil, nil, fmt.Errorf("post_mlp_convolution: %w", err)
-	}
-	defer mlpOut.Free()
-
-	out, err := m.b.Add(residual, mlpOut, m.s)
-	if err != nil {
-		freeArr(newBlocks)
-		return nil, nil, fmt.Errorf("mlp residual add: %w", err)
-	}
-
 	// The reference returns each layer's state in the model dtype, so the
 	// inter-layer residual stream is bf16, not fp32.
+	postMLPState := cs.mlpPost
+	cs.mlpPost = nil
+	var out tensor.Array
+	if seqLen > 1 {
+		out, cs.mlpPost, err = m.shortConvAdd(mlpOut, lw.postMLPConv, postMLPState, residual, seqLen, m.dtype)
+		freeArr(postMLPState)
+		if err != nil {
+			freeArr(newBlocks)
+			return nil, nil, fmt.Errorf("post_mlp_convolution: %w", err)
+		}
+	} else {
+		conv, next, err := m.shortConv(mlpOut, lw.postMLPConv, postMLPState, seqLen, nil)
+		cs.mlpPost = next
+		freeArr(postMLPState)
+		if err != nil {
+			freeArr(newBlocks)
+			return nil, nil, fmt.Errorf("post_mlp_convolution: %w", err)
+		}
+		defer conv.Free()
+		if out, err = m.b.Add(residual, conv, m.s); err != nil {
+			freeArr(newBlocks)
+			return nil, nil, fmt.Errorf("mlp residual add: %w", err)
+		}
+	}
 	if m.dtype != tensor.Float32 && out.Dtype() != m.dtype {
 		cast, cerr := m.b.AsType(out, m.dtype, m.s)
 		out.Free()

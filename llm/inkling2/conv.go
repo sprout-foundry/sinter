@@ -22,8 +22,42 @@ func (m *Model) shortConv(x, weight, state tensor.Array, seqLen int, outShape []
 		if out, next, err := m.convStep(x, weight, state, nil, weight.Shape()[1], outShape); err == nil {
 			return out, next, nil
 		}
+	} else if outShape == nil {
+		if out, next, err := m.convPrefill(x, weight, state, nil, tensor.Float32); err == nil {
+			return out, next, nil
+		}
 	}
 	return m.shortConvOps(x, weight, state, seqLen)
+}
+
+// shortConvAdd is shortConv with res added to the output, which is cast to
+// dt: the residual adds after the post-attention and post-MLP convs.
+func (m *Model) shortConvAdd(x, weight, state, res tensor.Array, seqLen int, dt tensor.Dtype) (tensor.Array, tensor.Array, error) {
+	if seqLen > 1 {
+		if out, next, err := m.convPrefill(x, weight, state, res, dt); err == nil {
+			return out, next, nil
+		}
+	}
+	conv, next, err := m.shortConv(x, weight, state, seqLen, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer conv.Free()
+	sum, err := m.b.Add(res, conv, m.s)
+	if err != nil {
+		next.Free()
+		return nil, nil, fmt.Errorf("conv residual add: %w", err)
+	}
+	if sum.Dtype() == dt {
+		return sum, next, nil
+	}
+	defer sum.Free()
+	cast, err := m.b.AsType(sum, dt, m.s)
+	if err != nil {
+		next.Free()
+		return nil, nil, err
+	}
+	return cast, next, nil
 }
 
 // shortConvRows is shortConv for the compiled step's few query rows, whose
