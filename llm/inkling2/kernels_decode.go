@@ -261,6 +261,37 @@ const messageUpMixSource = `
     out[c] = (1.0f - f) * x[c] + g * msg[c];
 `
 
+// relBiasSource is the one-query relative bias in one kernel: each head's
+// relative row scaled and L2-clipped as l2ClipSource does, projected onto
+// the bank column at each key's distance, zeroed outside the bank, plus the
+// band mask. One thread per (head, key); the 16-value row is recomputed by
+// each, which costs less than the two launches it replaces.
+//
+// rel [H, D] float32, scale [H, D] dtype ST, thresh [1], tau [1],
+// proj [D, R] dtype PT, idx [N] int32, inRange [N], band [N] float32;
+// out [H, N] float32.
+const relBiasSource = `
+    uint i = thread_position_in_grid.x;
+    if (i >= H * N) {
+        return;
+    }
+    uint n = i % N;
+    uint h = i / N;
+    float v[D];
+    float ss = 0.0f;
+    for (int d = 0; d < D; d++) {
+        v[d] = rel[h * D + d] * float(scale[h * D + d]);
+        ss += v[d] * v[d];
+    }
+    float r = min(thresh[0] / (metal::sqrt(ss) + 1e-6f), 1.0f) * tau[0];
+    int col = idx[n];
+    float acc = 0.0f;
+    for (int d = 0; d < D; d++) {
+        acc += (v[d] * r) * float(proj[d * R + col]);
+    }
+    out[i] = acc * inRange[n] + band[n];
+`
+
 // biasGatherSource builds the additive attention mask for one query from
 // each head's relative-bias row: the bank column at each key's distance,
 // zeroed outside the bank, plus the band mask.
@@ -285,6 +316,7 @@ var (
 	msgGateKernel      *mlx.MetalKernel
 	msgDownKernel      *mlx.MetalKernel
 	convMixKernel      *mlx.MetalKernel
+	relBiasKernel      *mlx.MetalKernel
 	msgUpMixKernel     *mlx.MetalKernel
 	msgGateDownKernel  *mlx.MetalKernel
 	msgGateUpMixKernel *mlx.MetalKernel
@@ -666,6 +698,53 @@ func (m *Model) convStepMix(xs, mixW, weight, state, res tensor.Array, kernel in
 		return nil, nil, fmt.Errorf("inkling2: conv mix: %w", err)
 	}
 	return outs[0], outs[1], nil
+}
+
+// relBias is the one-query mask of relativeBiasTensorPos in one kernel:
+// rel [.., H*D] float32, scale [H, D], tau [1], proj [D, R], idx [1, 1, 1,
+// N] int32, inRange and band [1, 1, 1, N] float32. Returns [1, H, 1, N].
+func (m *Model) relBias(rel, scale, tau, proj, idx, inRange, band tensor.Array, threshold float32) (tensor.Array, error) {
+	ss, ps := scale.Shape(), proj.Shape()
+	if len(ss) != 2 || len(ps) != 2 || ps[0] != ss[1] || rel.Size() != ss[0]*ss[1] || rel.Dtype() != tensor.Float32 ||
+		tau.Size() != 1 || tau.Dtype() != tensor.Float32 {
+		return nil, fmt.Errorf("inkling2: rel bias shapes rel %v scale %v proj %v", rel.Shape(), ss, ps)
+	}
+	h, d, r, n := ss[0], ss[1], ps[1], idx.Size()
+	if inRange.Size() != n || band.Size() != n || idx.Dtype() != tensor.Int32 {
+		return nil, fmt.Errorf("inkling2: rel bias masks %v/%v for %d keys", inRange.Shape(), band.Shape(), n)
+	}
+	_, s, err := m.kernelBackend()
+	if err != nil {
+		return nil, err
+	}
+	k, err := m.rowKernel(&relBiasKernel, "rel_bias",
+		[]string{"rel", "scale", "thresh", "tau", "proj", "idx", "inRange", "band"}, []string{"out"}, relBiasSource)
+	if err != nil {
+		return nil, err
+	}
+	cfg := mlx.NewMetalKernelConfig()
+	defer cfg.Free()
+	for _, err := range []error{
+		cfg.AddOutputArg([]int{1, h, 1, n}, mlx.Float32),
+		cfg.SetGrid(h*n, 1, 1),
+		cfg.SetThreadGroup(256, 1, 1),
+		cfg.AddTemplateArgInt("H", h),
+		cfg.AddTemplateArgInt("D", d),
+		cfg.AddTemplateArgInt("R", r),
+		cfg.AddTemplateArgInt("N", n),
+		cfg.AddTemplateArgDtype("ST", mlx.Dtype(scale.Dtype())),
+		cfg.AddTemplateArgDtype("PT", mlx.Dtype(proj.Dtype())),
+	} {
+		if err != nil {
+			return nil, err
+		}
+	}
+	outs, err := k.Apply([]*mlx.Array{rel.(*mlx.Array), scale.(*mlx.Array), m.o.scalar(threshold).(*mlx.Array), tau.(*mlx.Array),
+		proj.(*mlx.Array), idx.(*mlx.Array), inRange.(*mlx.Array), band.(*mlx.Array)}, cfg, s)
+	if err != nil {
+		return nil, fmt.Errorf("inkling2: rel bias: %w", err)
+	}
+	return outs[0], nil
 }
 
 // fusedMessageGate is the whole message gate for one token in two kernels,

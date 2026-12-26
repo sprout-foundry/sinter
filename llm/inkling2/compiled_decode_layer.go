@@ -452,6 +452,20 @@ func (m *Model) relativeBiasTensorPos(st *compiledState, a *attnWeights, lw *lay
 	cfg := m.cfg
 	o := m.o
 
+	band := st.fullBand
+	idx, inRange := st.distIdx, st.distMask
+	tau := st.tau
+	if lw.isLocal {
+		band = st.ringBand
+		idx, inRange = st.ringDistIdx, st.ringOnes
+		tau = o.scalar(1)
+	}
+	if st.rows == 1 && tau != nil {
+		if mask, err := m.relBias(relIn, a.relScale, tau, a.relProj, idx, inRange, band, float32(cfg.RelL2ClipThreshold)); err == nil {
+			return mask, nil
+		}
+	}
+
 	rel, err := m.b.Reshape(relIn, []int{1, st.rows, a.numHeads, cfg.DRel}, m.s)
 	if err != nil {
 		return nil, fmt.Errorf("rel reshape: %w", err)
@@ -476,12 +490,6 @@ func (m *Model) relativeBiasTensorPos(st *compiledState, a *attnWeights, lw *lay
 
 	// The gather kernel reads the bank row-major, [1, rows, H, R], and
 	// writes [1, H, rows, N].
-	band := st.fullBand
-	idx, inRange := st.distIdx, st.distMask
-	if lw.isLocal {
-		band = st.ringBand
-		idx, inRange = st.ringDistIdx, st.ringOnes
-	}
 	if mask, err := m.biasGather(logits, idx, inRange, band); err == nil {
 		return mask, nil
 	}
