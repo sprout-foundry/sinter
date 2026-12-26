@@ -621,6 +621,20 @@ func (m *Model) scatterKV(st *compiledState, lw *layerWeights, slot int, k, v te
 			return m.writeRingRows(buf, row, st.ringWriteAt, st.rows)
 		}
 	}
+	cast := func(row, buf tensor.Array) (tensor.Array, error) {
+		if row.Dtype() == buf.Dtype() {
+			return m.b.RetainArray(row), nil
+		}
+		return m.b.AsType(row, buf.Dtype(), m.s)
+	}
+	if k, err = cast(k, st.kBufs[slot]); err != nil {
+		return nil, nil, err
+	}
+	defer k.Free()
+	if v, err = cast(v, st.vBufs[slot]); err != nil {
+		return nil, nil, err
+	}
+	defer v.Free()
 	if kBuf, err = write(st.kBufs[slot], k); err != nil {
 		return nil, nil, fmt.Errorf("k scatter: %w", err)
 	}
@@ -814,6 +828,17 @@ func qkvRow(m *Model, qkv tensor.Array, i int) tensor.Array {
 // attendWithBias is the attention of compiledAttention through the
 // relative-bias mask and the backend's SDPA.
 func (m *Model) attendWithBias(st *compiledState, a *attnWeights, lw *layerWeights, in *attnInputs, q, kBuf, vBuf tensor.Array) (tensor.Array, error) {
+	// The attention ops take K/V in q's dtype.
+	for _, buf := range []*tensor.Array{&kBuf, &vBuf} {
+		if (*buf).Dtype() != q.Dtype() {
+			c, err := m.b.AsType(*buf, q.Dtype(), m.s)
+			if err != nil {
+				return nil, err
+			}
+			defer c.Free()
+			*buf = c
+		}
+	}
 	// Attention over the padded buffer under the causal + window mask. The
 	// bias is returned with the band mask already added.
 	mask, err := m.relativeBiasTensorPos(st, a, lw, in.rel)

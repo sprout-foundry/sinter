@@ -54,6 +54,11 @@ type compiledDecode struct {
 	streamM *mlx.Stream
 }
 
+// compiledKVDtype is the compiled decode step's K/V buffer dtype for an
+// fp32 prefill cache. K is L2-clipped and V RMS-normalized, so fp16 holds
+// them, and it halves the attention's reads, which grow with the context.
+var compiledKVDtype = tensor.Float16
+
 // PrepareCompiledDecode sizes the fixed-shape buffers from the just-prefilled
 // cache, traces the decode step, and compiles it.
 func (m *Model) PrepareCompiledDecode(promptLen, maxTokens int, cache *llm.KVCache) error {
@@ -147,7 +152,11 @@ func (m *Model) copyPrefillWindow(cd *compiledDecode, slot int, srcK, srcV tenso
 
 	bufs := [2]tensor.Array{}
 	for i, src := range []tensor.Array{srcK, srcV} {
-		buf, err := m.b.Zeros([]int{shape[0], shape[1], size, shape[3]}, src.Dtype(), m.s)
+		dt := src.Dtype()
+		if src.Dtype() == tensor.Float32 {
+			dt = compiledKVDtype
+		}
+		buf, err := m.b.Zeros([]int{shape[0], shape[1], size, shape[3]}, dt, m.s)
 		if err != nil {
 			freeArr(bufs[0])
 			return fmt.Errorf("inkling2: compiled decode: alloc kv buf: %w", err)
@@ -157,6 +166,11 @@ func (m *Model) copyPrefillWindow(cd *compiledDecode, slot int, srcK, srcV tenso
 				continue
 			}
 			part, err := m.b.Slice(src, []int{0, 0, sp.from - offset, 0}, []int{shape[0], shape[1], sp.to - offset, shape[3]}, []int{1, 1, 1, 1}, m.s)
+			if err == nil && dt != src.Dtype() {
+				cast, cerr := m.b.AsType(part, dt, m.s)
+				part.Free()
+				part, err = cast, cerr
+			}
 			if err != nil {
 				buf.Free()
 				freeArr(bufs[0])

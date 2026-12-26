@@ -22,7 +22,7 @@ import (
 // key's bias is computed as relBiasSource does. The second kernel merges the
 // blocks' partial softmax sums the way MLX's two-pass attention does.
 
-// attnPartialSource: q [HQ, D] (unscaled), k, v [HKV, CAP, D] float32,
+// attnPartialSource: q [HQ, D] (unscaled), k, v [HKV, CAP, D] dtype KT,
 // sinks [HQ], rel [HQ, DR], rscale [HQ, DR] dtype ST,
 // thresh [1], tau [1], proj [DR, R] dtype PT, idx [N] int32, inRange [N],
 // band [N] float32 (0 or -1e9), qscale [1]; outputs po [HQ, B, D], pm,
@@ -76,8 +76,8 @@ const attnPartialSource = `
     for (int i = 0; i < PER; i++) {
         qv[i] = qscale[0] * float(q[h * D + lane * PER + i]);
     }
-    const device float* kb = k + (size_t(kvh) * CAP + n0) * D + lane * PER;
-    const device float* vb = v + (size_t(kvh) * CAP + n0) * D + lane * PER;
+    const device KT* kb = k + (size_t(kvh) * CAP + n0) * D + lane * PER;
+    const device KT* vb = v + (size_t(kvh) * CAP + n0) * D + lane * PER;
 
     float score[S];
     #pragma unroll
@@ -101,7 +101,7 @@ const attnPartialSource = `
             for (int t = 0; t < TK; t++) {
                 int jj = min(32 * sl + j0 + t, last);
                 for (int i = 0; i < PER; i++) {
-                    kr[t][i] = kb[jj * D + i];
+                    kr[t][i] = float(kb[jj * D + i]);
                 }
             }
             #pragma unroll
@@ -147,7 +147,7 @@ const attnPartialSource = `
             for (int t = 0; t < TK; t++) {
                 int jj = min(32 * sl + j0 + t, last);
                 for (int i = 0; i < PER; i++) {
-                    vv[t][i] = vb[jj * D + i];
+                    vv[t][i] = float(vb[jj * D + i]);
                 }
             }
             #pragma unroll
@@ -233,12 +233,15 @@ func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relPro
 		ss[0] != hq || rel.Size() != hq*ss[1] || ps[0] != ss[1] || tau.Size() != 1 {
 		return nil, fmt.Errorf("inkling2: decode attention inputs do not fit")
 	}
+	if kBuf.Dtype() != vBuf.Dtype() || (kBuf.Dtype() != tensor.Float32 && kBuf.Dtype() != tensor.Float16 && kBuf.Dtype() != tensor.BFloat16) {
+		return nil, fmt.Errorf("inkling2: decode attention K/V dtype %v", kBuf.Dtype())
+	}
 	for _, a := range []tensor.Array{q, sinks, rel} {
 		if a.Dtype() != tensor.Float32 && a.Dtype() != tensor.BFloat16 {
 			return nil, fmt.Errorf("inkling2: decode attention input dtype %v", a.Dtype())
 		}
 	}
-	for _, a := range []tensor.Array{kBuf, vBuf, tau, inRange, band} {
+	for _, a := range []tensor.Array{tau, inRange, band} {
 		if a.Dtype() != tensor.Float32 {
 			return nil, fmt.Errorf("inkling2: decode attention needs float32 inputs")
 		}
@@ -296,6 +299,7 @@ func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relPro
 		cfg.AddTemplateArgDtype("ST", mlx.Dtype(relScale.Dtype())),
 		cfg.AddTemplateArgDtype("PT", mlx.Dtype(relProj.Dtype())),
 		cfg.AddTemplateArgBool("PROJT", projT),
+		cfg.AddTemplateArgDtype("KT", mlx.Dtype(kBuf.Dtype())),
 	} {
 		if err != nil {
 			return nil, err
