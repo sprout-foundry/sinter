@@ -643,6 +643,14 @@ func (m *Model) takeRows(x, at tensor.Array, n, width int) (tensor.Array, error)
 // projections. x is [..., 1, H] and broadcasts against idx; sorted says idx
 // is in ascending expert order.
 func (m *Model) expertMLP(mw *moeWeights, x, idx tensor.Array, sorted bool) (tensor.Array, error) {
+	if act := m.fusedGatherExpertSwiglu(x, mw.gateUp, idx); act != nil {
+		defer act.Free()
+		down, err := m.gatherExpert(act, mw.down, idx, sorted)
+		if err != nil {
+			return nil, fmt.Errorf("moe down: %w", err)
+		}
+		return down, nil
+	}
 	gateUp, err := m.gatherExpert(x, mw.gateUp, idx, sorted)
 	if err != nil {
 		return nil, fmt.Errorf("moe gate_up: %w", err)
@@ -721,6 +729,16 @@ func (m *Model) gatherExpert(x tensor.Array, e *expertWeight, idx tensor.Array, 
 // when the inputs do not fit it. x is flattened to [xrows, K] with one row
 // per pair or one row for all pairs, idx to [P].
 func (m *Model) fusedGatherExpert(x tensor.Array, e *expertWeight, idx tensor.Array) tensor.Array {
+	return m.fusedGatherExpertWith(x, e, idx, false)
+}
+
+// fusedGatherExpertSwiglu is fusedGatherExpert over the gate_up experts
+// with the SwiGLU applied in the same kernel, or nil when it does not fit.
+func (m *Model) fusedGatherExpertSwiglu(x tensor.Array, e *expertWeight, idx tensor.Array) tensor.Array {
+	return m.fusedGatherExpertWith(x, e, idx, true)
+}
+
+func (m *Model) fusedGatherExpertWith(x tensor.Array, e *expertWeight, idx tensor.Array, swiglu bool) tensor.Array {
 	if noFusedExpert || e.mode != "nvfp4" || e.bits != 4 || e.groupSize != 16 || e.globalSc == nil {
 		return nil
 	}
@@ -747,6 +765,10 @@ func (m *Model) fusedGatherExpert(x tensor.Array, e *expertWeight, idx tensor.Ar
 		return nil
 	}
 	defer pairs.Free()
+	if swiglu {
+		return m.fusedNvfp4GatherSwiglu(xf, e.packed, e.scales, e.globalSc, pairs, e.groupSize, e.bits, e.mode,
+			float32(m.cfg.MLPGateSoftcap), float32(m.cfg.MLPUpSoftcap))
+	}
 	return m.fusedNvfp4GatherMatVec(xf, e.packed, e.scales, e.globalSc, pairs, e.groupSize, e.bits, e.mode)
 }
 

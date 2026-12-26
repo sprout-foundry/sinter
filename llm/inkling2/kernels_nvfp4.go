@@ -88,11 +88,34 @@ const nvfp4MatVecSource = `
     }
   }
 
+`
+
+const nvfp4StoreSource = `
   #pragma unroll
   for (int r = 0; r < ROWS_PER_SIMD; r++) {
     float v = simd_sum(result[r]);
     if (thread_index_in_simdgroup == 0) {
       out[(size_t)pair * N + row0 + r] = T(v);
+    }
+  }
+`
+
+// nvfp4SwigluStoreSource ends the gate_up matvec with the softcapped
+// SwiGLU of swigluSource: the checkpoint interleaves gate and up rows, so
+// each simdgroup holds whole (gate, up) pairs. out is [P, N/2].
+const nvfp4SwigluStoreSource = `
+  #pragma unroll
+  for (int r = 0; r < ROWS_PER_SIMD; r++) {
+    result[r] = simd_sum(result[r]);
+  }
+  if (thread_index_in_simdgroup == 0) {
+    #pragma unroll
+    for (int r = 0; r < ROWS_PER_SIMD; r += 2) {
+      float gate = result[r];
+      float up = result[r + 1];
+      float gc = metal::tanh(gate / gateCap[0]) * gateCap[0];
+      float uc = metal::tanh(up / upCap[0]) * upCap[0];
+      out[(size_t)pair * (N / 2) + (row0 + r) / 2] = T(gc / (1.0f + metal::exp(-gate)) * uc);
     }
   }
 `
@@ -115,6 +138,22 @@ var (
 // [1, P, 1, N] in T, the shape MLX's GatherQuantizedMatMul returns for the
 // same inputs.
 func (m *Model) fusedNvfp4GatherMatVec(x, w, scales, global, idx tensor.Array, groupSize, bits int, mode string) tensor.Array {
+	return m.nvfp4GatherMatVec(x, w, scales, global, idx, groupSize, bits, mode, nil)
+}
+
+// fusedNvfp4GatherSwiglu is fusedNvfp4GatherMatVec over the interleaved
+// gate_up experts followed by the softcapped SwiGLU, for fp32 x: the result
+// is [1, P, 1, N/2], what fusedSwiglu returns for the matvec's output.
+func (m *Model) fusedNvfp4GatherSwiglu(x, w, scales, global, idx tensor.Array, groupSize, bits int, mode string, gateCap, upCap float32) tensor.Array {
+	if x.Dtype() != tensor.Float32 {
+		return nil
+	}
+	return m.nvfp4GatherMatVec(x, w, scales, global, idx, groupSize, bits, mode, []tensor.Array{m.o.scalar(gateCap), m.o.scalar(upCap)})
+}
+
+// nvfp4GatherMatVec runs the kernel, ending in the SwiGLU when caps holds
+// the gate and up softcaps.
+func (m *Model) nvfp4GatherMatVec(x, w, scales, global, idx tensor.Array, groupSize, bits int, mode string, caps []tensor.Array) tensor.Array {
 	if mode != "nvfp4" || bits != 4 || groupSize != 16 || global == nil {
 		return nil
 	}
@@ -142,13 +181,17 @@ func (m *Model) fusedNvfp4GatherMatVec(x, w, scales, global, idx tensor.Array, g
 		return nil
 	}
 
-	key := fmt.Sprintf("%d_%d_%d_%d_%v", K, N, P, xrows, x.Dtype())
+	swiglu := caps != nil
+	key := fmt.Sprintf("%d_%d_%d_%d_%v_%v", K, N, P, xrows, x.Dtype(), swiglu)
 	nvfp4KernelsMu.Lock()
 	defer nvfp4KernelsMu.Unlock()
 	k, ok := nvfp4Kernels[key]
 	if !ok {
-		k, err = mlx.NewMetalKernel("nvfp4_gather_matvec_"+key,
-			[]string{"w", "scales", "global", "x", "idx"}, []string{"out"}, nvfp4MatVecSource, true, false)
+		inputs, src := []string{"w", "scales", "global", "x", "idx"}, nvfp4MatVecSource+nvfp4StoreSource
+		if swiglu {
+			inputs, src = append(inputs, "gateCap", "upCap"), nvfp4MatVecSource+nvfp4SwigluStoreSource
+		}
+		k, err = mlx.NewMetalKernel("nvfp4_gather_matvec_"+key, inputs, []string{"out"}, src, true, false)
 		if err != nil {
 			return nil
 		}
@@ -156,7 +199,11 @@ func (m *Model) fusedNvfp4GatherMatVec(x, w, scales, global, idx tensor.Array, g
 	}
 	cfg := mlx.NewMetalKernelConfig()
 	defer cfg.Free()
-	outShape := []int{P, N}
+	outN := N
+	if swiglu {
+		outN = N / 2
+	}
+	outShape := []int{P, outN}
 	if err := cfg.AddOutputArg(outShape, mlx.Dtype(x.Dtype())); err != nil {
 		return nil
 	}
@@ -174,14 +221,16 @@ func (m *Model) fusedNvfp4GatherMatVec(x, w, scales, global, idx tensor.Array, g
 			return nil
 		}
 	}
-	outs, err := k.Apply([]*mlx.Array{
-		w.(*mlx.Array), scales.(*mlx.Array), global.(*mlx.Array), x.(*mlx.Array), idx.(*mlx.Array),
-	}, cfg, st)
+	in := []*mlx.Array{w.(*mlx.Array), scales.(*mlx.Array), global.(*mlx.Array), x.(*mlx.Array), idx.(*mlx.Array)}
+	for _, c := range caps {
+		in = append(in, c.(*mlx.Array))
+	}
+	outs, err := k.Apply(in, cfg, st)
 	if err != nil {
 		return nil
 	}
 	out := tensor.Array(outs[0])
-	r, rerr := m.b.Reshape(out, []int{1, P, 1, N}, m.s)
+	r, rerr := m.b.Reshape(out, []int{1, P, 1, outN}, m.s)
 	out.Free()
 	if rerr != nil {
 		return nil
