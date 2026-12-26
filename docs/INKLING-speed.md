@@ -5,12 +5,26 @@ Measured on an M1 Max / 64 GB, greedy, MLX backend, checkpoint in
 
 ## Decode
 
-29.4 ms per compiled step (median of 56 steady-state steps), ~34 tok/s.
-Compiled decode is in place (`compiled_decode*.go`).
+~14.2 ms per compiled step at a 300-token context. Through `Generate`:
+~68 tok/s at a 378-token prompt, ~52 at 16K, ~44 at 30K.
+
+Benchmark with a realistic `MaxTokens`. The compiled step sizes its K/V
+buffers at the prompt plus 1024 tokens of headroom, capped at prompt plus
+`MaxTokens`, so a short `MaxTokens` gives tight buffers that real use never
+has. The decode attention kernels skip the padding; MLX's attention reads it.
+
+Per layer visit, timed as dependent chains of one kernel: the q/k/v
+projection takes ~34 µs (~290 GB/s), expert gate_up ~72 µs (~330 GB/s) and
+expert down ~41 µs (~290 GB/s). The router and the other small kernels take
+4.5-10 µs each, against ~4.5 µs for any dependent launch. The
+bandwidth-bound work is ~8.6 ms of the step. The rest is the ~15 small
+dependent kernels of each of the 48 visits. Folding one of them into a
+neighbour mostly moves its latency rather than removing it.
 
 ## Speculation does not pay
 
-From `zz_specprobe_test.go` (`SCRATCH_SPEC=1`), against a 29.4 ms step:
+From `zz_specprobe_test.go` (`SCRATCH_SPEC=1`), measured when a step took
+29.4 ms:
 
 | drafts k | verify cost | tokens/round | plain decode | verdict |
 |---|---|---|---|---|
