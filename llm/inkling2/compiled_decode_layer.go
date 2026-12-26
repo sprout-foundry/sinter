@@ -450,7 +450,7 @@ func (m *Model) relativeBiasTensorPos(st *compiledState, a *attnWeights, lw *lay
 	}
 	defer rel.Free()
 
-	logits, err := m.b.MatMul(rel, a.relProj, m.s)
+	logits, err := m.b.MatMul(rel, m.w.float32For(a.relProj, rel), m.s)
 	if err != nil {
 		return nil, fmt.Errorf("rel matmul: %w", err)
 	}

@@ -40,6 +40,10 @@ type Linear struct {
 	// bias is an optional additive bias [out] (Qwen2 QKV projections have
 	// them; Qwen3 dropped them). Applied after the matmul in Forward.
 	bias tensor.Array
+
+	// f32 holds fp32 copies of the floating-point parameters, after
+	// KeepFloat32, for calls whose input is already fp32.
+	f32 *Linear
 }
 
 // IsQuantized reports whether this projection holds packed quantized weights.
@@ -95,6 +99,9 @@ func (l *Linear) NumExperts() int {
 // Forward computes x @ W (+ bias when present; x is [..., in], result [..., out]).
 // Calls through the backend interface.
 func (l *Linear) Forward(x tensor.Array, b tensor.Backend, s tensor.Stream) (tensor.Array, error) {
+	if l.f32 != nil && x.Dtype() == tensor.Float32 {
+		l = l.f32
+	}
 	var out tensor.Array
 	var err error
 	switch {
@@ -147,6 +154,14 @@ func (l *Linear) Forward(x tensor.Array, b tensor.Backend, s tensor.Stream) (ten
 }
 
 func (l *Linear) Free() {
+	if l.f32 != nil {
+		for _, a := range []tensor.Array{l.f32.wT, l.f32.w, l.f32.qScales, l.f32.qBiases, l.f32.bias} {
+			if a != l.wT && a != l.w && a != l.qScales && a != l.qBiases && a != l.bias {
+				freeArr(a)
+			}
+		}
+		l.f32 = nil
+	}
 	freeArr(l.wT)
 	freeArr(l.w)
 	freeArr(l.qW)

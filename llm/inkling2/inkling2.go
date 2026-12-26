@@ -253,6 +253,10 @@ func (m *Model) InitWeights(path string, s tensor.Stream) error {
 	if err != nil {
 		return err
 	}
+	if err := w.keepFloat32(m.b, s); err != nil {
+		w.free()
+		return fmt.Errorf("inkling2: %w", err)
+	}
 	if m.w != nil {
 		m.w.free()
 	}

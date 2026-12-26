@@ -548,7 +548,7 @@ func (m *Model) relativeBank(a *attnWeights, lw *layerWeights, relIn, pos tensor
 	}
 
 	// Mix the bias bank: [B, L, heads, dRel] @ [dRel, extent] -> [B, L, heads, extent].
-	logits, err := m.b.MatMul(rel, a.relProj, m.s)
+	logits, err := m.b.MatMul(rel, m.w.float32For(a.relProj, rel), m.s)
 	if err != nil {
 		return nil, fmt.Errorf("rel matmul: %w", err)
 	}

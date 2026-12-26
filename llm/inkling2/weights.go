@@ -28,6 +28,10 @@ type weights struct {
 	messageInputQuery tensor.Array
 
 	layers []*layerWeights
+
+	// f32 maps a bf16 weight to its fp32 copy, for ops whose other input is
+	// fp32; see keepFloat32.
+	f32 map[tensor.Array]tensor.Array
 }
 
 // layerWeights is one physical decoder layer.
@@ -481,6 +485,10 @@ func quantOf(cfg *Config) *llm.QuantConfig {
 }
 
 func (w *weights) free() {
+	for _, c := range w.f32 {
+		c.Free()
+	}
+	w.f32 = nil
 	if w.embedTokens != nil {
 		w.embedTokens.Free()
 	}
@@ -584,4 +592,70 @@ func outDim(l *llm.Linear) int {
 		return l.QW().Shape()[0]
 	}
 	return l.WT().Shape()[1]
+}
+
+// keepFloat32 builds fp32 copies of the weights the forward pass combines
+// with fp32 activations: the norm weights and relative projections, kept in
+// w.f32, and the projections' parameters, kept by each Linear. MLX would
+// otherwise cast each of them on every call, about 700 kernel launches per
+// decode step. The products are unchanged: MLX computes them in fp32 anyway.
+func (w *weights) keepFloat32(b tensor.Backend, s tensor.Stream) error {
+	w.f32 = map[tensor.Array]tensor.Array{}
+	arrays := []tensor.Array{w.embedNorm, w.finalNorm}
+	var linears []*llm.Linear
+	for _, lw := range w.layers {
+		arrays = append(arrays, lw.inputNorm, lw.postAttnNorm, lw.qInputNorm, lw.kInputNorm, lw.vInputNorm)
+		if a := lw.attn; a != nil {
+			arrays = append(arrays, a.relProj)
+			linears = append(linears, a.inProj, a.kProj, a.vProj, a.oProj)
+			for _, c := range []*shortConvWeights{a.kConv, a.vConv} {
+				if c != nil {
+					linears = append(linears, c.dynamicProj)
+				}
+			}
+		}
+		if lw.mlp != nil {
+			linears = append(linears, lw.mlp.gate)
+		}
+		for _, g := range []*messageGateWeights{lw.qMessageGate, lw.kMessageGate, lw.vMessageGate, lw.mlpMessageGate} {
+			if g != nil {
+				linears = append(linears, g.down, g.up)
+			}
+		}
+	}
+	for _, a := range arrays {
+		if a == nil || w.f32[a] != nil {
+			continue
+		}
+		c, err := llm.Float32Copy(a, b, s)
+		if err != nil {
+			return err
+		}
+		if c != a {
+			w.f32[a] = c
+		}
+	}
+	for _, l := range linears {
+		if l == nil {
+			continue
+		}
+		if err := l.KeepFloat32(b, s); err != nil {
+			return err
+		}
+	}
+	if w.lmHead != nil {
+		return w.lmHead.KeepFloat32(b, s)
+	}
+	return nil
+}
+
+// float32For returns weight's fp32 copy when x is fp32 and one was kept,
+// else weight.
+func (w *weights) float32For(weight, x tensor.Array) tensor.Array {
+	if x.Dtype() == tensor.Float32 && weight != nil {
+		if c, ok := w.f32[weight]; ok {
+			return c
+		}
+	}
+	return weight
 }

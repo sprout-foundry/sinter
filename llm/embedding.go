@@ -30,6 +30,10 @@ type Embedding struct {
 	qGroupSize int
 	qBits      int
 	qMode      string
+
+	// f32 holds fp32 copies of the floating-point parameters, after
+	// KeepFloat32, for Logits calls whose input is already fp32.
+	f32 *Embedding
 }
 
 // EmbeddingIsQuantized reports whether the embedding holds packed weights.
@@ -104,6 +108,9 @@ func (e *Embedding) Lookup(ids tensor.Array, b tensor.Backend, s tensor.Stream) 
 // GGML Q4_0 embeddings have no transposed copy — MatMul handles the
 // [out, in] layout natively, so fall back to e.w when e.wT is nil.
 func (e *Embedding) Logits(h tensor.Array, b tensor.Backend, s tensor.Stream) (tensor.Array, error) {
+	if e.f32 != nil && h.Dtype() == tensor.Float32 {
+		e = e.f32
+	}
 	if e.qW == nil {
 		if e.wT != nil {
 			return b.MatMul(h, e.wT, s)
@@ -115,6 +122,14 @@ func (e *Embedding) Logits(h tensor.Array, b tensor.Backend, s tensor.Stream) (t
 
 // Free releases all arrays held by the embedding.
 func (e *Embedding) Free() {
+	if e.f32 != nil {
+		for _, a := range []tensor.Array{e.f32.wT, e.f32.qScales, e.f32.qBiases} {
+			if a != e.wT && a != e.qScales && a != e.qBiases {
+				freeArr(a)
+			}
+		}
+		e.f32 = nil
+	}
 	freeArr(e.w)
 	freeArr(e.wT)
 	freeArr(e.qW)

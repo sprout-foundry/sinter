@@ -92,6 +92,9 @@ func (o *ops) freeScalars() {
 }
 
 func (o *ops) rmsNorm(x, weight tensor.Array, eps float32) (tensor.Array, error) {
+	if o.m.w != nil {
+		weight = o.m.w.float32For(weight, x)
+	}
 	out, err := o.b.FastRMSNorm(x, weight, eps, o.s)
 	if err != nil {
 		return nil, fmt.Errorf("rms norm: %w", err)
