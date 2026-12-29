@@ -17,10 +17,19 @@ import (
 // every K/V head once per query head of its group. The first kernel here
 // splits the keys into blocks: per (kv head, block) one simdgroup per query
 // head of the group, so a K/V row is read once for all of them, with
-// attnBlocksPerGroup blocks to a threadgroup. A block's scores sit one per lane, so its K and V rows load in
-// batches rather than one dependent online-softmax step per key. Each live
-// key's bias is computed as relBiasSource does. The second kernel merges the
-// blocks' partial softmax sums the way MLX's two-pass attention does.
+// attnBlocksPerGroup blocks to a threadgroup. A block's scores sit one per
+// lane, so its K and V rows load in batches rather than one dependent
+// online-softmax step per key. Each live key's bias is computed as
+// relBiasSource does. The second kernel merges the blocks' partial softmax
+// sums the way MLX's two-pass attention does.
+//
+// Past attnWideKeys the first kernel's shuffles, one reduction per key and
+// head, cost more than its loads, and a wider variant takes over: one
+// simdgroup per (kv head, block) computes every query head of the group,
+// with CPL channels of a row per lane and D / CPL lanes sharing it, so a
+// score reduces over those lanes only and the values need no shuffle, the
+// softmax weights passing through threadgroup memory. Its blocks grow with
+// the buffer to spread their fixed cost.
 
 // attnPartialSource: q [HQ, D] (unscaled), k, v [HKV, CAP, D] dtype KT,
 // sinks [HQ], rel [HQ, DR], rscale [HQ, DR] dtype ST,
@@ -168,6 +177,206 @@ const attnPartialSource = `
     }
 `
 
+// attnPartialWideSource is attnPartialSource for long buffers: q [HQ, D] (unscaled), k, v [HKV, CAP, D] dtype KT,
+// sinks [HQ], rel [HQ, DR], rscale [HQ, DR] dtype ST, thresh [1], tau [1],
+// proj [DR, R] dtype PT, idx [N] int32, inRange [N], band [N] float32 (0 or
+// -1e9), qscale [1]; outputs po [HQ, B, D], pm, ps [HQ, B] for B blocks of
+// CHUNK keys.
+const attnPartialWideSource = `
+    constexpr int LPR = D / CPL;
+    constexpr int RPS = 32 / LPR;
+    constexpr int S = (CHUNK + 31) / 32;
+    constexpr int STEPS = (CHUNK + RPS - 1) / RPS;
+    constexpr int TK = TKV;
+    typedef vec<KT, 4> kv4;
+    uint kvh = threadgroup_position_in_grid.x / (B / BPT);
+    uint sg = simdgroup_index_in_threadgroup;
+    uint blk = threadgroup_position_in_grid.x % (B / BPT) * BPT + sg;
+    uint lane = thread_index_in_simdgroup;
+    uint rg = lane / LPR;
+    uint c0 = lane % LPR * CPL;
+    int n0 = blk * CHUNK;
+    // Keys past N in the last block load row N - 1 and are dropped as dead.
+    int last = N - 1 - n0;
+
+    // Key n0 + 32 * s + lane is lane's slot s: its mask, bias and score.
+    bool live[S];
+    bool anyLive = false;
+    #pragma unroll
+    for (int sl = 0; sl < S; sl++) {
+        int j = 32 * sl + int(lane);
+        int nj = n0 + j;
+        live[sl] = j < CHUNK && nj < N && band[min(nj, N - 1)] > -1e8f;
+        anyLive = anyLive || live[sl];
+    }
+    // A block past the live keys, as in a buffer padded beyond the
+    // context, skips its K/V reads; a later block holds no sink.
+    if (blk != 0 && !simd_any(anyLive)) {
+        for (int g = 0; g < G; g++) {
+            size_t base = size_t(kvh * G + g) * B + blk;
+            for (int i = int(lane); i < D; i += 32) {
+                po[base * D + i] = 0.0f;
+            }
+            if (lane == 0) {
+                pm[base] = -INFINITY;
+                ps[base] = 0.0f;
+            }
+        }
+        return;
+    }
+
+    // Each head's bias weights, clipped and scaled, and the block's scores,
+    // then its softmax weights, one row per head.
+    threadgroup float wr[BPT][G][DR];
+    threadgroup float sc[BPT][G][CHUNK];
+    for (int g = 0; g < G; g++) {
+        uint h = kvh * G + g;
+        float rs = 0.0f;
+        for (int d = 0; d < DR; d++) {
+            float x = float(rel[h * DR + d]) * float(rscale[h * DR + d]);
+            rs += x * x;
+        }
+        float rr = min(thresh[0] / (metal::sqrt(rs) + 1e-6f), 1.0f) * tau[0];
+        for (int d = int(lane); d < DR; d += 32) {
+            wr[sg][g][d] = float(rel[h * DR + d]) * float(rscale[h * DR + d]) * rr;
+        }
+    }
+
+    // Scores: LPR lanes share a key's row, CPL channels each, so a step
+    // covers RPS keys and a dot product reduces over LPR lanes.
+    float qv[G][CPL];
+    for (int g = 0; g < G; g++) {
+        for (int i = 0; i < CPL; i++) {
+            qv[g][i] = qscale[0] * float(q[(kvh * G + g) * D + c0 + i]);
+        }
+    }
+    const device KT* kb = k + (size_t(kvh) * CAP + n0) * D + c0;
+    const device KT* vb = v + (size_t(kvh) * CAP + n0) * D + c0;
+    for (int st0 = 0; st0 < STEPS; st0 += TK) {
+        kv4 kr[TK][CPL / 4];
+        #pragma unroll
+        for (int t = 0; t < TK; t++) {
+            int jj = min(min((st0 + t) * RPS + int(rg), CHUNK - 1), last);
+            for (int c = 0; c < CPL / 4; c++) {
+                kr[t][c] = *(const device kv4*)(kb + jj * D + 4 * c);
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < TK; t++) {
+            int row = (st0 + t) * RPS + int(rg);
+            for (int g = 0; g < G; g++) {
+                float p = 0.0f;
+                for (int c = 0; c < CPL; c++) {
+                    p += qv[g][c] * float(kr[t][c / 4][c % 4]);
+                }
+                for (int off = LPR / 2; off > 0; off /= 2) {
+                    p += simd_shuffle_xor(p, off);
+                }
+                if (c0 == 0 && row < CHUNK) {
+                    sc[sg][g][row] = p;
+                }
+            }
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    float score[G][S];
+    #pragma unroll
+    for (int sl = 0; sl < S; sl++) {
+        int j = 32 * sl + int(lane);
+        int nj = n0 + j;
+        for (int g = 0; g < G; g++) {
+            score[g][sl] = -INFINITY;
+        }
+        if (live[sl]) {
+            float inr = inRange[nj];
+            float bd = band[nj];
+            float bias[G];
+            for (int g = 0; g < G; g++) {
+                bias[g] = 0.0f;
+            }
+            if (inr != 0.0f) {
+                int col = idx[nj];
+                for (int d = 0; d < DR; d++) {
+                    float pr = float(PROJT ? proj[col * DR + d] : proj[d * R + col]);
+                    for (int g = 0; g < G; g++) {
+                        bias[g] += wr[sg][g][d] * pr;
+                    }
+                }
+            }
+            for (int g = 0; g < G; g++) {
+                score[g][sl] = sc[sg][g][j] + (bias[g] * inr + bd);
+            }
+        }
+    }
+
+    float mx[G], sm[G];
+    for (int g = 0; g < G; g++) {
+        float sink = float(sinks[kvh * G + g]);
+        mx[g] = blk == 0 ? sink : -INFINITY;
+        #pragma unroll
+        for (int sl = 0; sl < S; sl++) {
+            mx[g] = max(mx[g], simd_max(score[g][sl]));
+        }
+        sm[g] = blk == 0 ? metal::fast::exp(sink - mx[g]) : 0.0f;
+        #pragma unroll
+        for (int sl = 0; sl < S; sl++) {
+            int j = 32 * sl + int(lane);
+            float e = live[sl] ? metal::fast::exp(score[g][sl] - mx[g]) : 0.0f;
+            sm[g] += simd_sum(e);
+            if (j < CHUNK) {
+                sc[sg][g][j] = e;
+            }
+        }
+    }
+    simdgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Values in the scores' layout; the RPS row groups' sums combine last.
+    float o[G][CPL];
+    for (int g = 0; g < G; g++) {
+        for (int i = 0; i < CPL; i++) {
+            o[g][i] = 0.0f;
+        }
+    }
+    for (int st0 = 0; st0 < STEPS; st0 += TK) {
+        kv4 vv[TK][CPL / 4];
+        #pragma unroll
+        for (int t = 0; t < TK; t++) {
+            int jj = min(min((st0 + t) * RPS + int(rg), CHUNK - 1), last);
+            for (int c = 0; c < CPL / 4; c++) {
+                vv[t][c] = *(const device kv4*)(vb + jj * D + 4 * c);
+            }
+        }
+        #pragma unroll
+        for (int t = 0; t < TK; t++) {
+            int row = (st0 + t) * RPS + int(rg);
+            for (int g = 0; g < G; g++) {
+                float ej = row < CHUNK ? sc[sg][g][row] : 0.0f;
+                for (int c = 0; c < CPL; c++) {
+                    o[g][c] += ej * float(vv[t][c / 4][c % 4]);
+                }
+            }
+        }
+    }
+    for (int g = 0; g < G; g++) {
+        for (int c = 0; c < CPL; c++) {
+            for (int off = LPR; off < 32; off *= 2) {
+                o[g][c] += simd_shuffle_xor(o[g][c], off);
+            }
+        }
+        size_t base = size_t(kvh * G + g) * B + blk;
+        if (rg == 0) {
+            for (int c = 0; c < CPL; c++) {
+                po[base * D + c0 + c] = o[g][c];
+            }
+        }
+        if (lane == 0) {
+            pm[base] = mx[g];
+            ps[base] = sm[g];
+        }
+    }
+`
+
 // attnMergeSource: po [HQ, B, D], pm, ps [HQ, B]; out [HQ, D]. One thread
 // per (head, channel). MERGE_OUT stores the result.
 const attnMergeSource = `
@@ -209,6 +418,7 @@ var decodeAttnKernel = true
 
 var (
 	attnPartialKernel *mlx.MetalKernel
+	attnWideKernel    *mlx.MetalKernel
 	attnMergeKernel   *mlx.MetalKernel
 	attnMergeGateKern *mlx.MetalKernel
 )
@@ -257,9 +467,12 @@ func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relPro
 	if err != nil {
 		return nil, err
 	}
-	part, err := m.rowKernel(&attnPartialKernel, "inkling2_attn_partial",
-		[]string{"q", "k", "v", "sinks", "rel", "rscale", "thresh", "tau", "proj", "idx", "inRange", "band", "qscale"},
-		[]string{"po", "pm", "ps"}, attnPartialSource)
+	wide := n >= attnWideKeys
+	partIn := []string{"q", "k", "v", "sinks", "rel", "rscale", "thresh", "tau", "proj", "idx", "inRange", "band", "qscale"}
+	part, err := m.rowKernel(&attnPartialKernel, "inkling2_attn_partial", partIn, []string{"po", "pm", "ps"}, attnPartialSource)
+	if wide {
+		part, err = m.rowKernel(&attnWideKernel, "inkling2_attn_partial_wide", partIn, []string{"po", "pm", "ps"}, attnPartialWideSource)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -276,6 +489,18 @@ func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relPro
 	}
 	g := hq / hkv
 	bpt := max(1, min(attnBlocksPerGroup, 1024/(32*g)))
+	sgs, tk := g, attnTK
+	if wide {
+		// A threadgroup's blocks keep their scores and bias weights in its
+		// 32 KB of threadgroup memory.
+		bpt, sgs, tk = attnBlocksPerGroup, 1, attnWideTK
+		for bpt > 1 && bpt*g*(attnBlockKeys(n)+ss[1])*4 > 32768 {
+			bpt /= 2
+		}
+		if g*(attnBlockKeys(n)+ss[1])*4 > 32768 || attnChannelsPerLane%4 != 0 || d%attnChannelsPerLane != 0 || 32%(d/attnChannelsPerLane) != 0 {
+			return nil, fmt.Errorf("inkling2: decode attention block does not fit")
+		}
+	}
 	blocks := (attnBlocks(n) + bpt - 1) / bpt * bpt
 	arr := func(a tensor.Array) *mlx.Array { return a.(*mlx.Array) }
 
@@ -285,13 +510,13 @@ func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relPro
 		cfg.AddOutputArg([]int{hq, blocks, d}, mlx.Float32),
 		cfg.AddOutputArg([]int{hq, blocks}, mlx.Float32),
 		cfg.AddOutputArg([]int{hq, blocks}, mlx.Float32),
-		cfg.SetGrid(hkv*blocks*32*g, 1, 1),
-		cfg.SetThreadGroup(32*g*bpt, 1, 1),
+		cfg.SetGrid(hkv*blocks*32*sgs, 1, 1),
+		cfg.SetThreadGroup(32*sgs*bpt, 1, 1),
 		cfg.AddTemplateArgInt("BPT", bpt),
 		cfg.AddTemplateArgInt("D", d),
 		cfg.AddTemplateArgInt("G", g),
 		cfg.AddTemplateArgInt("B", blocks),
-		cfg.AddTemplateArgInt("TKV", attnTK),
+		cfg.AddTemplateArgInt("TKV", tk),
 		cfg.AddTemplateArgInt("N", n),
 		cfg.AddTemplateArgInt("CAP", capacity),
 		cfg.AddTemplateArgInt("DR", ss[1]),
@@ -303,6 +528,16 @@ func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relPro
 	} {
 		if err != nil {
 			return nil, err
+		}
+	}
+	if wide {
+		for _, err := range []error{
+			cfg.AddTemplateArgInt("CPL", attnChannelsPerLane),
+			cfg.AddTemplateArgInt("CHUNK", attnBlockKeys(n)),
+		} {
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	scale := float32(1 / math.Sqrt(float64(d)))
@@ -345,20 +580,45 @@ func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relPro
 	return res[0], nil
 }
 
-// attnBlocks is the number of key blocks for n keys: one simdgroup's lanes
-// hold a block's scores, so a block has at most 32 keys.
+// attnBlocks is the number of key blocks for n keys.
 func attnBlocks(n int) int {
-	return max(1, (n+attnKeysPerBlock-1)/attnKeysPerBlock)
+	k := attnBlockKeys(n)
+	return max(1, (n+k-1)/k)
 }
 
-// attnKeysPerBlock and attnTK are the first kernel's keys per block and
-// the keys whose K or V rows each lane loads at once. attnBlocksPerGroup
-// blocks share a threadgroup: past the context most blocks are empty, and
-// launching each alone cost more than its exit.
+// attnBlockKeys is the keys per block for a buffer of n keys: 32, a
+// simdgroup's lanes, for the first kernel, more for the wide one, whose
+// block setup and partial sums cost the same at any size. At 124K keys its
+// 256 per block ran in 1.6 ms against the first kernel's 2.0; at 65K, 128
+// per block in 0.9 against 1.1. A block's key range depends only on n's
+// size class, so growing the buffer within one keeps the sums' order.
+func attnBlockKeys(n int) int {
+	switch {
+	case attnKeysPerBlock > 0:
+		return attnKeysPerBlock
+	case n < attnWideKeys:
+		return 32
+	case n < 98304:
+		return 128
+	}
+	return 256
+}
+
+// attnKeysPerBlock, when set, overrides attnBlockKeys. attnTK is the keys
+// whose K or V rows the first kernel's lanes load at once, attnWideTK the
+// steps of rows the wide kernel's do, and attnChannelsPerLane the channels
+// of a row a wide lane holds. attnBlocksPerGroup blocks share a
+// threadgroup: past the context most blocks are empty, and launching each
+// alone cost more than its exit. Below attnWideKeys the first kernel's
+// three simdgroups per block fill the GPU better: at a 400-token prompt the
+// wide one decoded 3.5% slower.
 var (
-	attnKeysPerBlock   = 32
-	attnTK             = 8
-	attnBlocksPerGroup = 4
+	attnKeysPerBlock    = 0
+	attnTK              = 8
+	attnWideTK          = 4
+	attnBlocksPerGroup  = 4
+	attnChannelsPerLane = 8
+	attnWideKeys        = 8192
 )
 
 // attnMaxKeys is where MLX's two-pass attention would take over. The
