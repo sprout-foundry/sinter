@@ -98,8 +98,15 @@ func (m *Model) attention(lw *layerWeights, qIn, kIn, vIn, pos tensor.Array, seq
 	// re-run of the sequence.
 	kAttn, vAttn := k, vNormed2
 	if cache != nil {
+		kc, vc, cerr := m.cacheKVDtype(cache, slot, k, vNormed2)
+		if cerr != nil {
+			return nil, nil, cerr
+		}
+		defer kc.Free()
+		defer vc.Free()
+		kAttn, vAttn = kc, vc
 		if cache.IsInitialized(slot) {
-			kw, vw, cerr := cache.AppendWindow(slot, m.b.RetainArray(k), m.b.RetainArray(vNormed2))
+			kw, vw, cerr := cache.AppendWindow(slot, m.b.RetainArray(kc), m.b.RetainArray(vc))
 			if cerr != nil {
 				return nil, nil, fmt.Errorf("kv append: %w", cerr)
 			}
@@ -107,8 +114,8 @@ func (m *Model) attention(lw *layerWeights, qIn, kIn, vIn, pos tensor.Array, seq
 			defer vw.Free()
 			kAttn, vAttn = kw, vw
 		} else {
-			kRetained := m.b.RetainArray(k)
-			vRetained := m.b.RetainArray(vNormed2)
+			kRetained := m.b.RetainArray(kc)
+			vRetained := m.b.RetainArray(vc)
 			if cerr := cache.Store(slot, kRetained, vRetained); cerr != nil {
 				kRetained.Free()
 				vRetained.Free()
@@ -607,6 +614,12 @@ func (m *Model) gatherByDistance(bank tensor.Array, kvLen, offset int) (tensor.A
 // enters the softmax denominator only, which is exactly SDPA's sinks
 // argument, so this is one fused kernel with native GQA.
 func (m *Model) attend(q, k, v, bias, sinks tensor.Array) (tensor.Array, error) {
+	k, v, err := m.sdpaKV(q, k, v)
+	if err != nil {
+		return nil, err
+	}
+	defer k.Free()
+	defer v.Free()
 	scale := float32(1.0 / math.Sqrt(float64(q.Shape()[3])))
 	flat, err := m.b.Reshape(sinks, []int{q.Shape()[1]}, m.s)
 	if err != nil {
@@ -614,6 +627,65 @@ func (m *Model) attend(q, k, v, bias, sinks tensor.Array) (tensor.Array, error) 
 	}
 	defer flat.Free()
 	return m.b.FastScaledDotProductAttention(q, k, v, scale, "array", bias, flat, m.s)
+}
+
+// cacheKV is the dtype the K/V cache stores: K is L2-clipped and V
+// RMS-normalized, so fp16 holds them, and half the bytes is what a long
+// context's attention reads and keeps resident. INKLING2_KV_F32=1 keeps fp32.
+var cacheKV = func() tensor.Dtype {
+	if os.Getenv("INKLING2_KV_F32") != "" {
+		return tensor.Float32
+	}
+	return tensor.Float16
+}()
+
+// cacheKVDtype returns k and v in the dtype slot stores: cacheKV for a new
+// slot, or whatever an existing slot already holds, such as a prefix
+// restored from an older store.
+func (m *Model) cacheKVDtype(cache *llm.KVCache, slot int, k, v tensor.Array) (tensor.Array, tensor.Array, error) {
+	dt := cacheKV
+	if cache.IsInitialized(slot) {
+		if l, err := cache.Get(slot); err == nil && l != nil && l.K != nil {
+			dt = l.K.Dtype()
+		}
+	}
+	kc, err := castTo(m.b, k, dt, m.s)
+	if err != nil {
+		return nil, nil, fmt.Errorf("kv cast: %w", err)
+	}
+	vc, err := castTo(m.b, v, dt, m.s)
+	if err != nil {
+		kc.Free()
+		return nil, nil, fmt.Errorf("kv cast: %w", err)
+	}
+	return kc, vc, nil
+}
+
+// castTo returns a in dtype dt, as a new reference the caller frees.
+func castTo(b tensor.Backend, a tensor.Array, dt tensor.Dtype, s tensor.Stream) (tensor.Array, error) {
+	if a.Dtype() == dt {
+		return b.RetainArray(a), nil
+	}
+	return b.AsType(a, dt, s)
+}
+
+// sdpaKV returns cached K and V for MLX's SDPA: an fp16 cache meeting a
+// wider query is read as fp32, the dtype the op paths were written for.
+func (m *Model) sdpaKV(q, k, v tensor.Array) (tensor.Array, tensor.Array, error) {
+	dt := k.Dtype()
+	if dt == tensor.Float16 && q.Dtype() != tensor.Float16 {
+		dt = tensor.Float32
+	}
+	kc, err := castTo(m.b, k, dt, m.s)
+	if err != nil {
+		return nil, nil, err
+	}
+	vc, err := castTo(m.b, v, dt, m.s)
+	if err != nil {
+		kc.Free()
+		return nil, nil, err
+	}
+	return kc, vc, nil
 }
 
 // attendDecode is attention for one query position.
@@ -721,6 +793,12 @@ func (m *Model) attendPrefillGathered(a *attnWeights, lw *layerWeights, q, k, v,
 	}
 	defer mask.Free()
 
+	k, v, err = m.sdpaKV(q, k, v)
+	if err != nil {
+		return nil, err
+	}
+	defer k.Free()
+	defer v.Free()
 	ks := k.Shape()
 	zk, err := b.Zeros([]int{ks[0], ks[1], 1, ks[3]}, k.Dtype(), s)
 	if err != nil {
