@@ -363,7 +363,7 @@ func (m *Model) compiledAttention(st *compiledState, lw *layerWeights, qIn, kIn,
 		defer vFlat.Free()
 		k, v = kFlat, vFlat
 
-		if st.rows == 1 && kvWriteInPlace {
+		if st.rows == 1 && kvWriteInPlace && !isKVQ8(st.kBufs[slot]) {
 			at := st.writeAt
 			if lw.isLocal {
 				at = st.ringWriteAt
@@ -621,6 +621,9 @@ func (m *Model) scatterKV(st *compiledState, lw *layerWeights, slot int, k, v te
 			return m.writeRingRows(buf, row, st.ringWriteAt, st.rows)
 		}
 	}
+	if isKVQ8(st.kBufs[slot]) {
+		return m.scatterKVQ8(st, slot, k, v)
+	}
 	cast := func(row, buf tensor.Array) (tensor.Array, error) {
 		if row.Dtype() == buf.Dtype() {
 			return m.b.RetainArray(row), nil
@@ -635,6 +638,39 @@ func (m *Model) scatterKV(st *compiledState, lw *layerWeights, slot int, k, v te
 		return nil, nil, err
 	}
 	defer v.Free()
+	if kBuf, err = write(st.kBufs[slot], k); err != nil {
+		return nil, nil, fmt.Errorf("k scatter: %w", err)
+	}
+	if vBuf, err = write(st.vBufs[slot], v); err != nil {
+		kBuf.Free()
+		return nil, nil, fmt.Errorf("v scatter: %w", err)
+	}
+	return kBuf, vBuf, nil
+}
+
+// scatterKVQ8 is scatterKV for a full-attention slot in int8. It unpacks
+// and repacks the whole buffer, which the one-row step's in-place write
+// avoids; only multi-row steps come here. Repacking leaves the old rows'
+// codes and scales as they were.
+func (m *Model) scatterKVQ8(st *compiledState, slot int, k, v tensor.Array) (kBuf, vBuf tensor.Array, err error) {
+	write := func(buf, rows tensor.Array) (tensor.Array, error) {
+		full, err := m.dequantizeKVQ8(buf, tensor.Float32)
+		if err != nil {
+			return nil, err
+		}
+		defer full.Free()
+		r, err := m.b.AsType(rows, tensor.Float32, m.s)
+		if err != nil {
+			return nil, err
+		}
+		defer r.Free()
+		next, err := m.writeRow(full, r, st.writeAt)
+		if err != nil {
+			return nil, err
+		}
+		defer next.Free()
+		return m.packKVQ8(next, kvBufPositions(buf), 0)
+	}
 	if kBuf, err = write(st.kBufs[slot], k); err != nil {
 		return nil, nil, fmt.Errorf("k scatter: %w", err)
 	}
@@ -831,7 +867,13 @@ func (m *Model) attendWithBias(st *compiledState, a *attnWeights, lw *layerWeigh
 	// The attention ops take K/V in q's dtype.
 	for _, buf := range []*tensor.Array{&kBuf, &vBuf} {
 		if (*buf).Dtype() != q.Dtype() {
-			c, err := m.b.AsType(*buf, q.Dtype(), m.s)
+			var c tensor.Array
+			var err error
+			if isKVQ8(*buf) {
+				c, err = m.dequantizeKVQ8(*buf, q.Dtype())
+			} else {
+				c, err = m.b.AsType(*buf, q.Dtype(), m.s)
+			}
 			if err != nil {
 				return nil, err
 			}

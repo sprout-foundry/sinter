@@ -46,8 +46,10 @@ type compiledDecode struct {
 	ringLen int
 	local   []bool // per slot, true for a local-layer visit
 
-	kBufs, vBufs []tensor.Array // per slot, [1, kvHeads, capacity or ringLen, headDim]
-	convs        []convWindows  // per slot
+	// per slot, [1, kvHeads, capacity or ringLen, headDim], or grouped int8
+	// (kernels_kvq8.go) for a full-attention slot of attnWideKeys or more
+	kBufs, vBufs []tensor.Array
+	convs        []convWindows // per slot
 
 	backend tensor.Backend
 	stream  tensor.Stream
@@ -150,6 +152,9 @@ func (m *Model) copyPrefillWindow(cd *compiledDecode, slot int, srcK, srcV tenso
 	split := min(n, (from/size+1)*size)
 	spans := []span{{from, split}, {split, n}}
 
+	if kvQ8For(cd.local[slot], cd.capacity) {
+		return m.packPrefillWindow(cd, slot, srcK, srcV, from, n, offset)
+	}
 	bufs := [2]tensor.Array{}
 	for i, src := range []tensor.Array{srcK, srcV} {
 		dt := src.Dtype()
@@ -199,6 +204,42 @@ func (m *Model) copyPrefillWindow(cd *compiledDecode, slot int, srcK, srcV tenso
 			buf.Free()
 			freeArr(bufs[0])
 			return fmt.Errorf("inkling2: prefill copy eval: %w", err)
+		}
+		bufs[i] = buf
+	}
+	cd.kBufs[slot], cd.vBufs[slot] = bufs[0], bufs[1]
+	return nil
+}
+
+// packPrefillWindow is copyPrefillWindow for a full-attention slot in
+// int8: positions [from, n) go to the same positions of the buffer.
+func (m *Model) packPrefillWindow(cd *compiledDecode, slot int, srcK, srcV tensor.Array, from, n, offset int) error {
+	shape := srcK.Shape()
+	bufs := [2]tensor.Array{}
+	for i, src := range []tensor.Array{srcK, srcV} {
+		var part tensor.Array
+		var err error
+		at := from
+		if n > from {
+			part, err = m.b.Slice(src, []int{0, 0, from - offset, 0}, []int{shape[0], shape[1], n - offset, shape[3]}, []int{1, 1, 1, 1}, m.s)
+		} else {
+			// Nothing to copy: one zero row packs an all-zero buffer.
+			at = cd.capacity - 1
+			part, err = m.b.Zeros([]int{shape[0], shape[1], 1, shape[3]}, src.Dtype(), m.s)
+		}
+		if err != nil {
+			freeArr(bufs[0])
+			return fmt.Errorf("inkling2: prefill copy slice: %w", err)
+		}
+		buf, err := m.packKVQ8(part, cd.capacity, at)
+		part.Free()
+		if err == nil {
+			err = buf.Eval()
+		}
+		if err != nil {
+			freeArr(buf)
+			freeArr(bufs[0])
+			return fmt.Errorf("inkling2: prefill pack: %w", err)
 		}
 		bufs[i] = buf
 	}

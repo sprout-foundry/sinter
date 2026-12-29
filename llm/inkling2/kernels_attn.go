@@ -29,7 +29,9 @@ import (
 // with CPL channels of a row per lane and D / CPL lanes sharing it, so a
 // score reduces over those lanes only and the values need no shuffle, the
 // softmax weights passing through threadgroup memory. Its blocks grow with
-// the buffer to spread their fixed cost.
+// the buffer to spread their fixed cost. It also reads grouped int8 K/V
+// (kernels_kvq8.go), applying each row's scale per key in the lane-per-key
+// phase: to the score for K, to the softmax weight for V.
 
 // attnPartialSource: q [HQ, D] (unscaled), k, v [HKV, CAP, D] dtype KT,
 // sinks [HQ], rel [HQ, DR], rscale [HQ, DR] dtype ST,
@@ -182,13 +184,31 @@ const attnPartialSource = `
 // proj [DR, R] dtype PT, idx [N] int32, inRange [N], band [N] float32 (0 or
 // -1e9), qscale [1]; outputs po [HQ, B, D], pm, ps [HQ, B] for B blocks of
 // CHUNK keys.
-const attnPartialWideSource = `
+const attnPartialWideSource = kvQ8RowSource + `
     constexpr int LPR = D / CPL;
     constexpr int RPS = 32 / LPR;
     constexpr int S = (CHUNK + 31) / 32;
     constexpr int STEPS = (CHUNK + RPS - 1) / RPS;
     constexpr int TK = TKV;
-    typedef vec<KT, 4> kv4;
+    // A lane's CPL values of a row load as W 32-bit words, 16 bytes at a
+    // time where they fill them, and unpack four at a time.
+    constexpr int W = CPL * int(sizeof(KT)) / 4;
+    constexpr int WS = W % 4 == 0 ? 4 : 2;
+    #define LOAD_ROW(dst, ptr) do { \
+        const device uint* src_ = (const device uint*)(ptr); \
+        for (int w_ = 0; w_ < W; w_ += WS) { \
+            if (WS == 4) { \
+                uint4 u_ = *(const device uint4*)(src_ + w_); \
+                dst[w_] = u_.x; dst[w_ + 1] = u_.y; dst[w_ + 2] = u_.z; dst[w_ + 3] = u_.w; \
+            } else { \
+                uint2 u_ = *(const device uint2*)(src_ + w_); \
+                dst[w_] = u_.x; dst[w_ + 1] = u_.y; \
+            } \
+        } \
+    } while (0)
+    #define UNPACK(wd, c) (sizeof(KT) == 1 ? float4(as_type<char4>(wd[min(c, W - 1)])) \
+        : sizeof(KT) == 2 ? float4(as_type<half4>(uint2(wd[min(2 * (c), W - 1)], wd[min(2 * (c) + 1, W - 1)]))) \
+        : as_type<float4>(uint4(wd[min(4 * (c), W - 1)], wd[min(4 * (c) + 1, W - 1)], wd[min(4 * (c) + 2, W - 1)], wd[min(4 * (c) + 3, W - 1)])))
     uint kvh = threadgroup_position_in_grid.x / (B / BPT);
     uint sg = simdgroup_index_in_threadgroup;
     uint blk = threadgroup_position_in_grid.x % (B / BPT) * BPT + sg;
@@ -244,31 +264,42 @@ const attnPartialWideSource = `
 
     // Scores: LPR lanes share a key's row, CPL channels each, so a step
     // covers RPS keys and a dot product reduces over LPR lanes.
-    float qv[G][CPL];
+    float4 qv[G][CPL / 4];
+    #pragma unroll
     for (int g = 0; g < G; g++) {
-        for (int i = 0; i < CPL; i++) {
-            qv[g][i] = qscale[0] * float(q[(kvh * G + g) * D + c0 + i]);
+        #pragma unroll
+        for (int c = 0; c < CPL / 4; c++) {
+            uint at = (kvh * G + g) * D + c0 + 4 * c;
+            qv[g][c] = qscale[0] * float4(float(q[at]), float(q[at + 1]), float(q[at + 2]), float(q[at + 3]));
         }
     }
-    const device KT* kb = k + (size_t(kvh) * CAP + n0) * D + c0;
-    const device KT* vb = v + (size_t(kvh) * CAP + n0) * D + c0;
+    // A Q8 head holds CAP * (D + 4) bytes, its positions grouped as
+    // kvPackSource lays them out; a block starts on a group, so its rows'
+    // offsets from the block's first fit in 32 bits.
+    constexpr int DP = Q8 ? D + 4 : D;
+    size_t blkOff = size_t(kvh) * CAP * DP + (Q8 ? Q8_CODES(n0, D) : size_t(n0) * D);
+    const device KT* kb = k + blkOff;
+    const device KT* vb = v + blkOff;
+    #define ROW(j) (Q8 ? ((j) / 32) * (32 * (D + 4)) + ((j) % 32) * D : (j) * D)
+    #define SCALE(j) (((j) / 32) * (32 * (D + 4)) + 32 * D + ((j) % 32) * 4)
     for (int st0 = 0; st0 < STEPS; st0 += TK) {
-        kv4 kr[TK][CPL / 4];
+        uint kr[TK][W];
         #pragma unroll
         for (int t = 0; t < TK; t++) {
             int jj = min(min((st0 + t) * RPS + int(rg), CHUNK - 1), last);
-            for (int c = 0; c < CPL / 4; c++) {
-                kr[t][c] = *(const device kv4*)(kb + jj * D + 4 * c);
-            }
+            LOAD_ROW(kr[t], kb + ROW(jj) + c0);
         }
         #pragma unroll
         for (int t = 0; t < TK; t++) {
             int row = (st0 + t) * RPS + int(rg);
+            #pragma unroll
             for (int g = 0; g < G; g++) {
                 float p = 0.0f;
-                for (int c = 0; c < CPL; c++) {
-                    p += qv[g][c] * float(kr[t][c / 4][c % 4]);
+                #pragma unroll
+                for (int c = 0; c < CPL / 4; c++) {
+                    p += dot(qv[g][c], UNPACK(kr[t], c));
                 }
+                #pragma unroll
                 for (int off = LPR / 2; off > 0; off /= 2) {
                     p += simd_shuffle_xor(p, off);
                 }
@@ -280,7 +311,10 @@ const attnPartialWideSource = `
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
+    // Q8 rows' scales apply per key: K's to the scores, V's to the softmax
+    // weights the values take.
     float score[G][S];
+    float vsc[S];
     #pragma unroll
     for (int sl = 0; sl < S; sl++) {
         int j = 32 * sl + int(lane);
@@ -288,7 +322,9 @@ const attnPartialWideSource = `
         for (int g = 0; g < G; g++) {
             score[g][sl] = -INFINITY;
         }
+        vsc[sl] = Q8 && live[sl] ? *(const device float*)(vb + SCALE(j)) : 1.0f;
         if (live[sl]) {
+            float ksc = Q8 ? *(const device float*)(kb + SCALE(j)) : 1.0f;
             float inr = inRange[nj];
             float bd = band[nj];
             float bias[G];
@@ -305,7 +341,7 @@ const attnPartialWideSource = `
                 }
             }
             for (int g = 0; g < G; g++) {
-                score[g][sl] = sc[sg][g][j] + (bias[g] * inr + bd);
+                score[g][sl] = sc[sg][g][j] * ksc + (bias[g] * inr + bd);
             }
         }
     }
@@ -325,49 +361,55 @@ const attnPartialWideSource = `
             float e = live[sl] ? metal::fast::exp(score[g][sl] - mx[g]) : 0.0f;
             sm[g] += simd_sum(e);
             if (j < CHUNK) {
-                sc[sg][g][j] = e;
+                sc[sg][g][j] = e * vsc[sl];
             }
         }
     }
     simdgroup_barrier(mem_flags::mem_threadgroup);
 
     // Values in the scores' layout; the RPS row groups' sums combine last.
-    float o[G][CPL];
+    float4 o[G][CPL / 4];
+    #pragma unroll
     for (int g = 0; g < G; g++) {
-        for (int i = 0; i < CPL; i++) {
-            o[g][i] = 0.0f;
+        #pragma unroll
+        for (int c = 0; c < CPL / 4; c++) {
+            o[g][c] = 0.0f;
         }
     }
     for (int st0 = 0; st0 < STEPS; st0 += TK) {
-        kv4 vv[TK][CPL / 4];
+        uint vv[TK][W];
         #pragma unroll
         for (int t = 0; t < TK; t++) {
             int jj = min(min((st0 + t) * RPS + int(rg), CHUNK - 1), last);
-            for (int c = 0; c < CPL / 4; c++) {
-                vv[t][c] = *(const device kv4*)(vb + jj * D + 4 * c);
-            }
+            LOAD_ROW(vv[t], vb + ROW(jj) + c0);
         }
         #pragma unroll
         for (int t = 0; t < TK; t++) {
             int row = (st0 + t) * RPS + int(rg);
+            #pragma unroll
             for (int g = 0; g < G; g++) {
                 float ej = row < CHUNK ? sc[sg][g][row] : 0.0f;
-                for (int c = 0; c < CPL; c++) {
-                    o[g][c] += ej * float(vv[t][c / 4][c % 4]);
+                #pragma unroll
+                for (int c = 0; c < CPL / 4; c++) {
+                    o[g][c] += ej * UNPACK(vv[t], c);
                 }
             }
         }
     }
+    #pragma unroll
     for (int g = 0; g < G; g++) {
-        for (int c = 0; c < CPL; c++) {
+        #pragma unroll
+        for (int c = 0; c < CPL / 4; c++) {
+            #pragma unroll
             for (int off = LPR; off < 32; off *= 2) {
                 o[g][c] += simd_shuffle_xor(o[g][c], off);
             }
         }
         size_t base = size_t(kvh * G + g) * B + blk;
         if (rg == 0) {
-            for (int c = 0; c < CPL; c++) {
-                po[base * D + c0 + c] = o[g][c];
+            #pragma unroll
+            for (int c = 0; c < CPL / 4; c++) {
+                *(device float4*)(po + base * D + c0 + 4 * c) = o[g][c];
             }
         }
         if (lane == 0) {
@@ -375,6 +417,10 @@ const attnPartialWideSource = `
             ps[base] = sm[g];
         }
     }
+    #undef ROW
+    #undef SCALE
+    #undef LOAD_ROW
+    #undef UNPACK
 `
 
 // attnMergeSource: po [HQ, B, D], pm, ps [HQ, B]; out [HQ, D]. One thread
@@ -425,16 +471,17 @@ var (
 
 // decodeAttention is one query's attention over the K/V buffers with the
 // relative bias of relBias as its mask: q [1, HQ, 1, D] float32, kBuf and
-// vBuf [1, HKV, CAP, D] float32, sinks HQ values, rel, relScale, tau,
+// vBuf [1, HKV, CAP, D] float32, float16 or bfloat16, or grouped int8 as
+// packKVQ8 builds them, sinks HQ values, rel, relScale, tau,
 // relProj, idx, inRange and band as relBias takes them. Returns
 // [1, HQ, 1, D] float32, times sigmoid(gate) when gate [HQ * D] float32 is
 // given.
 func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relProj, relProjRows, idx, inRange, band, gate tensor.Array, threshold float32) (tensor.Array, error) {
 	qs, ks, ss, ps := q.Shape(), kBuf.Shape(), relScale.Shape(), relProj.Shape()
-	if len(qs) != 4 || len(ks) != 4 || qs[2] != 1 || ks[3] != qs[3] || vBuf.Size() != kBuf.Size() || len(ss) != 2 || len(ps) != 2 {
+	if len(qs) != 4 || len(ks) != 4 || qs[2] != 1 || kvBufWidth(kBuf) != qs[3] || vBuf.Shape()[3] != ks[3] || vBuf.Size() != kBuf.Size() || len(ss) != 2 || len(ps) != 2 {
 		return nil, fmt.Errorf("inkling2: decode attention shapes q %v k %v", qs, ks)
 	}
-	hq, d, hkv, capacity := qs[1], qs[3], ks[1], ks[2]
+	hq, d, hkv, capacity := qs[1], qs[3], ks[1], kvBufPositions(kBuf)
 	n := band.Size()
 	if n >= attnMaxKeys {
 		return nil, fmt.Errorf("inkling2: decode attention leaves %d keys to the backend", n)
@@ -443,7 +490,8 @@ func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relPro
 		ss[0] != hq || rel.Size() != hq*ss[1] || ps[0] != ss[1] || tau.Size() != 1 {
 		return nil, fmt.Errorf("inkling2: decode attention inputs do not fit")
 	}
-	if kBuf.Dtype() != vBuf.Dtype() || (kBuf.Dtype() != tensor.Float32 && kBuf.Dtype() != tensor.Float16 && kBuf.Dtype() != tensor.BFloat16) {
+	q8 := isKVQ8(kBuf)
+	if kBuf.Dtype() != vBuf.Dtype() || (kBuf.Dtype() != tensor.Float32 && kBuf.Dtype() != tensor.Float16 && kBuf.Dtype() != tensor.BFloat16 && !q8) {
 		return nil, fmt.Errorf("inkling2: decode attention K/V dtype %v", kBuf.Dtype())
 	}
 	for _, a := range []tensor.Array{q, sinks, rel} {
@@ -467,7 +515,14 @@ func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relPro
 	if err != nil {
 		return nil, err
 	}
-	wide := n >= attnWideKeys
+	// Only the wide kernel reads int8 rows, in blocks that start on a group.
+	wide := n >= attnWideKeys || q8
+	if wide && kBuf.Dtype() == tensor.BFloat16 {
+		return nil, fmt.Errorf("inkling2: the wide decode attention kernel reads fp32, fp16 or int8 K/V")
+	}
+	if q8 && attnBlockKeys(n)%kvQ8Group != 0 {
+		return nil, fmt.Errorf("inkling2: int8 decode attention needs blocks of whole groups")
+	}
 	partIn := []string{"q", "k", "v", "sinks", "rel", "rscale", "thresh", "tau", "proj", "idx", "inRange", "band", "qscale"}
 	part, err := m.rowKernel(&attnPartialKernel, "inkling2_attn_partial", partIn, []string{"po", "pm", "ps"}, attnPartialSource)
 	if wide {
@@ -533,6 +588,7 @@ func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relPro
 	if wide {
 		for _, err := range []error{
 			cfg.AddTemplateArgInt("CPL", attnChannelsPerLane),
+			cfg.AddTemplateArgBool("Q8", q8),
 			cfg.AddTemplateArgInt("CHUNK", attnBlockKeys(n)),
 		} {
 			if err != nil {

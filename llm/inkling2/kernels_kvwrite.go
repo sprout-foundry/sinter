@@ -28,7 +28,7 @@ var kvWriteKernel *mlx.MetalKernel
 // kvWriteInPlace selects the in-place row write in the compiled decode step.
 var kvWriteInPlace = true
 
-const kvWriteSource = `
+const kvWriteSource = kvQ8RowSource + `
     uint t = thread_position_in_grid.x;
     if (NORM) {
         // One simdgroup per head row: k rows first, then v. K is L2-clipped
@@ -49,12 +49,33 @@ const kvWriteSource = `
             }
             float tot = simd_sum(ss);
             float f = isV ? metal::rsqrt(tot / D + eps[0]) : min(thresh[0] / (metal::sqrt(tot) + 1e-6f), 1.0f);
-            device T* buf = isV ? (device T*)vbuf : (device T*)kbuf;
             uint base = (h * CAP + uint(at[0])) * D;
-            for (int i = 0; i < PER; i++) {
-                int d = lane + 32 * i;
-                if (d < D) {
-                    buf[base + d] = T(float(v[i] * f));
+            if (Q8) {
+                // An int8 row and its scale, where kvPackSource puts them.
+                float mx = 0.0f;
+                for (int i = 0; i < PER; i++) {
+                    mx = max(mx, metal::abs(v[i] * f));
+                }
+                float qs = simd_max(mx) / 127.0f;
+                float inv = qs > 0.0f ? 1.0f / qs : 0.0f;
+                device char* head = (device char*)(isV ? vbuf : kbuf) + size_t(h) * CAP * (D + 4);
+                int p = at[0];
+                for (int i = 0; i < PER; i++) {
+                    int d = lane + 32 * i;
+                    if (d < D) {
+                        head[Q8_CODES(p, D) + d] = char(metal::rint(v[i] * f * inv));
+                    }
+                }
+                if (lane == 0) {
+                    *(device float*)(head + Q8_SCALE(p, D)) = qs;
+                }
+            } else {
+                device T* buf = isV ? (device T*)vbuf : (device T*)kbuf;
+                for (int i = 0; i < PER; i++) {
+                    int d = lane + 32 * i;
+                    if (d < D) {
+                        buf[base + d] = T(float(v[i] * f));
+                    }
                 }
             }
         }
@@ -79,11 +100,16 @@ type kvNorm struct {
 // writeKVRowInPlace stores one heads-major k and v row of heads*D values at
 // position at of kBuf and vBuf ([1, heads, capacity, D]) and returns q's copy that
 // orders the buffers' readers after the write. With norm, k and v are the
-// raw fp32 rows and are clipped and normalized on the way in.
+// raw fp32 rows and are clipped and normalized on the way in; an int8
+// buffer takes only that form, the row quantized as packKVQ8 does.
 func (m *Model) writeKVRowInPlace(kBuf, vBuf, k, v, at, q tensor.Array, norm *kvNorm) (tensor.Array, error) {
 	bs := kBuf.Shape()
-	if len(bs) != 4 || k.Size() != bs[1]*bs[3] || v.Size() != k.Size() || vBuf.Dtype() != kBuf.Dtype() {
+	if len(bs) != 4 || k.Size() != bs[1]*kvBufWidth(kBuf) || v.Size() != k.Size() || vBuf.Dtype() != kBuf.Dtype() {
 		return nil, fmt.Errorf("inkling2: in-place kv write needs one row into matching buffers")
+	}
+	q8 := isKVQ8(kBuf)
+	if q8 && norm == nil {
+		return nil, fmt.Errorf("inkling2: in-place int8 kv write needs the normalizing form")
 	}
 	_, s, err := m.kernelBackend()
 	if err != nil {
@@ -116,8 +142,9 @@ func (m *Model) writeKVRowInPlace(kBuf, vBuf, k, v, at, q tensor.Array, norm *kv
 		cfg.SetGrid(threads, 1, 1),
 		cfg.SetThreadGroup(tg, 1, 1),
 		cfg.AddTemplateArgDtype("T", mlx.Dtype(kBuf.Dtype())),
-		cfg.AddTemplateArgInt("D", bs[3]),
-		cfg.AddTemplateArgInt("CAP", bs[2]),
+		cfg.AddTemplateArgInt("D", kvBufWidth(kBuf)),
+		cfg.AddTemplateArgBool("Q8", q8),
+		cfg.AddTemplateArgInt("CAP", kvBufPositions(kBuf)),
 		cfg.AddTemplateArgInt("N", n),
 		cfg.AddTemplateArgInt("QN", qn),
 		cfg.AddTemplateArgInt("KH", kh),

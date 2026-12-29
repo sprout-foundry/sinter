@@ -107,7 +107,16 @@ func (m *Model) growCompiledDecode(pos int) error {
 			continue
 		}
 		for _, buf := range []*tensor.Array{&cd.kBufs[slot], &cd.vBufs[slot]} {
-			grown, err := m.padPositions(*buf, newCap)
+			var grown tensor.Array
+			var err error
+			if kvQ8For(false, newCap) && !isKVQ8(*buf) {
+				grown, err = m.packKVQ8(*buf, newCap, 0)
+				if err == nil {
+					err = grown.Eval()
+				}
+			} else {
+				grown, err = m.padPositions(*buf, kvBufLen(*buf, newCap))
+			}
 			if err != nil {
 				return fmt.Errorf("inkling2: compiled decode: grow slot %d: %w", slot, err)
 			}

@@ -11,10 +11,10 @@ import (
 	"github.com/sprout-foundry/sinter/tensor"
 )
 
-// TestDecodeAttentionMatchesReference checks both decode attention kernels
-// and the wide kernel's block sizes against a float64 reference, on a
-// global layer's weights with random q, K, V, sinks and rel, and buffers
-// padded past the context.
+// TestDecodeAttentionMatchesReference checks both decode attention kernels,
+// the wide kernel's block sizes and its int8 rows against a float64
+// reference, on a global layer's weights with random q, K, V, sinks and
+// rel, and buffers padded past the context.
 func TestDecodeAttentionMatchesReference(t *testing.T) {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -72,9 +72,13 @@ func TestDecodeAttentionMatchesReference(t *testing.T) {
 		return v
 	}
 	const threshold, tau = 1.0, 1.3
-	for _, c := range []struct{ n, capacity, keysPerBlock int }{
-		{1, 64, 0}, {37, 64, 0}, {700, 1024, 0}, {3000, 3000, 0},
-		{9000, 13096, 0}, {40000, 44096, 0}, {20000, 24096, 256},
+	for _, c := range []struct {
+		n, capacity, keysPerBlock int
+		q8                        bool
+	}{
+		{1, 64, 0, false}, {37, 64, 0, false}, {700, 1024, 0, false}, {3000, 3000, 0, false},
+		{9000, 13096, 0, false}, {40000, 44096, 0, false}, {20000, 24096, 256, false},
+		{37, 64, 0, true}, {3000, 3008, 0, true}, {40000, 44096, 0, true}, {20000, 24096, 256, true},
 	} {
 		saved := attnKeysPerBlock
 		attnKeysPerBlock = c.keysPerBlock
@@ -82,7 +86,15 @@ func TestDecodeAttentionMatchesReference(t *testing.T) {
 		qv, sinkv, relv := normal(hq*d), normal(hq), normal(hq*dr)
 		k := array(normal(hkv*capacity*d), []int{1, hkv, capacity, d}, tensor.Float16)
 		v := array(normal(hkv*capacity*d), []int{1, hkv, capacity, d}, tensor.Float16)
+		if c.q8 {
+			k = keep(m.packKVQ8(k, capacity, 0))
+			v = keep(m.packKVQ8(v, capacity, 0))
+		}
 		kv, vv := floats(k), floats(v)
+		if c.q8 {
+			kv = floats(keep(m.dequantizeKVQ8(k, tensor.Float32)))
+			vv = floats(keep(m.dequantizeKVQ8(v, tensor.Float32)))
+		}
 		idxv := make([]int32, capacity)
 		band := make([]float32, capacity)
 		inRange := make([]float32, capacity)
@@ -144,7 +156,7 @@ func TestDecodeAttentionMatchesReference(t *testing.T) {
 			}
 		}
 		if worst > 1e-4 {
-			t.Errorf("%d keys in %d, %d per block: max |diff| %.3g", n, capacity, c.keysPerBlock, worst)
+			t.Errorf("%d keys in %d, %d per block, int8 %v: max |diff| %.3g", n, capacity, c.keysPerBlock, c.q8, worst)
 		}
 	}
 }
