@@ -361,8 +361,8 @@ var (
 	attnBlocksPerGroup = 4
 )
 
-// attnMaxKeys is where MLX's two-pass attention takes over. It reads every
-// key of the buffer, so the kernels here, which skip the padding past the
-// context, are faster on the compiled step's headroom; at 30K keys the two
-// were even.
-var attnMaxKeys = 32768
+// attnMaxKeys is where MLX's two-pass attention would take over. The
+// kernels here skip the buffer's padding past the context and read fp16 K/V
+// directly, so they stay ahead of it at every length the context allows (at
+// 50K keys they ran at twice its tokens per second).
+var attnMaxKeys = 1 << 20

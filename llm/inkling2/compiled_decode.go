@@ -357,8 +357,9 @@ func (m *Model) ReleaseCompiledDecode() {
 // fixed-shape buffers cost rather than by the engine's default cutoff, which
 // was sized for an architecture that stages far more state per step. Only
 // the full-attention slots grow with the prompt (local slots are rings): 32
-// KB per token, so this bound holds their buffers to about 2 GB.
-const compiledDecodeMaxPromptTokens = 65536
+// KB per token in fp16, so this bound, past the engine's context cap, holds
+// their buffers to about 4 GB.
+const compiledDecodeMaxPromptTokens = 131072
 
 func (m *Model) CompiledDecodeMaxPromptTokens() int { return compiledDecodeMaxPromptTokens }
 
