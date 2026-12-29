@@ -190,14 +190,20 @@ const attnPartialWideSource = kvQ8RowSource + `
     constexpr int S = (CHUNK + 31) / 32;
     constexpr int STEPS = (CHUNK + RPS - 1) / RPS;
     constexpr int TK = TKV;
-    // A lane's CPL values of a row load as W 32-bit words, 16 bytes at a
-    // time where they fill them, and unpack four at a time.
+    // The scores take CPLK channels a lane, D / CPLK lanes to a row, which
+    // shortens their reductions; the values CPL, which keeps the output's
+    // registers few.
+    constexpr int LPRK = D / CPLK;
+    constexpr int RPSK = 32 / LPRK;
+    constexpr int STEPSK = (CHUNK + RPSK - 1) / RPSK;
+    // A lane's values of a row load as 32-bit words, 16 bytes at a time
+    // where they fill them, and unpack four at a time.
     constexpr int W = CPL * int(sizeof(KT)) / 4;
-    constexpr int WS = W % 4 == 0 ? 4 : 2;
-    #define LOAD_ROW(dst, ptr) do { \
+    constexpr int WK = CPLK * int(sizeof(KT)) / 4;
+    #define LOAD_ROW(dst, ptr, NW) do { \
         const device uint* src_ = (const device uint*)(ptr); \
-        for (int w_ = 0; w_ < W; w_ += WS) { \
-            if (WS == 4) { \
+        for (int w_ = 0; w_ < NW; w_ += (NW % 4 == 0 ? 4 : 2)) { \
+            if (NW % 4 == 0) { \
                 uint4 u_ = *(const device uint4*)(src_ + w_); \
                 dst[w_] = u_.x; dst[w_ + 1] = u_.y; dst[w_ + 2] = u_.z; dst[w_ + 3] = u_.w; \
             } else { \
@@ -206,15 +212,17 @@ const attnPartialWideSource = kvQ8RowSource + `
             } \
         } \
     } while (0)
-    #define UNPACK(wd, c) (sizeof(KT) == 1 ? float4(as_type<char4>(wd[min(c, W - 1)])) \
-        : sizeof(KT) == 2 ? float4(as_type<half4>(uint2(wd[min(2 * (c), W - 1)], wd[min(2 * (c) + 1, W - 1)]))) \
-        : as_type<float4>(uint4(wd[min(4 * (c), W - 1)], wd[min(4 * (c) + 1, W - 1)], wd[min(4 * (c) + 2, W - 1)], wd[min(4 * (c) + 3, W - 1)])))
+    #define UNPACK(wd, c, NW) (sizeof(KT) == 1 ? float4(as_type<char4>(wd[min(c, NW - 1)])) \
+        : sizeof(KT) == 2 ? float4(as_type<half4>(uint2(wd[min(2 * (c), NW - 1)], wd[min(2 * (c) + 1, NW - 1)]))) \
+        : as_type<float4>(uint4(wd[min(4 * (c), NW - 1)], wd[min(4 * (c) + 1, NW - 1)], wd[min(4 * (c) + 2, NW - 1)], wd[min(4 * (c) + 3, NW - 1)])))
     uint kvh = threadgroup_position_in_grid.x / (B / BPT);
     uint sg = simdgroup_index_in_threadgroup;
     uint blk = threadgroup_position_in_grid.x % (B / BPT) * BPT + sg;
     uint lane = thread_index_in_simdgroup;
     uint rg = lane / LPR;
     uint c0 = lane % LPR * CPL;
+    uint rgk = lane / LPRK;
+    uint c0k = lane % LPRK * CPLK;
     int n0 = blk * CHUNK;
     // Keys past N in the last block load row N - 1 and are dropped as dead.
     int last = N - 1 - n0;
@@ -264,12 +272,12 @@ const attnPartialWideSource = kvQ8RowSource + `
 
     // Scores: LPR lanes share a key's row, CPL channels each, so a step
     // covers RPS keys and a dot product reduces over LPR lanes.
-    float4 qv[G][CPL / 4];
+    float4 qv[G][CPLK / 4];
     #pragma unroll
     for (int g = 0; g < G; g++) {
         #pragma unroll
-        for (int c = 0; c < CPL / 4; c++) {
-            uint at = (kvh * G + g) * D + c0 + 4 * c;
+        for (int c = 0; c < CPLK / 4; c++) {
+            uint at = (kvh * G + g) * D + c0k + 4 * c;
             qv[g][c] = qscale[0] * float4(float(q[at]), float(q[at + 1]), float(q[at + 2]), float(q[at + 3]));
         }
     }
@@ -282,28 +290,28 @@ const attnPartialWideSource = kvQ8RowSource + `
     const device KT* vb = v + blkOff;
     #define ROW(j) (Q8 ? ((j) / 32) * (32 * (D + 4)) + ((j) % 32) * D : (j) * D)
     #define SCALE(j) (((j) / 32) * (32 * (D + 4)) + 32 * D + ((j) % 32) * 4)
-    for (int st0 = 0; st0 < STEPS; st0 += TK) {
-        uint kr[TK][W];
+    for (int st0 = 0; st0 < STEPSK; st0 += TKK) {
+        uint kr[TKK][WK];
         #pragma unroll
-        for (int t = 0; t < TK; t++) {
-            int jj = min(min((st0 + t) * RPS + int(rg), CHUNK - 1), last);
-            LOAD_ROW(kr[t], kb + ROW(jj) + c0);
+        for (int t = 0; t < TKK; t++) {
+            int jj = min(min((st0 + t) * RPSK + int(rgk), CHUNK - 1), last);
+            LOAD_ROW(kr[t], kb + ROW(jj) + c0k, WK);
         }
         #pragma unroll
-        for (int t = 0; t < TK; t++) {
-            int row = (st0 + t) * RPS + int(rg);
+        for (int t = 0; t < TKK; t++) {
+            int row = (st0 + t) * RPSK + int(rgk);
             #pragma unroll
             for (int g = 0; g < G; g++) {
                 float p = 0.0f;
                 #pragma unroll
-                for (int c = 0; c < CPL / 4; c++) {
-                    p += dot(qv[g][c], UNPACK(kr[t], c));
+                for (int c = 0; c < CPLK / 4; c++) {
+                    p += dot(qv[g][c], UNPACK(kr[t], c, WK));
                 }
                 #pragma unroll
-                for (int off = LPR / 2; off > 0; off /= 2) {
+                for (int off = LPRK / 2; off > 0; off /= 2) {
                     p += simd_shuffle_xor(p, off);
                 }
-                if (c0 == 0 && row < CHUNK) {
+                if (c0k == 0 && row < CHUNK) {
                     sc[sg][g][row] = p;
                 }
             }
@@ -381,7 +389,7 @@ const attnPartialWideSource = kvQ8RowSource + `
         #pragma unroll
         for (int t = 0; t < TK; t++) {
             int jj = min(min((st0 + t) * RPS + int(rg), CHUNK - 1), last);
-            LOAD_ROW(vv[t], vb + ROW(jj) + c0);
+            LOAD_ROW(vv[t], vb + ROW(jj) + c0, W);
         }
         #pragma unroll
         for (int t = 0; t < TK; t++) {
@@ -391,7 +399,7 @@ const attnPartialWideSource = kvQ8RowSource + `
                 float ej = row < CHUNK ? sc[sg][g][row] : 0.0f;
                 #pragma unroll
                 for (int c = 0; c < CPL / 4; c++) {
-                    o[g][c] += ej * UNPACK(vv[t], c);
+                    o[g][c] += ej * UNPACK(vv[t], c, W);
                 }
             }
         }
@@ -586,8 +594,16 @@ func (m *Model) decodeAttention(q, kBuf, vBuf, sinks, rel, relScale, tau, relPro
 		}
 	}
 	if wide {
+		// fp16 rows read at bandwidth with the values' split; int8 rows,
+		// half the bytes, left the scores' reductions as the cost.
+		cplk, tkk := attnChannelsPerLane, attnWideTK
+		if q8 {
+			cplk, tkk = attnScoreChannelsPerLane, attnScoreTK
+		}
 		for _, err := range []error{
 			cfg.AddTemplateArgInt("CPL", attnChannelsPerLane),
+			cfg.AddTemplateArgInt("CPLK", cplk),
+			cfg.AddTemplateArgInt("TKK", tkk),
 			cfg.AddTemplateArgBool("Q8", q8),
 			cfg.AddTemplateArgInt("CHUNK", attnBlockKeys(n)),
 		} {
@@ -663,18 +679,22 @@ func attnBlockKeys(n int) int {
 // attnKeysPerBlock, when set, overrides attnBlockKeys. attnTK is the keys
 // whose K or V rows the first kernel's lanes load at once, attnWideTK the
 // steps of rows the wide kernel's do, and attnChannelsPerLane the channels
-// of a row a wide lane holds. attnBlocksPerGroup blocks share a
+// of a row a wide lane holds; for int8 rows the scores take
+// attnScoreChannelsPerLane, attnScoreTK steps at once (124K keys: 1.24 ->
+// 1.08 ms against the values' split). attnBlocksPerGroup blocks share a
 // threadgroup: past the context most blocks are empty, and launching each
 // alone cost more than its exit. Below attnWideKeys the first kernel's
 // three simdgroups per block fill the GPU better: at a 400-token prompt the
 // wide one decoded 3.5% slower.
 var (
-	attnKeysPerBlock    = 0
-	attnTK              = 8
-	attnWideTK          = 4
-	attnBlocksPerGroup  = 4
-	attnChannelsPerLane = 8
-	attnWideKeys        = 8192
+	attnKeysPerBlock         = 0
+	attnTK                   = 8
+	attnWideTK               = 4
+	attnBlocksPerGroup       = 4
+	attnChannelsPerLane      = 8
+	attnScoreChannelsPerLane = 16
+	attnScoreTK              = 1
+	attnWideKeys             = 8192
 )
 
 // attnMaxKeys is where MLX's two-pass attention would take over. The
