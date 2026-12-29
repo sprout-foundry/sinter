@@ -11,10 +11,10 @@ Measured on an M1 Max / 64 GB, greedy, MLX backend, checkpoint in
 | prompt | decode | peak memory |
 |---|---|---|
 | 400 | ~69 tok/s | 18.1 GB |
-| 16K | ~61 tok/s | 20.2 GB |
-| 50K | ~50 tok/s | 23.4 GB |
-| 100K | ~40 tok/s | 28.5 GB |
-| 124K | ~36.5 tok/s | 30.8 GB |
+| 16K | ~64.5 tok/s | 19.9 GB |
+| 50K | ~55.5 tok/s | 22.6 GB |
+| 100K | ~47 tok/s | 27.1 GB |
+| 124K | ~44 tok/s | 29.0 GB |
 
 Benchmark with a realistic `MaxTokens`. The compiled step sizes its K/V
 buffers at the prompt plus 1024 tokens of headroom, capped at prompt plus
@@ -51,12 +51,25 @@ about 320 GB/s of K/V against the ~340 GB/s an MLX reduction reads the same
 buffers at. Below 8K keys the first kernel's three simdgroups per block fill
 the GPU better, and the 40 local-layer visits per token keep it.
 
-8-bit K/V would not pay now. The wide kernel read int8 buffers in 1.58 ms
-against fp16's 1.60. Sixteen channels per lane brought int8 to 1.29 ms,
-an upper bound without the scales, worth ~2.4 ms a token at 124K and next
-to nothing at 50K, but at fp16 the same layout spills: three heads' q and
-output take 96 registers a lane, and it ran in 6 ms. The memory it would
-save, ~2 GB of compiled buffers at 128K, is not short on a 64 GB machine.
+Past 8K positions the full-attention slots are stored in int8: each row's
+codes with an fp32 scale, max |x| / 127, positions in groups of 32 so the
+128-byte rows of codes stay aligned and a group's scales share one line.
+Teacher-forced KL against the fp16 cache is ~4.5e-4 at 16K and 50K, a
+quarter of what swapping the attention implementation alone moves it. With
+int8 the score pass's lane reductions were the cost again (removing the
+value pass saved 0.43 ms, the score pass 0.62, against ~0.37 ms of reads
+each), so the scores split a row over eight lanes of sixteen channels
+while the values keep sixteen of eight. Two other things mattered: one 8-
+or 16-byte load per lane and row, not 4-byte ones, and the scales applied
+per key in the lane-per-key phase rather than loaded by every lane of a
+row. One global layer at 124K keys: fp16 1.58 ms, int8 1.09 ms. Below 8K
+positions int8 would force the wide kernel, which decoded 0.7% slower at a
+400-token prompt, so short buffers stay fp16 and a grow past 8K packs them.
+
+What is left at 124K: ~9 ms of the ~23 ms step is the global attention,
+still above the ~0.75 ms a call its int8 reads would take at bandwidth.
+Computing the scores and value sums on simdgroup matrices, three query
+heads padded to eight rows, is the remaining lever there.
 
 ## Speculation does not pay
 
