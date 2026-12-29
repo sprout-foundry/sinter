@@ -5,8 +5,16 @@ Measured on an M1 Max / 64 GB, greedy, MLX backend, checkpoint in
 
 ## Decode
 
-~14.2 ms per compiled step at a 300-token context. Through `Generate`:
-~68 tok/s at a 378-token prompt, ~52 at 16K, ~44 at 30K.
+~14.2 ms per compiled step at a 300-token context. Through `Generate`
+(256 tokens, `MaxTokens` 4000):
+
+| prompt | decode | peak memory |
+|---|---|---|
+| 400 | ~69 tok/s | 18.1 GB |
+| 16K | ~61 tok/s | 20.2 GB |
+| 50K | ~50 tok/s | 23.4 GB |
+| 100K | ~40 tok/s | 28.5 GB |
+| 124K | ~36.5 tok/s | 30.8 GB |
 
 Benchmark with a realistic `MaxTokens`. The compiled step sizes its K/V
 buffers at the prompt plus 1024 tokens of headroom, capped at prompt plus
@@ -20,6 +28,35 @@ expert down ~41 µs (~290 GB/s). The router and the other small kernels take
 bandwidth-bound work is ~8.6 ms of the step. The rest is the ~15 small
 dependent kernels of each of the 48 visits. Folding one of them into a
 neighbour mostly moves its latency rather than removing it.
+
+## Long-context decode
+
+Every prompt up to the 128K context cap runs the compiled step, and its
+global slots run the decode attention kernels rather than MLX's two-pass
+attention. Past 64K prompts the step used to fall back to eager decode, and
+past 32K keys to MLX's attention, which reads the whole buffer including the
+padding: 7.6 tok/s at 100K, 25 at 50K. Teacher-forced KL against an fp32
+reference on MLX's attention is the same at 50K keys (mean 2.0e-3) as at 16K
+(1.8e-3).
+
+At long context the attention kernel is bound by its arithmetic, not by its
+K/V reads: with the loads replaced by constants it ran as long. The
+first kernel spends a five-step `simd_sum` per key and query head on the
+scores and a shuffle per key and head on the values. Past 8K keys a wider
+kernel takes over: one simdgroup per (kv head, block) computes the group's
+three query heads, sixteen lanes share a row so a score reduces in four
+steps per two keys, and the softmax weights reach the value pass through
+threadgroup memory. One global layer at 124K keys: 2.07 ms -> 1.60 ms,
+about 320 GB/s of K/V against the ~340 GB/s an MLX reduction reads the same
+buffers at. Below 8K keys the first kernel's three simdgroups per block fill
+the GPU better, and the 40 local-layer visits per token keep it.
+
+8-bit K/V would not pay now. The wide kernel read int8 buffers in 1.58 ms
+against fp16's 1.60. Sixteen channels per lane brought int8 to 1.29 ms,
+an upper bound without the scales, worth ~2.4 ms a token at 124K and next
+to nothing at 50K, but at fp16 the same layout spills: three heads' q and
+output take 96 registers a lane, and it ran in 6 ms. The memory it would
+save, ~2 GB of compiled buffers at 128K, is not short on a 64 GB machine.
 
 ## Speculation does not pay
 
@@ -47,7 +84,8 @@ draft quality is not the binding constraint — the verify cost is.
 Through `Generate`, time to first token is 29.3 s on a 16K-token prompt
 (561 tok/s) and 56.2 s at 30K (535 tok/s). A synthetic 8K prompt prefills at
 ~620 tok/s (`zz_prefill_test.go`, `SCRATCH_PROMPT_LEN`). Peak memory at 30K
-is ~23 GB.
+is ~23 GB. A 124K prompt takes 336 s (369 tok/s), peak 31.5 GB, the global
+layers' attention growing with the context.
 
 Prefill is compute-bound. Every token makes 48 layer visits (24 layers, the
 12 core layers run three passes). At 30K the time per token splits as:
